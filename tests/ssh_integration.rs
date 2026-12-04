@@ -358,6 +358,40 @@ async fn cancel_transfer_leaves_no_partial() -> Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+#[ignore]
+async fn cancelled_upload_leaves_no_remote_target() -> Result<()> {
+    let _guard = SSHD_LOCK.lock().await;
+    let sshd = Sshd::start()?;
+    std::env::set_var("XDG_DATA_HOME", sshd.data_dir());
+    let client = open_sftp(&sshd).await?;
+
+    let local = sshd.dir.join("upload-cancel.bin");
+    std::fs::write(&local, vec![b'z'; 8 * 1024 * 1024])?;
+    let remote = "upload-cancel.bin";
+    // Remote paths resolve against the real user home, so clear artifacts left
+    // by earlier runs before asserting on their absence.
+    let _ = client.remove_file(remote).await;
+    let _ = client.remove_file(&format!("{remote}.termicrab-partial")).await;
+
+    let token = tokio_util::sync::CancellationToken::new();
+    token.cancel();
+    let result = client.upload(&local, remote, |_| {}, token).await;
+    assert!(result.is_err(), "cancelled upload must report cancellation");
+    assert!(
+        client.metadata(remote).await.is_err(),
+        "final remote target must not exist after cancellation"
+    );
+    assert!(
+        client
+            .metadata(&format!("{remote}.termicrab-partial"))
+            .await
+            .is_err(),
+        "partial remote file must be removed on cancellation"
+    );
+    Ok(())
+}
+
 /// Throughput probe: read 200 MB with six concurrent byte-range handles.
 /// Run under artificial latency (e.g. netem delay 25ms on loopback) to check
 /// that throughput is not bounded by 256 KB per RTT.

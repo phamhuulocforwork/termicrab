@@ -25,6 +25,27 @@ pub fn validate(name: &str, address: &str, port: u16, username: &str) -> Result<
     Ok(())
 }
 
+/// Parse the port field. An empty or malformed value is an error instead of
+/// silently falling back to 22.
+pub fn parse_port(raw: &str) -> Result<u16, String> {
+    raw.trim()
+        .parse::<u16>()
+        .ok()
+        .filter(|port| *port != 0)
+        .ok_or_else(|| "Port không hợp lệ".into())
+}
+
+/// Keep an existing key passphrase when the (masked) field was left blank
+/// while editing a key-based host.
+pub fn resolve_passphrase(entered: &str, original: Option<&str>) -> Option<String> {
+    let entered = entered.trim();
+    if entered.is_empty() {
+        original.map(str::to_string)
+    } else {
+        Some(entered.to_string())
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub enum HostDialogMode {
     Add,
@@ -49,6 +70,7 @@ pub struct HostDialog {
     key_passphrase: Entity<InputState>,
     tags: Entity<InputState>,
     error: Option<String>,
+    original_passphrase: Option<String>,
     _focus: FocusHandle,
 }
 
@@ -65,6 +87,7 @@ impl HostDialog {
             key_passphrase: cx.new(|cx| InputState::new(window, cx).placeholder("Key passphrase (optional)").masked(true)),
             tags: cx.new(|cx| InputState::new(window, cx).placeholder("prod, web")),
             error: None,
+            original_passphrase: None,
             _focus: cx.focus_handle(),
         }
     }
@@ -77,6 +100,10 @@ impl HostDialog {
         let key_path = match &host.auth {
             AuthMethod::PrivateKey { path, .. } => path.clone(),
             AuthMethod::Password(_) => String::new(),
+        };
+        self.original_passphrase = match &host.auth {
+            AuthMethod::PrivateKey { passphrase, .. } => passphrase.clone(),
+            AuthMethod::Password(_) => None,
         };
         self.name.update(cx, |i, cx| i.set_value(host.name.clone(), window, cx));
         self.address.update(cx, |i, cx| i.set_value(host.address.clone(), window, cx));
@@ -92,7 +119,15 @@ impl HostDialog {
         let name = self.name.read(cx).value().trim().to_string();
         let address = self.address.read(cx).value().trim().to_string();
         let username = self.username.read(cx).value().trim().to_string();
-        let port = self.port.read(cx).value().trim().parse::<u16>().unwrap_or(22);
+        let port_raw = self.port.read(cx).value();
+        let port = match parse_port(&port_raw) {
+            Ok(port) => port,
+            Err(e) => {
+                self.error = Some(e);
+                cx.notify();
+                return;
+            }
+        };
         if let Err(e) = validate(&name, &address, port, &username) {
             self.error = Some(e);
             cx.notify();
@@ -105,7 +140,7 @@ impl HostDialog {
             let pass = self.key_passphrase.read(cx).value().to_string();
             AuthMethod::PrivateKey {
                 path: key_path,
-                passphrase: if pass.is_empty() { None } else { Some(pass) },
+                passphrase: resolve_passphrase(&pass, self.original_passphrase.as_deref()),
             }
         };
         let tags = self
@@ -175,7 +210,7 @@ impl gpui::Render for HostDialog {
 
 #[cfg(test)]
 mod tests {
-    use super::validate;
+    use super::{parse_port, resolve_passphrase, validate};
 
     #[test]
     fn validate_rejects_empty_fields() {
@@ -192,5 +227,29 @@ mod tests {
     #[test]
     fn validate_accepts_valid_host() {
         assert!(validate("name", "host", 22, "user").is_ok());
+    }
+
+    #[test]
+    fn parse_port_rejects_malformed_values() {
+        assert!(parse_port("").is_err());
+        assert!(parse_port("abc").is_err());
+        assert!(parse_port("0").is_err());
+        assert!(parse_port("70000").is_err());
+        assert!(parse_port("-22").is_err());
+    }
+
+    #[test]
+    fn parse_port_accepts_valid_values() {
+        assert_eq!(parse_port("22").unwrap(), 22);
+        assert_eq!(parse_port(" 2222 ").unwrap(), 2222);
+        assert_eq!(parse_port("65535").unwrap(), 65535);
+    }
+
+    #[test]
+    fn blank_passphrase_keeps_original() {
+        assert_eq!(resolve_passphrase("", Some("secret")), Some("secret".to_string()));
+        assert_eq!(resolve_passphrase("   ", Some("secret")), Some("secret".to_string()));
+        assert_eq!(resolve_passphrase("new", Some("secret")), Some("new".to_string()));
+        assert_eq!(resolve_passphrase("", None), None);
     }
 }

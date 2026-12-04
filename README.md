@@ -6,7 +6,7 @@ Desktop SSH client trên GPUI: quản lý host, terminal PTY tương tác, SFTP 
 
 - **Vault**: mã hoá danh sách host bằng Argon2id + AES-256-GCM; mở bằng master password. Tạo vault khi chạy lần đầu.
 - **Quản lý host**: thêm/sửa/xoá host, tìm kiếm, tag, port tuỳ ý, xác thực bằng password hoặc private key (+ passphrase).
-- **Terminal PTY thật**: nhiều tab cho mỗi host, emulator của `alacritty_terminal`, màu ANSI/truecolor, scrollback 10.000 dòng, selection, IME, resize theo cửa sổ, chạy được `vim`, `htop`, `tmux`.
+- **Terminal PTY thật**: nhiều tab cho mỗi host, emulator của `alacritty_terminal`, màu ANSI/truecolor, scrollback 10.000 dòng, selection, IME, resize theo cửa sổ; hỗ trợ ứng dụng toàn màn hình như `vim`, `htop`, `tmux` (chưa kiểm chứng bằng GUI).
 - **SFTP**: duyệt thư mục, Upload/Download, tạo thư mục, đổi tên, xoá (có xác nhận), ẩn/hiện file dot, path bar. Truyền file chia khối 4 MB, nhiều khối song song, có thanh tiến độ và nút Huỷ.
 - **Xem file**: mở file từ SFTP trong tab chỉ đọc, ảo hoá theo dòng, tô màu log (timestamp, level, module, key=value, JSON, stack trace Java/Python/Rust/Go/Node, ANSI), tìm kiếm regex Next/Prev, tail -f tự nhận diện truncate/rotate, cuộn ngang dòng dài. Đọc nhiều dải byte song song qua SFTP để không bị bó bởi RTT; giới hạn 256 MB (file lớn hơn chỉ xem 64 MB cuối).
 - **Host key**: trust-on-first-use với hộp thoại xác nhận fingerprint SHA256; lưu vào `known_hosts` riêng của app; từ chối nếu key thay đổi.
@@ -23,7 +23,7 @@ cargo run --release
 
 Lần đầu chương trình hỏi master password để tạo vault. Dữ liệu nằm trong thư mục dữ liệu của app (`directories::ProjectDirs("dev", "termicrab", "termicrab")`), gồm `vault.bin` và `known_hosts`.
 
-Phím tắt trong terminal: `Ctrl+Shift+C` copy selection, `Ctrl+Shift+V` paste. Mở file: bấm đúp vào file trong trình duyệt SFTP.
+Phím tắt clipboard trong terminal (`Ctrl+Shift+C`/`Ctrl+Shift+V`) chưa được triển khai. Mở file: bấm đúp vào file trong trình duyệt SFTP.
 
 ## Kiến trúc
 
@@ -79,6 +79,7 @@ Các test bao phủ: kết nối/từ chối host key đổi, PTY shell + resize
 
 ## Giới hạn hiện tại
 
+- Chưa kiểm chứng bằng GUI: các tính năng mới được kiểm tra bằng unit/integration test và `cargo check`, chưa chạy thử đầy đủ giao diện đồ hoạ (bao gồm `vim`/`htop`/`tmux` trong terminal).
 - Chỉ xác thực password + private key; chưa hỗ trợ keyboard-interactive/2FA, jump host, agent forwarding, port forwarding.
 - Khung xem file chỉ đọc; chưa sửa/lưu file; mới có highlight cho log (chưa highlight ngôn ngữ lập trình).
 - Chưa lọc dòng theo level, chưa collapse stack trace.

@@ -8,8 +8,6 @@ use gpui::{
     MouseDownEvent, ParentElement, Pixels, Render, ScrollDelta, ScrollWheelEvent, Styled,
     UTF16Selection, Window, div,
 };
-use tokio::sync::Mutex;
-
 use crate::{
     ssh::Pty,
     terminal::{
@@ -21,7 +19,7 @@ use crate::{
 
 pub struct TerminalView {
     engine: TerminalEngine,
-    pty: Option<Arc<Mutex<Pty>>>,
+    pty: Option<Arc<Pty>>,
     focus: FocusHandle,
     title: String,
     cols: usize,
@@ -41,7 +39,7 @@ impl TerminalView {
     }
 
     pub fn attach_pty(&mut self, pty: Pty, cx: &mut Context<Self>) {
-        let pty = Arc::new(Mutex::new(pty));
+        let pty = Arc::new(pty);
         self.pty = Some(pty.clone());
         self.pump_events(pty, cx);
     }
@@ -50,16 +48,16 @@ impl TerminalView {
         self.title.clone()
     }
 
-    fn send(&self, bytes: Vec<u8>) {
+    fn send(&self, bytes: Vec<u8>, cx: &mut Context<Self>) {
         if let Some(pty) = self.pty.clone() {
-            tokio::spawn(async move {
-                let pty = pty.lock().await;
+            cx.spawn(async move |_this, _cx| {
                 let _ = pty.write(&bytes).await;
-            });
+            })
+            .detach();
         }
     }
 
-    fn resize_to(&mut self, cols: usize, rows: usize, window: &mut Window, cx: &mut Context<Self>) {
+    fn resize_to(&mut self, cols: usize, rows: usize, cx: &mut Context<Self>) {
         if cols == self.cols && rows == self.rows {
             return;
         }
@@ -67,31 +65,31 @@ impl TerminalView {
         self.rows = rows;
         self.engine.resize(cols, rows);
         let pty = self.pty.clone();
-        let _ = window;
         cx.spawn(async move |_this, _cx| {
             if let Some(pty) = pty {
-                let pty = pty.lock().await;
                 let _ = pty.resize(cols as u16, rows as u16).await;
             }
         })
         .detach();
     }
 
-    fn pump_events(&self, pty: Arc<Mutex<Pty>>, cx: &mut Context<Self>) {
+    fn pump_events(&self, pty: Arc<Pty>, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
             loop {
-                let chunk = {
-                    let mut pty = pty.lock().await;
-                    pty.recv().await
-                };
-                let Some(chunk) = chunk else {
+                // Stop as soon as the view is gone; the weak handle fails to
+                // upgrade and the loop must not keep the PTY (and its SSH
+                // channel) alive.
+                if this.upgrade().is_none() {
+                    break;
+                }
+                let Some(chunk) = pty.recv().await else {
                     break;
                 };
-                let _ = this.update(cx, |this, cx| {
+                let updated = this.update(cx, |this, cx| {
                     this.engine.advance(&chunk);
                     for event in this.engine.events.drain() {
                         match event {
-                            Event::PtyWrite(text) => this.send(text.into_bytes()),
+                            Event::PtyWrite(text) => this.send(text.into_bytes(), cx),
                             Event::Title(title) => {
                                 this.title = title;
                                 cx.notify();
@@ -102,6 +100,9 @@ impl TerminalView {
                     }
                     cx.notify();
                 });
+                if updated.is_err() {
+                    break;
+                }
             }
         })
         .detach();
@@ -143,9 +144,9 @@ impl EntityInputHandler for TerminalView {
         _range: Option<std::ops::Range<usize>>,
         text: &str,
         _window: &mut Window,
-        _cx: &mut Context<Self>,
+        cx: &mut Context<Self>,
     ) {
-        self.send(text.as_bytes().to_vec());
+        self.send(text.as_bytes().to_vec(), cx);
     }
 
     fn replace_and_mark_text_in_range(
@@ -154,9 +155,9 @@ impl EntityInputHandler for TerminalView {
         new_text: &str,
         _new_selected_range: Option<std::ops::Range<usize>>,
         _window: &mut Window,
-        _cx: &mut Context<Self>,
+        cx: &mut Context<Self>,
     ) {
-        self.send(new_text.as_bytes().to_vec());
+        self.send(new_text.as_bytes().to_vec(), cx);
     }
 
     fn bounds_for_range(
@@ -180,23 +181,30 @@ impl EntityInputHandler for TerminalView {
 }
 
 impl Render for TerminalView {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl gpui::IntoElement {
-        let (cell_width, line_height) = cell_size(window, cx);
-        let cols = (f32::from(window.viewport_size().width) / f32::from(cell_width)).max(1.) as usize;
-        let rows =
-            (f32::from(window.viewport_size().height) / f32::from(line_height)).max(1.) as usize;
-        self.resize_to(cols, rows, window, cx);
-
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl gpui::IntoElement {
         let focus = self.focus.clone();
+        let view = cx.weak_entity();
         div()
+            // The terminal occupies this element, not the whole window. Derive the
+            // grid size from the painted child's bounds so the PTY matches what the
+            // element actually renders. A one-frame lag is fine.
+            .on_children_prepainted(move |bounds: Vec<Bounds<Pixels>>, window, cx| {
+                let Some(bounds) = bounds.first() else { return };
+                let (cell_width, line_height) = cell_size(window, cx);
+                let cols =
+                    (f32::from(bounds.size.width) / f32::from(cell_width)).max(1.) as usize;
+                let rows =
+                    (f32::from(bounds.size.height) / f32::from(line_height)).max(1.) as usize;
+                let _ = view.update(cx, |this, cx| this.resize_to(cols, rows, cx));
+            })
             .id("terminal-view")
             .size_full()
             .overflow_hidden()
             .track_focus(&focus)
             .key_context("Terminal")
-            .on_key_down(cx.listener(|this: &mut Self, event: &KeyDownEvent, _window, _cx| {
+            .on_key_down(cx.listener(|this: &mut Self, event: &KeyDownEvent, _window, cx| {
                 if let Some(bytes) = keys::encode_key(&event.keystroke, this.engine.mode()) {
-                    this.send(bytes);
+                    this.send(bytes, cx);
                 }
             }))
             .on_mouse_down(
@@ -215,7 +223,7 @@ impl Render for TerminalView {
                             _ => 0,
                         };
                         if let Some(bytes) = keys::encode_mouse_press(col, row, button, true, mode) {
-                            this.send(bytes);
+                            this.send(bytes, cx);
                         }
                     }
                     cx.notify();
@@ -230,9 +238,9 @@ impl Render for TerminalView {
                 };
                 if this.engine.mode().contains(TermMode::ALTERNATE_SCROLL) {
                     if lines > 0. {
-                        this.send(b"\x1b[A".to_vec());
+                        this.send(b"\x1b[A".to_vec(), cx);
                     } else {
-                        this.send(b"\x1b[B".to_vec());
+                        this.send(b"\x1b[B".to_vec(), cx);
                     }
                 } else {
                     this.engine.scroll(-lines as i32);

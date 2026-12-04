@@ -2,7 +2,7 @@
 
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex as StdMutex},
+    sync::Arc,
 };
 
 use gpui::prelude::*;
@@ -13,6 +13,7 @@ use tokio::sync::{Mutex, mpsc};
 use uuid::Uuid;
 
 use crate::{
+    editor::LogHighlighter,
     host::Host,
     ssh::{KeyPrompt, Pty, SftpClient, SshSession},
     terminal::TerminalEngine,
@@ -20,14 +21,22 @@ use crate::{
 };
 
 use super::{
+    editor_view::EditorView,
     host_dialog::{HostDialog, HostDialogEvent, HostDialogMode},
     sftp_view::{SftpEvent, SftpView},
     sidebar::{SidebarEvent, SidebarView},
-    tabs::{AppTab, PlaceholderView, TabKind, TabStrip, TabsEvent},
+    tabs::{AppTab, TabKind, TabStrip, TabsEvent},
     terminal_view::TerminalView,
 };
 
 struct PendingSftp {
+    host_id: Uuid,
+    host_name: String,
+    client: SftpClient,
+    path: String,
+}
+
+struct PendingFile {
     host_id: Uuid,
     host_name: String,
     client: SftpClient,
@@ -51,8 +60,12 @@ pub struct WorkspaceView {
     tab_strip: Entity<TabStrip>,
     dialog: Option<Entity<HostDialog>>,
     notice_tx: mpsc::UnboundedSender<KeyPrompt>,
-    pending_prompt: Option<KeyPrompt>,
+    /// Host-key prompts are queued so a second request cannot overwrite an
+    /// unanswered first one. The id addresses one entry from its buttons.
+    pending_prompt: Vec<(u64, KeyPrompt)>,
+    next_prompt_id: u64,
     pending_sftp: Vec<PendingSftp>,
+    pending_file: Vec<PendingFile>,
     error: Option<String>,
     disconnected: Vec<Uuid>,
 }
@@ -65,7 +78,9 @@ impl WorkspaceView {
             let prompt = { rx.lock().await.recv().await };
             let Some(prompt) = prompt else { break };
             let _ = this.update(cx, |this, cx| {
-                this.pending_prompt = Some(prompt);
+                this.next_prompt_id = this.next_prompt_id.wrapping_add(1);
+                let id = this.next_prompt_id;
+                this.pending_prompt.push((id, prompt));
                 cx.notify();
             });
         });
@@ -83,12 +98,15 @@ impl WorkspaceView {
             tab_strip,
             dialog: None,
             notice_tx,
-            pending_prompt: None,
+            pending_prompt: Vec::new(),
+            next_prompt_id: 0,
             pending_sftp: Vec::new(),
+            pending_file: Vec::new(),
             error: None,
             disconnected: Vec::new(),
         };
         this.refresh_hosts(cx);
+        this.watch_connections(cx);
 
         cx.subscribe_in(&this.sidebar, window, |this, _, event, window, cx| {
             match event {
@@ -99,6 +117,7 @@ impl WorkspaceView {
                         this.error = Some(err.to_string());
                     }
                     this.sessions.remove(&host.id);
+                    this.disconnected.retain(|id| *id != host.id);
                     this.refresh_hosts(cx);
                 }
                 SidebarEvent::OpenTerminal(host) => this.open_host_terminal(host.clone(), cx),
@@ -133,6 +152,36 @@ impl WorkspaceView {
         self.sidebar.update(cx, |sidebar, cx| sidebar.set_hosts(hosts, cx));
     }
 
+    /// Poll the live sessions so a dropped SSH connection actually surfaces the
+    /// banner + Reconnect button instead of going unnoticed.
+    fn watch_connections(&self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| loop {
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            let updated = this.update(cx, |this, cx| {
+                let mut newly_closed = Vec::new();
+                for (host_id, session) in &this.sessions {
+                    if session.handle.is_closed() && !this.disconnected.contains(host_id) {
+                        newly_closed.push(*host_id);
+                    }
+                }
+                if !newly_closed.is_empty() {
+                    this.disconnected.extend(newly_closed);
+                    cx.notify();
+                }
+            });
+            if updated.is_err() {
+                break;
+            }
+        })
+        .detach();
+    }
+
+    fn mark_disconnected(&mut self, host_id: Uuid) {
+        if !self.disconnected.contains(&host_id) {
+            self.disconnected.push(host_id);
+        }
+    }
+
     fn sync_tabs(&mut self, cx: &mut Context<Self>) {
         let tabs = self
             .tabs
@@ -145,6 +194,7 @@ impl WorkspaceView {
                     TabKind::Sftp(view) => TabKind::Sftp(view.clone()),
                     TabKind::File(view) => TabKind::File(view.clone()),
                 },
+                file_path: tab.file_path.clone(),
             })
             .collect();
         self.tab_strip
@@ -194,10 +244,7 @@ impl WorkspaceView {
         cx.notify();
     }
 
-    fn session_for(
-        &self,
-        host: &Host,
-    ) -> Option<Arc<SshSession>> {
+    fn session_for(&self, host: &Host) -> Option<Arc<SshSession>> {
         self.sessions.get(&host.id).cloned()
     }
 
@@ -213,6 +260,7 @@ impl WorkspaceView {
                 Ok(session) => session,
                 Err(err) => {
                     let _ = this.update(cx, |this, cx| {
+                        this.mark_disconnected(host.id);
                         this.error = Some(format!("{}: {}", host.name, err));
                         cx.notify();
                     });
@@ -223,6 +271,7 @@ impl WorkspaceView {
                 Ok(pty) => pty,
                 Err(err) => {
                     let _ = this.update(cx, |this, cx| {
+                        this.mark_disconnected(host.id);
                         this.error = Some(format!("{}: {}", host.name, err));
                         cx.notify();
                     });
@@ -238,6 +287,7 @@ impl WorkspaceView {
                     host_id: host.id,
                     title: format!("{} — terminal", host.name),
                     kind: TabKind::Terminal(view),
+                    file_path: None,
                 });
                 this.requests.push(TabRequest::Terminal);
                 this.active = Some(this.tabs.len() - 1);
@@ -267,6 +317,7 @@ impl WorkspaceView {
                 Ok(pty) => pty,
                 Err(err) => {
                     let _ = this.update(cx, |this, cx| {
+                        this.mark_disconnected(id);
                         this.error = Some(format!("{name}: {err}"));
                         cx.notify();
                     });
@@ -280,6 +331,7 @@ impl WorkspaceView {
                     host_id: id,
                     title: format!("{name} — terminal"),
                     kind: TabKind::Terminal(view),
+                    file_path: None,
                 });
                 this.requests.push(TabRequest::Terminal);
                 this.active = Some(this.tabs.len() - 1);
@@ -321,6 +373,7 @@ impl WorkspaceView {
             self.requests.remove(index);
         }
         self.pending_sftp.retain(|pending| pending.host_id != host_id);
+        self.pending_file.retain(|pending| pending.host_id != host_id);
         self.active = None;
         self.disconnected.retain(|id| *id != host_id);
         for spec in specs {
@@ -343,6 +396,7 @@ impl WorkspaceView {
                 Ok(session) => session,
                 Err(err) => {
                     let _ = this.update(cx, |this, cx| {
+                        this.mark_disconnected(host_id);
                         this.error = Some(format!("{name}: {err}"));
                         cx.notify();
                     });
@@ -353,6 +407,7 @@ impl WorkspaceView {
                 Ok(client) => client,
                 Err(err) => {
                     let _ = this.update(cx, |this, cx| {
+                        this.mark_disconnected(host_id);
                         this.error = Some(format!("{name}: {err}"));
                         cx.notify();
                     });
@@ -392,6 +447,7 @@ impl WorkspaceView {
             host_id,
             title: format!("{host_name} — SFTP"),
             kind: TabKind::Sftp(view),
+            file_path: None,
         });
         self.requests.push(TabRequest::Sftp(path));
         self.active = Some(self.tabs.len() - 1);
@@ -399,22 +455,126 @@ impl WorkspaceView {
     }
 
     fn open_file_at(&mut self, host_id: Uuid, path: String, cx: &mut Context<Self>) {
-        let name = self
-            .vault
-            .hosts()
+        // Opening the same remote file twice should focus the existing tab.
+        if let Some(index) = self.focus_file_tab(host_id, &path) {
+            self.active = Some(index);
+            self.sync_tabs(cx);
+            return;
+        }
+
+        let Some(host) = self.vault.hosts().iter().find(|h| h.id == host_id).cloned() else {
+            return;
+        };
+        let name = host.name.clone();
+        let sessions = self.sessions.clone();
+        let notice = self.notice_tx.clone();
+        cx.spawn(async move |this, cx| {
+            let session = match Self::connect_session_static(&host, sessions, notice).await {
+                Ok(session) => session,
+                Err(err) => {
+                    let _ = this.update(cx, |this, cx| {
+                        this.mark_disconnected(host_id);
+                        this.error = Some(format!("{name}: {err}"));
+                        cx.notify();
+                    });
+                    return;
+                }
+            };
+            let client = match SftpClient::open(session.handle.clone()).await {
+                Ok(client) => client,
+                Err(err) => {
+                    let _ = this.update(cx, |this, cx| {
+                        this.mark_disconnected(host_id);
+                        this.error = Some(format!("{name}: {err}"));
+                        cx.notify();
+                    });
+                    return;
+                }
+            };
+            let _ = this.update(cx, |this, cx| {
+                this.sessions.insert(host_id, session);
+                this.disconnected.retain(|id| *id != host_id);
+                this.pending_file.push(PendingFile {
+                    host_id,
+                    host_name: name,
+                    client,
+                    path,
+                });
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn focus_file_tab(&self, host_id: Uuid, path: &str) -> Option<usize> {
+        self.tabs
             .iter()
-            .find(|h| h.id == host_id)
-            .map(|h| h.name.clone())
-            .unwrap_or_default();
-        let view = cx.new(|_| PlaceholderView::new(format!("{name}: {path}")));
+            .position(|tab| tab.host_id == host_id && tab.file_path.as_deref() == Some(path))
+    }
+
+    fn install_file(
+        &mut self,
+        pending: PendingFile,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let PendingFile { host_id, host_name, client, path } = pending;
+        // A concurrent open may have installed this file already.
+        if let Some(index) = self.focus_file_tab(host_id, &path) {
+            self.active = Some(index);
+            self.sync_tabs(cx);
+            return;
+        }
+        let view = cx.new(|cx| {
+            EditorView::new(
+                client,
+                path.clone(),
+                Arc::new(LogHighlighter::new()),
+                window,
+                cx,
+            )
+        });
+        let name = path
+            .rsplit('/')
+            .next()
+            .filter(|name| !name.is_empty())
+            .map(str::to_string)
+            .unwrap_or(host_name);
         self.tabs.push(AppTab {
             host_id,
-            title: path.rsplit('/').next().unwrap_or(&path).to_string(),
+            title: name,
             kind: TabKind::File(view),
+            file_path: Some(path.clone()),
         });
         self.requests.push(TabRequest::File(path));
         self.active = Some(self.tabs.len() - 1);
         self.sync_tabs(cx);
+    }
+
+    fn answer_prompt(&mut self, id: u64, accept: bool, cx: &mut Context<Self>) {
+        if let Some(index) = self
+            .pending_prompt
+            .iter()
+            .position(|(prompt_id, _)| *prompt_id == id)
+        {
+            let (_, prompt) = self.pending_prompt.remove(index);
+            let _ = prompt.response.send(accept);
+            cx.notify();
+        }
+    }
+
+    fn disconnect_host(&mut self, host_id: Uuid, cx: &mut Context<Self>) {
+        if let Some(session) = self.sessions.remove(&host_id) {
+            let handle = session.handle.clone();
+            cx.spawn(async move |_this, _cx| {
+                let _ = handle
+                    .disconnect(russh::Disconnect::ByApplication, "", "en")
+                    .await;
+            })
+            .detach();
+        }
+        self.mark_disconnected(host_id);
+        cx.notify();
     }
 }
 
@@ -425,6 +585,14 @@ impl Render for WorkspaceView {
             cx.defer_in(window, move |this, window, cx| {
                 for pending in pending {
                     this.install_sftp(pending, window, cx);
+                }
+            });
+        }
+        if !self.pending_file.is_empty() {
+            let pending = std::mem::take(&mut self.pending_file);
+            cx.defer_in(window, move |this, window, cx| {
+                for pending in pending {
+                    this.install_file(pending, window, cx);
                 }
             });
         }
@@ -472,32 +640,68 @@ impl Render for WorkspaceView {
             );
         }
 
-        if let Some(prompt) = self.pending_prompt.take() {
-            let response = Arc::new(StdMutex::new(Some(prompt.response)));
-            let host = prompt.host;
-            let fingerprint = prompt.fingerprint;
-            let accept = response.clone();
-            let reject = response;
-            let dialog = v_flex()
-                .gap(px(12.))
-                .p(px(20.))
-                .bg(cx.theme().background)
-                .border_1()
-                .border_color(cx.theme().border)
-                .rounded(px(8.))
-                .child(format!("Host key mới cho {host}"))
-                .child(format!("SHA256: {fingerprint}"))
-                .child(
-                    h_flex().gap(px(8.))
-                        .child(Button::new("key-accept").label("Chấp nhận").primary().on_click(cx.listener(move |_, _, _, _| {
-                            if let Some(tx) = accept.lock().unwrap().take() { let _ = tx.send(true); }
-                        })))
-                        .child(Button::new("key-reject").label("Từ chối").on_click(cx.listener(move |_, _, _, _| {
-                            if let Some(tx) = reject.lock().unwrap().take() { let _ = tx.send(false); }
-                        }))),
+        if !self.pending_prompt.is_empty() {
+            let mut dialogs = Vec::with_capacity(self.pending_prompt.len());
+            for (id, prompt) in &self.pending_prompt {
+                let id = *id;
+                let host = prompt.host.clone();
+                let fingerprint = prompt.fingerprint.clone();
+                dialogs.push(
+                    v_flex()
+                        .gap(px(12.))
+                        .p(px(20.))
+                        .bg(cx.theme().background)
+                        .border_1()
+                        .border_color(cx.theme().border)
+                        .rounded(px(8.))
+                        .child(format!("Host key mới cho {host}"))
+                        .child(format!("SHA256: {fingerprint}"))
+                        .child(
+                            h_flex()
+                                .gap(px(8.))
+                                .child(
+                                    Button::new(("key-accept", id))
+                                        .label("Chấp nhận")
+                                        .primary()
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.answer_prompt(id, true, cx)
+                                        })),
+                                )
+                                .child(
+                                    Button::new(("key-reject", id))
+                                        .label("Từ chối")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.answer_prompt(id, false, cx)
+                                        })),
+                                ),
+                        ),
                 );
+            }
             root = root.child(
-                div().absolute().inset_0().flex().items_center().justify_center().bg(gpui::rgba(0x00000099)).child(dialog),
+                div()
+                    .absolute()
+                    .inset_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .bg(gpui::rgba(0x00000099))
+                    .child(v_flex().gap(px(12.)).children(dialogs)),
+            );
+        }
+
+        let active_host = self
+            .active
+            .and_then(|index| self.tabs.get(index))
+            .map(|tab| tab.host_id)
+            .filter(|host_id| self.sessions.contains_key(host_id));
+        let mut strip = h_flex().items_center().child(self.tab_strip.clone());
+        if let Some(host_id) = active_host {
+            strip = strip.child(
+                Button::new("disconnect-host")
+                    .label("Disconnect")
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.disconnect_host(host_id, cx)
+                    })),
             );
         }
 
@@ -505,7 +709,7 @@ impl Render for WorkspaceView {
             v_flex()
                 .flex_1()
                 .min_w_0()
-                .child(self.tab_strip.clone())
+                .child(strip)
                 .child(
                     div()
                         .flex_1()

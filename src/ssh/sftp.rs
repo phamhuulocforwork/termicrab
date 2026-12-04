@@ -190,14 +190,19 @@ impl SftpClient {
         F: Fn(TransferProgress) + Send + Sync + 'static,
     {
         let total = tokio::fs::metadata(local).await?.len();
-        // Create/truncate once; chunk handles then open with WRITE only.
-        self.sftp.create(remote).await?.close().await?;
+        // Stage into a sibling path so cancellation or failure never truncates
+        // or partially overwrites an existing remote file. The final target is
+        // only replaced by the rename below, after every chunk succeeds.
+        let staging = format!("{remote}.termicrab-partial");
+        // Create/truncate the staging file once; chunk handles then open with
+        // WRITE only.
+        self.sftp.create(&staging).await?.close().await?;
         let done = Arc::new(AtomicU64::new(0));
         let progress = Arc::new(progress);
         let local = Arc::new(local.to_path_buf());
         let results = for_each_limited(chunk_ranges(total), TRANSFER_CONCURRENCY, |(offset, len)| {
             let client = self.clone();
-            let remote = remote.to_string();
+            let staging_path = staging.clone();
             let local = local.clone();
             let done = done.clone();
             let progress = progress.clone();
@@ -223,7 +228,7 @@ impl SftpClient {
                 }
                 let mut target = client
                     .sftp
-                    .open_with_flags(remote.as_str(), OpenFlags::WRITE)
+                    .open_with_flags(staging_path.as_str(), OpenFlags::WRITE)
                     .await?;
                 target.seek(SeekFrom::Start(offset)).await?;
                 target.write_all(&data).await?;
@@ -236,7 +241,25 @@ impl SftpClient {
         })
         .await;
         if let Some(error) = results.into_iter().find_map(Result::err) {
+            let _ = self.sftp.remove_file(&staging).await;
             return Err(error);
+        }
+        if cancel.is_cancelled() {
+            let _ = self.sftp.remove_file(&staging).await;
+            return Err(anyhow!("transfer cancelled"));
+        }
+        // SFTP v3 RENAME refuses to replace an existing target, so clear it
+        // first. Reaching here means every chunk succeeded; cancellation and
+        // chunk errors returned above without touching the original file.
+        if self.sftp.metadata(remote).await.is_ok() {
+            if let Err(error) = self.sftp.remove_file(remote).await {
+                let _ = self.sftp.remove_file(&staging).await;
+                return Err(error.into());
+            }
+        }
+        if let Err(error) = self.sftp.rename(&staging, remote).await {
+            let _ = self.sftp.remove_file(&staging).await;
+            return Err(error.into());
         }
         Ok(())
     }

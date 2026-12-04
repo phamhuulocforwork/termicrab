@@ -2,3 +2,7 @@
 /zed/
 .superpowers/
 *.tmp
+/docker/ssh-lab/keys/*
+!/docker/ssh-lab/keys/.gitkeep
+/docker/ssh-lab/fixtures/
+/docker/ssh-lab/.env

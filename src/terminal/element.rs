@@ -17,8 +17,11 @@ use gpui::{
 use super::{EventProxy, palette};
 
 /// Map an alacritty grid point to a screen row, accounting for scrollback.
+///
+/// `Line(0)` is the top visible row when not scrolled back; scrollback lines
+/// are negative.
 pub(crate) fn screen_row(point: Point, display_offset: usize) -> usize {
-    (point.line.0 + display_offset as i32 + 1).max(0) as usize
+    (point.line.0 + display_offset as i32).max(0) as usize
 }
 
 /// Cell size derived from the window's current text style.
@@ -38,6 +41,61 @@ struct CellView {
     bg: gpui::Rgba,
     flags: Flags,
     zero_width: bool,
+}
+
+/// Style shared by every cell in a shaped text run.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct RunStyle {
+    fg: gpui::Rgba,
+    underlined: bool,
+    strikethrough: bool,
+}
+
+/// A contiguous group of cells with one style, painted at an explicit column.
+#[derive(Clone, Debug, PartialEq)]
+struct GlyphRun {
+    /// First grid column covered by the run.
+    column: usize,
+    /// Text of the run, with interior spaces preserved.
+    text: String,
+    style: RunStyle,
+}
+
+/// Group a row of cells into `(column, text, style)` runs.
+///
+/// Adjacent cells join a run only when they share a style and are contiguous
+/// in columns, so styled runs keep their true horizontal origin instead of
+/// being packed to the left. Ordinary spaces are kept so words stay separated.
+fn glyph_runs(row: &[Option<CellView>]) -> Vec<GlyphRun> {
+    let mut runs: Vec<GlyphRun> = Vec::new();
+    // First column after the most recently seen cell. The wide spacer column
+    // is absent from `row`, so a cell after a wide char lands past this and
+    // starts a fresh run at its true column.
+    let mut end_column = 0;
+    for (column, slot) in row.iter().enumerate() {
+        let Some(cell) = slot else {
+            continue;
+        };
+        let style = RunStyle {
+            fg: cell.fg,
+            underlined: cell.flags.intersects(Flags::ALL_UNDERLINES),
+            strikethrough: cell.flags.contains(Flags::STRIKEOUT),
+        };
+        if let Some(run) = runs.last_mut() {
+            if run.style == style && end_column == column {
+                run.text.push(cell.c);
+                end_column = column + 1;
+                continue;
+            }
+        }
+        runs.push(GlyphRun {
+            column,
+            text: cell.c.to_string(),
+            style,
+        });
+        end_column = column + 1;
+    }
+    runs
 }
 
 pub struct TerminalElement<V: 'static> {
@@ -131,7 +189,9 @@ impl<V: 'static + gpui::EntityInputHandler> Element for TerminalElement<V> {
                 continue;
             }
             let c = indexed.cell.c;
-            if c == '\0' || c == ' ' || flags.contains(Flags::HIDDEN) {
+            // Keep ordinary spaces: they separate words and preserve the
+            // column of styled runs. Only blank spacer/control cells skip.
+            if c == '\0' || flags.contains(Flags::HIDDEN) {
                 continue;
             }
             let (mut fg, mut bg) = (
@@ -156,7 +216,7 @@ impl<V: 'static + gpui::EntityInputHandler> Element for TerminalElement<V> {
             let mut col = 0;
             while col < cols {
                 let grid_point = Point::new(
-                    Line(row as i32 - content.display_offset as i32 - 1),
+                    Line(row as i32 - content.display_offset as i32),
                     Column(col),
                 );
                 let selected = content
@@ -236,63 +296,47 @@ impl<V: 'static + gpui::EntityInputHandler> Element for TerminalElement<V> {
             }
         }
 
-        // Glyphs, grouped into runs with identical style.
+        // Glyphs, grouped into runs with identical style. Each run is painted
+        // at its own column so styled spans and spaces keep their position.
         let font = window.text_style().font();
         let font_size = window.text_style().font_size.to_pixels(window.rem_size());
         for (row, grid_row) in grid.iter().enumerate() {
-            let mut text = String::new();
-            let mut runs: Vec<TextRun> = Vec::new();
-            for cell_view in grid_row.iter() {
-                let Some(cell) = cell_view.as_ref() else {
+            for run in glyph_runs(grid_row) {
+                // Nothing to draw for runs made only of blanks; their
+                // backgrounds were already painted above.
+                if run.text.chars().all(|c| c == ' ') {
                     continue;
-                };
-                let fg = gpui::Hsla::from(cell.fg);
-                let underline = if cell.flags.intersects(Flags::ALL_UNDERLINES) {
-                    Some(UnderlineStyle {
-                        thickness: px(1.),
-                        color: Some(fg),
-                        wavy: false,
-                    })
-                } else {
-                    None
-                };
-                let strikethrough = if cell.flags.contains(Flags::STRIKEOUT) {
-                    Some(StrikethroughStyle {
-                        thickness: px(1.),
-                        color: Some(fg),
-                    })
-                } else {
-                    None
-                };
-                let same = runs.last().map(|run| {
-                    run.color == fg
-                        && run.underline == underline
-                        && run.strikethrough == strikethrough
-                });
-                if same != Some(true) {
-                    runs.push(TextRun {
-                        len: 0,
-                        font: font.clone(),
-                        color: fg,
-                        background_color: None,
-                        underline,
-                        strikethrough,
-                    });
                 }
-                text.push(cell.c);
-                runs.last_mut().unwrap().len += cell.c.len_utf8();
+                let fg = gpui::Hsla::from(run.style.fg);
+                let underline = run.style.underlined.then(|| UnderlineStyle {
+                    thickness: px(1.),
+                    color: Some(fg),
+                    wavy: false,
+                });
+                let strikethrough = run.style.strikethrough.then(|| StrikethroughStyle {
+                    thickness: px(1.),
+                    color: Some(fg),
+                });
+                let text = TextRun {
+                    len: run.text.len(),
+                    font: font.clone(),
+                    color: fg,
+                    background_color: None,
+                    underline,
+                    strikethrough,
+                };
+                let line = window.text_system().shape_line(
+                    SharedString::from(run.text),
+                    font_size,
+                    &[text],
+                    None,
+                );
+                let origin = point(
+                    bounds.origin.x + px(run.column as f32 * cell_w),
+                    bounds.origin.y + px(row as f32 * line_h),
+                );
+                let _ = line.paint(origin, line_height, window, cx);
             }
-            if text.is_empty() {
-                continue;
-            }
-            let line = window
-                .text_system()
-                .shape_line(SharedString::from(text), font_size, &runs, None);
-            let origin = point(
-                bounds.origin.x,
-                bounds.origin.y + px(row as f32 * line_h),
-            );
-            let _ = line.paint(origin, line_height, window, cx);
         }
 
         // Scroll indicator when scrolled back.
@@ -318,14 +362,71 @@ impl<V: 'static + gpui::EntityInputHandler> Element for TerminalElement<V> {
 #[cfg(test)]
 mod tests {
     use alacritty_terminal::index::{Column, Line, Point};
+    use alacritty_terminal::term::cell::Flags;
+    use gpui::rgb;
 
-    use super::screen_row;
+    use super::{CellView, GlyphRun, RunStyle, glyph_runs, screen_row};
+
+    fn cell(c: char, fg: gpui::Rgba) -> CellView {
+        CellView {
+            c,
+            fg,
+            bg: rgb(0x000000),
+            flags: Flags::empty(),
+            zero_width: false,
+        }
+    }
 
     #[test]
-    fn screen_row_maps_display_offset() {
-        let top = Point::new(Line(-1), Column(0));
+    fn screen_row_uses_top_visible_row_as_zero() {
+        let top = Point::new(Line(0), Column(0));
         assert_eq!(screen_row(top, 0), 0);
         assert_eq!(screen_row(top, 3), 3);
-        assert_eq!(screen_row(Point::new(Line(2), Column(0)), 0), 3);
+        assert_eq!(screen_row(Point::new(Line(2), Column(0)), 0), 2);
+    }
+
+    #[test]
+    fn glyph_runs_preserve_spaces_and_split_at_style_changes() {
+        let white = rgb(0xffffff);
+        let red = rgb(0xff0000);
+        let row = vec![
+            Some(cell('h', white)),
+            Some(cell('i', white)),
+            Some(cell(' ', white)),
+            Some(cell('x', red)),
+        ];
+        let runs = glyph_runs(&row);
+        assert_eq!(runs.len(), 2);
+        assert_eq!(
+            runs[0],
+            GlyphRun {
+                column: 0,
+                text: "hi ".to_string(),
+                style: RunStyle {
+                    fg: white,
+                    underlined: false,
+                    strikethrough: false,
+                },
+            }
+        );
+        assert_eq!(runs[1].column, 3);
+        assert_eq!(runs[1].text, "x");
+        assert_eq!(runs[1].style.fg, red);
+    }
+
+    #[test]
+    fn glyph_runs_resume_at_column_after_a_wide_char() {
+        let white = rgb(0xffffff);
+        let row = vec![
+            Some(cell('漢', white)),
+            None, // wide-char spacer column is not stored
+            Some(cell('x', white)),
+        ];
+        let runs = glyph_runs(&row);
+        assert_eq!(runs.len(), 2);
+        assert_eq!(runs[0].column, 0);
+        assert_eq!(runs[0].text, "漢");
+        assert_eq!(runs[1].column, 2);
+        assert_eq!(runs[1].text, "x");
     }
 }
