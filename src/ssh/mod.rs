@@ -3,4 +3,5 @@ pub mod pty;
 pub mod session;
 pub mod sftp;
 
+pub use pty::Pty;
 pub use sftp::{join_remote, parent_remote, FileMeta, SftpClient};

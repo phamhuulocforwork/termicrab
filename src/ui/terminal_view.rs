@@ -1,0 +1,248 @@
+//! An interactive terminal tab: GPUI view around an alacritty grid and a PTY channel.
+
+use std::sync::Arc;
+
+use alacritty_terminal::{event::Event, term::TermMode};
+use gpui::{
+    Bounds, Context, EntityInputHandler, FocusHandle, InteractiveElement, KeyDownEvent, MouseButton,
+    MouseDownEvent, ParentElement, Pixels, Render, ScrollDelta, ScrollWheelEvent, Styled,
+    UTF16Selection, Window, div,
+};
+use tokio::sync::Mutex;
+
+use crate::{
+    ssh::Pty,
+    terminal::{
+        TerminalEngine,
+        element::{TerminalElement, cell_size},
+        keys,
+    },
+};
+
+pub struct TerminalView {
+    engine: TerminalEngine,
+    pty: Option<Arc<Mutex<Pty>>>,
+    focus: FocusHandle,
+    title: String,
+    cols: usize,
+    rows: usize,
+}
+
+impl TerminalView {
+    pub fn new(engine: TerminalEngine, cx: &mut Context<Self>) -> Self {
+        Self {
+            engine,
+            pty: None,
+            focus: cx.focus_handle(),
+            title: "terminal".to_string(),
+            cols: 80,
+            rows: 24,
+        }
+    }
+
+    pub fn attach_pty(&mut self, pty: Pty, cx: &mut Context<Self>) {
+        let pty = Arc::new(Mutex::new(pty));
+        self.pty = Some(pty.clone());
+        self.pump_events(pty, cx);
+    }
+
+    pub fn title(&self) -> String {
+        self.title.clone()
+    }
+
+    fn send(&self, bytes: Vec<u8>) {
+        if let Some(pty) = self.pty.clone() {
+            tokio::spawn(async move {
+                let pty = pty.lock().await;
+                let _ = pty.write(&bytes).await;
+            });
+        }
+    }
+
+    fn resize_to(&mut self, cols: usize, rows: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if cols == self.cols && rows == self.rows {
+            return;
+        }
+        self.cols = cols;
+        self.rows = rows;
+        self.engine.resize(cols, rows);
+        let pty = self.pty.clone();
+        let _ = window;
+        cx.spawn(async move |_this, _cx| {
+            if let Some(pty) = pty {
+                let pty = pty.lock().await;
+                let _ = pty.resize(cols as u16, rows as u16).await;
+            }
+        })
+        .detach();
+    }
+
+    fn pump_events(&self, pty: Arc<Mutex<Pty>>, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            loop {
+                let chunk = {
+                    let mut pty = pty.lock().await;
+                    pty.recv().await
+                };
+                let Some(chunk) = chunk else {
+                    break;
+                };
+                let _ = this.update(cx, |this, cx| {
+                    this.engine.advance(&chunk);
+                    for event in this.engine.events.drain() {
+                        match event {
+                            Event::PtyWrite(text) => this.send(text.into_bytes()),
+                            Event::Title(title) => {
+                                this.title = title;
+                                cx.notify();
+                            }
+                            Event::Wakeup | Event::Bell => cx.notify(),
+                            _ => {}
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+}
+
+impl EntityInputHandler for TerminalView {
+    fn text_for_range(
+        &mut self,
+        _range: std::ops::Range<usize>,
+        _adjusted_range: &mut Option<std::ops::Range<usize>>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<String> {
+        None
+    }
+
+    fn selected_text_range(
+        &mut self,
+        _ignore_disabled_input: bool,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<UTF16Selection> {
+        None
+    }
+
+    fn marked_text_range(
+        &self,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<std::ops::Range<usize>> {
+        None
+    }
+
+    fn unmark_text(&mut self, _window: &mut Window, _cx: &mut Context<Self>) {}
+
+    fn replace_text_in_range(
+        &mut self,
+        _range: Option<std::ops::Range<usize>>,
+        text: &str,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) {
+        self.send(text.as_bytes().to_vec());
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        _range: Option<std::ops::Range<usize>>,
+        new_text: &str,
+        _new_selected_range: Option<std::ops::Range<usize>>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) {
+        self.send(new_text.as_bytes().to_vec());
+    }
+
+    fn bounds_for_range(
+        &mut self,
+        _range_utf16: std::ops::Range<usize>,
+        _element_bounds: Bounds<Pixels>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<Bounds<Pixels>> {
+        None
+    }
+
+    fn character_index_for_point(
+        &mut self,
+        _point: gpui::Point<Pixels>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<usize> {
+        None
+    }
+}
+
+impl Render for TerminalView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl gpui::IntoElement {
+        let (cell_width, line_height) = cell_size(window, cx);
+        let cols = (f32::from(window.viewport_size().width) / f32::from(cell_width)).max(1.) as usize;
+        let rows =
+            (f32::from(window.viewport_size().height) / f32::from(line_height)).max(1.) as usize;
+        self.resize_to(cols, rows, window, cx);
+
+        let focus = self.focus.clone();
+        div()
+            .id("terminal-view")
+            .size_full()
+            .overflow_hidden()
+            .track_focus(&focus)
+            .key_context("Terminal")
+            .on_key_down(cx.listener(|this: &mut Self, event: &KeyDownEvent, _window, _cx| {
+                if let Some(bytes) = keys::encode_key(&event.keystroke, this.engine.mode()) {
+                    this.send(bytes);
+                }
+            }))
+            .on_mouse_down(
+                gpui::MouseButton::Left,
+                cx.listener(|this: &mut Self, event: &MouseDownEvent, window, cx| {
+                    this.focus.focus(window);
+                    let (cell_width, line_height) = cell_size(window, cx);
+                    let col = (f32::from(event.position.x) / f32::from(cell_width)).max(0.) as usize;
+                    let row = (f32::from(event.position.y) / f32::from(line_height)).max(0.) as usize;
+                    let mode = this.engine.mode();
+                    if mode.intersects(TermMode::MOUSE_MODE) {
+                        let button = match event.button {
+                            MouseButton::Left => 0,
+                            MouseButton::Middle => 1,
+                            MouseButton::Right => 2,
+                            _ => 0,
+                        };
+                        if let Some(bytes) = keys::encode_mouse_press(col, row, button, true, mode) {
+                            this.send(bytes);
+                        }
+                    }
+                    cx.notify();
+                }),
+            )
+            .on_scroll_wheel(cx.listener(|this: &mut Self, event: &ScrollWheelEvent, window, cx| {
+                let lines = match event.delta {
+                    ScrollDelta::Lines(lines) => lines.y,
+                    ScrollDelta::Pixels(pixels) => {
+                        f32::from(pixels.y) / f32::from(window.line_height())
+                    }
+                };
+                if this.engine.mode().contains(TermMode::ALTERNATE_SCROLL) {
+                    if lines > 0. {
+                        this.send(b"\x1b[A".to_vec());
+                    } else {
+                        this.send(b"\x1b[B".to_vec());
+                    }
+                } else {
+                    this.engine.scroll(-lines as i32);
+                    cx.notify();
+                }
+            }))
+            .child(TerminalElement {
+                term: self.engine.term.clone(),
+                focus,
+                view: cx.entity(),
+            })
+    }
+}

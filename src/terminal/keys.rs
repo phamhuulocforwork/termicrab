@@ -69,6 +69,30 @@ pub fn encode_key(stroke: &Keystroke, mode: TermMode) -> Option<Vec<u8>> {
     Some(bytes)
 }
 
+/// Encode a mouse press/release when the terminal has enabled mouse reporting.
+/// Coordinates are zero-based cell positions; protocols use one-based coords.
+pub fn encode_mouse_press(
+    col: usize,
+    row: usize,
+    button: u8,
+    press: bool,
+    mode: TermMode,
+) -> Option<Vec<u8>> {
+    if !mode.intersects(TermMode::MOUSE_MODE | TermMode::SGR_MOUSE) {
+        return None;
+    }
+    if mode.contains(TermMode::SGR_MOUSE) {
+        let kind = if press { 'M' } else { 'm' };
+        return Some(format!("\x1b[<{button};{};{}{kind}", col + 1, row + 1).into_bytes());
+    }
+    let b = 32 + button + if press { 0 } else { 3 };
+    // X10 cannot encode coordinates > 223.
+    if col >= 223 || row >= 223 {
+        return None;
+    }
+    Some(vec![0x1b, b'[', b'M', b, (col + 1) as u8 + 32, (row + 1) as u8 + 32])
+}
+
 #[cfg(test)]
 mod tests {
     use alacritty_terminal::term::TermMode;
@@ -140,5 +164,17 @@ mod tests {
     #[test]
     fn regular_text_is_not_encoded_here() {
         assert_eq!(encode_key(&stroke("a"), TermMode::NONE), None);
+    }
+
+    #[test]
+    fn mouse_press_uses_sgr_when_enabled() {
+        assert_eq!(
+            encode_mouse_press(3, 4, 0, true, TermMode::SGR_MOUSE),
+            Some(b"\x1b[<0;4;5M".to_vec())
+        );
+        assert_eq!(
+            encode_mouse_press(3, 4, 0, true, TermMode::MOUSE_REPORT_CLICK),
+            Some(b"\x1b[M $%".to_vec())
+        );
     }
 }

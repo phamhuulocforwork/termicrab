@@ -1,3 +1,4 @@
+pub mod element;
 pub mod keys;
 pub mod palette;
 

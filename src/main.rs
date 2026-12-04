@@ -1,6 +1,4 @@
-mod ui;
-
-use termicrab::{host, ssh, vault};
+use termicrab::ui;
 
 use gpui::*;
 use gpui_component::Root;

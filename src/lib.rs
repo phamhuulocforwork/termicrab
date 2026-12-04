@@ -3,4 +3,5 @@
 pub mod host;
 pub mod ssh;
 pub mod terminal;
+pub mod ui;
 pub mod vault;
