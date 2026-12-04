@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="512" height="512" viewBox="0 0 512 512">
+  <title>logo.svg</title>
+  <g id="Layer_1" data-name="Layer 1">
+    <rect x="0" y="0" width="512" height="512" fill="#0a1020"/>
+    <circle cx="256" cy="118" r="15" fill="#5b6ef2"/>
+    <line x1="353" y1="256" x2="200" y2="161" fill="none" stroke="#e6eaf8" stroke-width="38" stroke-linecap="round"/>
+    <line x1="353" y1="256" x2="200" y2="351" fill="none" stroke="#e6eaf8" stroke-width="38" stroke-linecap="round"/>
+    <circle cx="200" cy="161" r="28" fill="#5b6ef2"/>
+    <circle cx="200" cy="351" r="28" fill="#5b6ef2"/>
+    <path d="M397 225 L422 225 C426.418 225 430 228.582 430 233 L430 279 C430 283.418 426.418 287 422 287 L397 287 C392.582 287 389 283.418 389 279 L389 233 C389 228.582 392.582 225 397 225 Z" fill="#5b6ef2"/>
+  </g>
+</svg>

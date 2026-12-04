@@ -1,0 +1,52 @@
+[package]
+name = "termicrab"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+# UI -- GPUI (Zed's framework) + gpui-component (ready-made widgets: Button,
+# TextInput, List, Modal...). GPUI alone does not ship a usable text-input
+# widget, so building the vault/host forms directly on raw gpui is a lot more
+# work than it looks -- gpui-component is what Zed-adjacent projects actually
+# use for forms. Pin versions and re-check against docs.rs once you start --
+# both crates are pre-1.0 and change often.
+gpui = "0.2"
+gpui-component = "0.4"
+
+# Terminal emulator (Apache-2.0). GPUI element and key mapping are our own.
+alacritty_terminal = "0.26"
+# Log highlighting and search.
+regex = "1"
+aho-corasick = "1"
+log = "0.4"
+
+# Async runtime -- needed by gpui's cx.spawn() and by russh.
+tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "time", "fs", "macros"] }
+
+# Native open/save dialogs for SFTP upload and download. xdg-portal keeps the
+# dialog off the GTK main thread so it can run inside a tokio task.
+# Native open/save dialogs. 0.18's portal backend does not share gpui's ashpd
+# 0.11 crate, so it does not clash with gpui's async-std feature.
+rfd = { version = "0.18", default-features = false, features = ["xdg-portal"] }
+
+# zed-async-tar (pulled in by gpui) uses xattr 0.2, which reads libc::ENOATTR.
+# That constant was removed from Linux in libc 0.2.183+.
+libc = "=0.2.182"
+
+# SSH + SFTP
+russh = "0.52"
+russh-sftp = "2"
+async-trait = "0.1"
+
+# Vault encryption: Argon2id to turn the master password into a key,
+# AES-256-GCM to encrypt the host/credential list at rest.
+aes-gcm = "0.10"
+argon2 = "0.5"
+rand = "0.8"
+
+# Data model + storage
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+uuid = { version = "1", features = ["v4", "serde"] }
+anyhow = "1"
+directories = "5"
