@@ -1,3 +1,4 @@
+pub mod editor_view;
 pub mod host_dialog;
 pub mod host_list;
 pub mod root;
