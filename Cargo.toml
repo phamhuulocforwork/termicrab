@@ -51,3 +51,7 @@ serde_json = "1"
 uuid = { version = "1", features = ["v4", "serde"] }
 anyhow = "1"
 directories = "5"
+
+[dev-dependencies]
+# Visual tests need GPUI's test harness (TestContext + debug_bounds).
+gpui = { version = "0.2", features = ["test-support"] }

@@ -640,6 +640,19 @@ impl Render for WorkspaceView {
             );
         }
 
+        if let Some(dialog) = &self.dialog {
+            root = root.child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .bg(gpui::rgba(0x00000099))
+                    .child(dialog.clone()),
+            );
+        }
+
         if !self.pending_prompt.is_empty() {
             let mut dialogs = Vec::with_capacity(self.pending_prompt.len());
             for (id, prompt) in &self.pending_prompt {
@@ -725,5 +738,33 @@ impl Render for WorkspaceView {
                         })),
                 ),
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::vault::Vault;
+    use gpui::TestAppContext;
+
+    #[tokio::test]
+    async fn add_host_shows_the_dialog() {
+        let _guard = tokio::runtime::Handle::current().enter();
+        let mut cx = TestAppContext::single();
+        cx.update(gpui_component::init);
+        let dir = std::env::temp_dir().join(format!("termicrab-add-dialog-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let vault = Vault::create_at(dir.join("vault.bin"), "pw").unwrap();
+        let (view, cx) = cx.add_window_view(|window, cx| WorkspaceView::new(vault, window, cx));
+
+        assert!(cx.debug_bounds("#host-dialog").is_none());
+        view.update_in(cx, |this, window, cx| this.open_add_dialog(window, cx));
+        cx.run_until_parked();
+
+        assert!(
+            cx.debug_bounds("#host-dialog").is_some(),
+            "Add host must put the HostDialog into the render tree"
+        );
+        std::fs::remove_dir_all(dir).ok();
     }
 }

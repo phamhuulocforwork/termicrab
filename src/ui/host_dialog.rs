@@ -175,6 +175,7 @@ impl gpui::Render for HostDialog {
         let error = self.error.clone().unwrap_or_default();
         v_flex()
             .id("host-dialog")
+            .debug_selector(|| "#host-dialog".to_string())
             .p(px(20.))
             .gap(px(10.))
             .w(px(420.))
