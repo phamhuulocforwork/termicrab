@@ -1,7 +1,8 @@
+use termicrab::settings::Settings;
 use termicrab::ui;
 
 use gpui::*;
-use gpui_component::Root;
+use gpui_component::{Root, Theme};
 use ui::root::RootView;
 
 fn main() {
@@ -13,9 +14,15 @@ fn main() {
         .build()
         .expect("failed to start tokio");
     let _guard = runtime.enter();
+    let settings = Settings::load();
 
-    Application::new().run(|cx: &mut App| {
-        gpui_component::init(cx);
+    Application::new()
+        .with_assets(gpui_component_assets::Assets)
+        .run(move |cx: &mut App| {
+            gpui_component::init(cx);
+            // gpui-component follows the system appearance by default; apply
+            // the saved choice explicitly so the first frame is already dark.
+            Theme::change(settings.theme, None, cx);
 
         let bounds = WindowBounds::centered(size(px(1100.), px(700.)), cx);
         cx.open_window(
@@ -33,5 +40,5 @@ fn main() {
             },
         )
         .unwrap();
-    });
+        });
 }

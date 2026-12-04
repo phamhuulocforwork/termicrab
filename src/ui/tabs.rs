@@ -2,8 +2,8 @@
 
 use gpui::prelude::*;
 use gpui::{Context, Entity, Render, Window, px};
-use gpui_component::button::Button;
-use gpui_component::h_flex;
+use gpui_component::button::{Button, ButtonVariants};
+use gpui_component::{ActiveTheme, IconName, Selectable, h_flex};
 use uuid::Uuid;
 
 use super::editor_view::EditorView;
@@ -69,21 +69,39 @@ impl Render for TabStrip {
             .iter()
             .enumerate()
             .map(|(i, tab)| {
+                let is_active = self.active == Some(i);
                 h_flex()
                     .gap(px(4.))
+                    .items_center()
+                    .px(px(8.))
+                    .border_b_2()
+                    .border_color(if is_active {
+                        cx.theme().accent
+                    } else {
+                        cx.theme().border
+                    })
+                    .bg(if is_active {
+                        cx.theme().list_active
+                    } else {
+                        cx.theme().background
+                    })
                     .child(
                         Button::new(("tab", i))
                             .label(tab.title.clone())
+                            .selected(is_active)
                             .on_click(cx.listener(move |_this, _, _, cx| cx.emit(TabsEvent::Select(i)))),
                     )
                     .child(
                         Button::new(("close-tab", i))
-                            .label("×")
+                            .icon(IconName::Close)
+                            .tooltip("Đóng tab")
+                            .ghost()
+                            .compact()
                             .on_click(cx.listener(move |_this, _, _, cx| cx.emit(TabsEvent::Close(i)))),
                     )
                     .into_any()
             })
             .collect::<Vec<_>>();
-        h_flex().h(px(36.)).gap(px(4.)).children(buttons)
+        h_flex().h_full().gap(px(4.)).items_center().children(buttons)
     }
 }

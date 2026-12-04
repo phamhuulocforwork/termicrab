@@ -12,6 +12,8 @@ edition = "2021"
 # both crates are pre-1.0 and change often.
 gpui = "0.2"
 gpui-component = "0.4"
+# Bundled SVG icon set that gpui-component's `IconName` paths resolve to.
+gpui-component-assets = "0.4"
 
 # Terminal emulator (Apache-2.0). GPUI element and key mapping are our own.
 alacritty_terminal = "0.26"

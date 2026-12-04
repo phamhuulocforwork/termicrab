@@ -8,13 +8,14 @@ use std::{
 use gpui::prelude::*;
 use gpui::{Context, Entity, Render, Window, div, px};
 use gpui_component::button::{Button, ButtonVariants};
-use gpui_component::{ActiveTheme, h_flex, v_flex};
+use gpui_component::{ActiveTheme, IconName, Theme, ThemeMode, h_flex, v_flex};
 use tokio::sync::{Mutex, mpsc};
 use uuid::Uuid;
 
 use crate::{
     editor::LogHighlighter,
     host::Host,
+    settings::Settings,
     ssh::{KeyPrompt, Pty, SftpClient, SshSession},
     terminal::TerminalEngine,
     vault::Vault,
@@ -68,6 +69,8 @@ pub struct WorkspaceView {
     pending_file: Vec<PendingFile>,
     error: Option<String>,
     disconnected: Vec<Uuid>,
+    /// A host deletion waits for a second, explicit confirmation click.
+    confirm_delete: Option<Uuid>,
 }
 
 impl WorkspaceView {
@@ -104,21 +107,21 @@ impl WorkspaceView {
             pending_file: Vec::new(),
             error: None,
             disconnected: Vec::new(),
+            confirm_delete: None,
         };
         this.refresh_hosts(cx);
         this.watch_connections(cx);
 
         cx.subscribe_in(&this.sidebar, window, |this, _, event, window, cx| {
+            // Any new sidebar action retires a pending deletion confirmation.
+            this.confirm_delete = None;
+            this.error = None;
             match event {
                 SidebarEvent::Add => this.open_add_dialog(window, cx),
                 SidebarEvent::Edit(host) => this.open_edit_dialog(host.clone(), window, cx),
                 SidebarEvent::Delete(host) => {
-                    if let Err(err) = this.vault.remove_host(host.id) {
-                        this.error = Some(err.to_string());
-                    }
-                    this.sessions.remove(&host.id);
-                    this.disconnected.retain(|id| *id != host.id);
-                    this.refresh_hosts(cx);
+                    this.confirm_delete = Some(host.id);
+                    cx.notify();
                 }
                 SidebarEvent::OpenTerminal(host) => this.open_host_terminal(host.clone(), cx),
                 SidebarEvent::OpenSftp(host) => this.open_host_sftp(host.clone(), cx),
@@ -182,6 +185,21 @@ impl WorkspaceView {
         }
     }
 
+    /// Only the explicit confirmation button removes a host. The sidebar's
+    /// "Xoá" click merely arms the confirmation banner.
+    fn delete_host(&mut self, host_id: Uuid, cx: &mut Context<Self>) {
+        if let Err(err) = self.vault.remove_host(host_id) {
+            self.error = Some(format!(
+                "Không xoá được host: {err}. Kiểm tra quyền ghi vào vault rồi thử lại."
+            ));
+        }
+        self.sessions.remove(&host_id);
+        self.disconnected.retain(|id| *id != host_id);
+        self.confirm_delete = None;
+        self.refresh_hosts(cx);
+        cx.notify();
+    }
+
     fn sync_tabs(&mut self, cx: &mut Context<Self>) {
         let tabs = self
             .tabs
@@ -219,6 +237,8 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.error = None;
+        self.confirm_delete = None;
         cx.subscribe_in(&dialog, window, |this, _, event, _, cx| match event {
             HostDialogEvent::Save(host) => {
                 let result = if this.vault.hosts().iter().any(|h| h.id == host.id) {
@@ -249,6 +269,7 @@ impl WorkspaceView {
     }
 
     pub fn open_host_terminal(&mut self, host: Host, cx: &mut Context<Self>) {
+        self.error = None;
         let sessions = self.sessions.clone();
         let notice = self.notice_tx.clone();
         if let Some(session) = self.session_for(&host) {
@@ -346,6 +367,7 @@ impl WorkspaceView {
     }
 
     pub fn reconnect_host(&mut self, host_id: Uuid, cx: &mut Context<Self>) {
+        self.error = None;
         let Some(host) = self.vault.hosts().iter().find(|h| h.id == host_id).cloned() else {
             return;
         };
@@ -387,6 +409,7 @@ impl WorkspaceView {
     }
 
     fn open_host_sftp_at(&mut self, host: Host, path: String, cx: &mut Context<Self>) {
+        self.error = None;
         let name = host.name.clone();
         let host_id = host.id;
         let sessions = self.sessions.clone();
@@ -455,6 +478,7 @@ impl WorkspaceView {
     }
 
     fn open_file_at(&mut self, host_id: Uuid, path: String, cx: &mut Context<Self>) {
+        self.error = None;
         // Opening the same remote file twice should focus the existing tab.
         if let Some(index) = self.focus_file_tab(host_id, &path) {
             self.active = Some(index);
@@ -609,12 +633,80 @@ impl Render for WorkspaceView {
 
         if let Some(error) = &self.error {
             root = root.child(
-                div()
+                h_flex()
+                    .items_center()
+                    .gap(px(12.))
                     .px(px(12.))
                     .py(px(6.))
                     .bg(cx.theme().danger)
-                    .text_color(cx.theme().background)
-                    .child(error.clone()),
+                    .text_color(cx.theme().danger_foreground)
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_sm()
+                            .child(format!("{error} — kiểm tra cấu hình/kết nối rồi thử lại.")),
+                    )
+                    .child(
+                        div()
+                            .debug_selector(|| "#dismiss-error".to_string())
+                            .child(
+                                Button::new("dismiss-error")
+                                    .icon(IconName::Close)
+                                    .tooltip("Đóng thông báo")
+                                    .ghost()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.error = None;
+                                        cx.notify();
+                                    })),
+                            ),
+                    ),
+            );
+        }
+        if let Some(host_id) = self.confirm_delete {
+            let name = self
+                .vault
+                .hosts()
+                .iter()
+                .find(|host| host.id == host_id)
+                .map(|host| host.name.clone())
+                .unwrap_or_else(|| host_id.to_string());
+            root = root.child(
+                h_flex()
+                    .items_center()
+                    .gap(px(12.))
+                    .px(px(12.))
+                    .py(px(6.))
+                    .bg(cx.theme().list)
+                    .border_b_1()
+                    .border_color(cx.theme().danger)
+                    .text_color(cx.theme().danger)
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_sm()
+                            .child(format!("Xoá host {name}? Mất toàn bộ cấu hình.")),
+                    )
+                    .child(
+                        Button::new("cancel-delete-host")
+                            .label("Huỷ")
+                            .ghost()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.confirm_delete = None;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        div()
+                            .debug_selector(|| "#confirm-delete-host".to_string())
+                            .child(
+                                Button::new("confirm-delete-host")
+                                    .label("Xoá")
+                                    .danger()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.delete_host(host_id, cx)
+                                    })),
+                            ),
+                    ),
             );
         }
         if let Some(id) = self.disconnected.first().copied() {
@@ -627,9 +719,20 @@ impl Render for WorkspaceView {
                 .unwrap_or_else(|| id.to_string());
             root = root.child(
                 h_flex()
+                    .items_center()
+                    .gap(px(12.))
                     .px(px(12.))
                     .py(px(6.))
-                    .child(format!("{name}: kết nối mất"))
+                    .bg(cx.theme().warning)
+                    .border_b_1()
+                    .border_color(cx.theme().border)
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_sm()
+                            .text_color(cx.theme().warning_foreground)
+                            .child(format!("{name}: kết nối mất")),
+                    )
                     .child(
                         Button::new("reconnect")
                             .label("Reconnect")
@@ -640,6 +743,91 @@ impl Render for WorkspaceView {
             );
         }
 
+        let active_host = self
+            .active
+            .and_then(|index| self.tabs.get(index))
+            .map(|tab| tab.host_id)
+            .filter(|host_id| self.sessions.contains_key(host_id));
+        let dark = cx.theme().is_dark();
+        let theme_button = Button::new("toggle-theme")
+            .icon(if dark { IconName::Sun } else { IconName::Moon })
+            .ghost()
+            .compact()
+            .tooltip("Chuyển giao diện sáng/tối")
+            .on_click(cx.listener(move |this, _, window, cx| {
+                let next = if dark { ThemeMode::Light } else { ThemeMode::Dark };
+                Theme::change(next, Some(window), cx);
+                let mut settings = Settings::load();
+                settings.theme = next;
+                if let Err(error) = settings.save() {
+                    this.error = Some(format!(
+                        "Không lưu được lựa chọn giao diện ({error}). \
+                         Kiểm tra quyền ghi thư mục cấu hình."
+                    ));
+                }
+                cx.notify();
+            }));
+        let mut controls = h_flex()
+            .items_center()
+            .gap(px(8.))
+            .child(theme_button);
+        if let Some(host_id) = active_host {
+            controls = controls.child(
+                Button::new("disconnect-host")
+                    .label("Disconnect")
+                    .icon(IconName::CircleX)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.disconnect_host(host_id, cx)
+                    })),
+            );
+        }
+        let strip = h_flex()
+            .debug_selector(|| "#tab-strip".to_string())
+            .items_center()
+            .justify_between()
+            .gap(px(8.))
+            .h(px(36.))
+            .px(px(12.))
+            .border_b_1()
+            .border_color(cx.theme().border)
+            .child(div().flex_1().min_w_0().child(self.tab_strip.clone()))
+            .child(controls);
+
+        root = root.child(h_flex().flex_1().min_h_0().child(self.sidebar.clone()).child(
+            v_flex()
+                .debug_selector(|| "#content-column".to_string())
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .child(strip)
+                .child(
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .child(content.unwrap_or_else(|| {
+                            v_flex()
+                                .size_full()
+                                .items_center()
+                                .justify_center()
+                                .gap(px(8.))
+                                .child(
+                                    div()
+                                        .text_xl()
+                                        .text_color(cx.theme().foreground)
+                                        .child("Chọn một host để bắt đầu"),
+                                )
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child("Bấm + Thêm host để bắt đầu"),
+                                )
+                        })),
+                ),
+        ));
+
+        // Overlays must be added *after* the main content: GPUI paints children
+        // in insertion order, so adding them earlier buries the dialog under it.
         if let Some(dialog) = &self.dialog {
             root = root.child(
                 div()
@@ -667,8 +855,13 @@ impl Render for WorkspaceView {
                         .border_1()
                         .border_color(cx.theme().border)
                         .rounded(px(8.))
-                        .child(format!("Host key mới cho {host}"))
-                        .child(format!("SHA256: {fingerprint}"))
+                        .child(div().text_sm().child(format!("Host key mới cho {host}")))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(format!("SHA256: {fingerprint}")),
+                        )
                         .child(
                             h_flex()
                                 .gap(px(8.))
@@ -702,50 +895,16 @@ impl Render for WorkspaceView {
             );
         }
 
-        let active_host = self
-            .active
-            .and_then(|index| self.tabs.get(index))
-            .map(|tab| tab.host_id)
-            .filter(|host_id| self.sessions.contains_key(host_id));
-        let mut strip = h_flex().items_center().child(self.tab_strip.clone());
-        if let Some(host_id) = active_host {
-            strip = strip.child(
-                Button::new("disconnect-host")
-                    .label("Disconnect")
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.disconnect_host(host_id, cx)
-                    })),
-            );
-        }
-
-        root.child(h_flex().flex_1().min_h_0().child(self.sidebar.clone()).child(
-            v_flex()
-                .flex_1()
-                .min_w_0()
-                .child(strip)
-                .child(
-                    div()
-                        .flex_1()
-                        .min_h_0()
-                        .child(content.unwrap_or_else(|| {
-                            div()
-                                .size_full()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .text_color(cx.theme().muted_foreground)
-                                .child("Chọn một host để bắt đầu")
-                        })),
-                ),
-        ))
+        root
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::host::AuthMethod;
     use crate::vault::Vault;
-    use gpui::TestAppContext;
+    use gpui::{Modifiers, TestAppContext};
 
     #[tokio::test]
     async fn add_host_shows_the_dialog() {
@@ -765,6 +924,108 @@ mod tests {
             cx.debug_bounds("#host-dialog").is_some(),
             "Add host must put the HostDialog into the render tree"
         );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn delete_host_requires_a_second_click() {
+        let _guard = tokio::runtime::Handle::current().enter();
+        let mut cx = TestAppContext::single();
+        cx.update(gpui_component::init);
+        let dir = std::env::temp_dir().join(format!("termicrab-delete-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut vault = Vault::create_at(dir.join("vault.bin"), "pw").unwrap();
+        let host = Host::new(
+            "demo",
+            "example.com",
+            22,
+            "u",
+            AuthMethod::Password("pw".into()),
+        );
+        let host_id = host.id;
+        vault.add_host(host.clone()).unwrap();
+        let (view, cx) = cx.add_window_view(|window, cx| WorkspaceView::new(vault, window, cx));
+
+        view.update_in(cx, |this, _, cx| {
+            this.sidebar
+                .update(cx, |_, cx| cx.emit(SidebarEvent::Delete(host.clone())));
+        });
+        cx.run_until_parked();
+
+        assert!(
+            view.read_with(cx, |this, _| this.vault.hosts().iter().any(|h| h.id == host_id)),
+            "a single click must not delete the host"
+        );
+        let confirm = cx
+            .debug_bounds("#confirm-delete-host")
+            .expect("confirmation banner must be rendered");
+        cx.simulate_click(confirm.center(), Modifiers::default());
+        cx.run_until_parked();
+
+        assert!(
+            view.read_with(cx, |this, _| this.vault.hosts().iter().all(|h| h.id != host_id)),
+            "the second click must delete the host"
+        );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn error_banner_can_be_dismissed() {
+        let _guard = tokio::runtime::Handle::current().enter();
+        let mut cx = TestAppContext::single();
+        cx.update(gpui_component::init);
+        let dir = std::env::temp_dir().join(format!("termicrab-error-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let vault = Vault::create_at(dir.join("vault.bin"), "pw").unwrap();
+        let (view, cx) = cx.add_window_view(|window, cx| WorkspaceView::new(vault, window, cx));
+
+        view.update_in(cx, |this, _, cx| {
+            this.error = Some("Không kết nối được".into());
+            cx.notify();
+        });
+        cx.run_until_parked();
+
+        let dismiss = cx.debug_bounds("#dismiss-error").expect("dismiss button must be rendered");
+        cx.simulate_click(dismiss.center(), Modifiers::default());
+        cx.run_until_parked();
+
+        assert!(
+            view.read_with(cx, |this, _| this.error.is_none()),
+            "dismiss must clear the error banner"
+        );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn content_column_fills_the_window_height() {
+        let _guard = tokio::runtime::Handle::current().enter();
+        let mut cx = TestAppContext::single();
+        cx.update(gpui_component::init);
+        let dir = std::env::temp_dir().join(format!("termicrab-layout-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let vault = Vault::create_at(dir.join("vault.bin"), "pw").unwrap();
+        let (view, cx) = cx.add_window_view(|window, cx| WorkspaceView::new(vault, window, cx));
+        cx.run_until_parked();
+
+        let column = cx
+            .debug_bounds("#content-column")
+            .expect("content column must be rendered");
+        let strip = cx.debug_bounds("#tab-strip").expect("tab strip must be rendered");
+
+        assert!(
+            strip.origin.y - column.origin.y <= px(2.),
+            "tab strip must sit at the top of the content column, \
+             got strip={strip:?} column={column:?}"
+        );
+        assert!(
+            column.size.height > px(200.),
+            "content column collapsed instead of filling the window: {column:?}"
+        );
+        assert!(
+            column.origin.y <= px(2.),
+            "content column must start at the window top, got {column:?}"
+        );
+        let _ = view;
         std::fs::remove_dir_all(dir).ok();
     }
 }

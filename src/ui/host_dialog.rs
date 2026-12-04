@@ -4,7 +4,7 @@ use gpui::prelude::*;
 use gpui::{Context, Entity, EventEmitter, FocusHandle, Window, div, px};
 use gpui_component::button::{Button, ButtonVariants};
 use gpui_component::input::{Input, InputState};
-use gpui_component::{h_flex, v_flex, ActiveTheme};
+use gpui_component::{ActiveTheme, Icon, IconName, h_flex, v_flex};
 use uuid::Uuid;
 
 use crate::host::{AuthMethod, Host};
@@ -173,37 +173,75 @@ impl HostDialog {
 impl gpui::Render for HostDialog {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let error = self.error.clone().unwrap_or_default();
+        let muted = cx.theme().muted_foreground;
+        let foreground = cx.theme().foreground;
+        let danger = cx.theme().danger;
+        let field = |label: &'static str, input: &Entity<InputState>| {
+            v_flex()
+                .gap(px(4.))
+                .child(div().text_sm().text_color(muted).child(label))
+                .child(Input::new(input))
+        };
         v_flex()
             .id("host-dialog")
             .debug_selector(|| "#host-dialog".to_string())
             .p(px(20.))
-            .gap(px(10.))
+            .gap(px(12.))
             .w(px(420.))
             .bg(cx.theme().background)
             .border_1()
             .border_color(cx.theme().border)
             .rounded(px(8.))
-            .child(Input::new(&self.name))
-            .child(Input::new(&self.address))
-            .child(h_flex().gap(px(8.)).child(Input::new(&self.port)).child(Input::new(&self.username)))
-            .child(Input::new(&self.password))
-            .child(Input::new(&self.key_path))
-            .child(Input::new(&self.key_passphrase))
-            .child(Input::new(&self.tags))
-            .child(if error.is_empty() { div().into_any() } else { div().text_color(cx.theme().danger).child(error).into_any() })
+            .child(
+                v_flex()
+                    .gap(px(4.))
+                    .child(div().text_xl().text_color(foreground).child("Host"))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(muted)
+                            .child("Thông tin kết nối SSH"),
+                    ),
+            )
+            .child(field("Tên host", &self.name))
+            .child(field("Địa chỉ", &self.address))
             .child(
                 h_flex()
-                    .gap(px(10.))
+                    .gap(px(12.))
+                    .child(field("Port", &self.port))
+                    .child(field("Tên người dùng", &self.username)),
+            )
+            .child(field("Mật khẩu", &self.password))
+            .child(field("Đường dẫn key", &self.key_path))
+            .child(field("Mật khẩu key", &self.key_passphrase))
+            .child(field("Tags (phân cách bằng dấu phẩy)", &self.tags))
+            .child(if error.is_empty() {
+                div().into_any()
+            } else {
+                h_flex()
+                    .items_start()
+                    .gap(px(8.))
+                    .text_xs()
+                    .text_color(danger)
+                    .child(Icon::new(IconName::TriangleAlert))
+                    .child(format!("{error}. Kiểm tra lại thông tin rồi thử lại."))
+                    .into_any()
+            })
+            .child(
+                h_flex()
+                    .gap(px(8.))
+                    .justify_end()
+                    .child(
+                        Button::new("cancel-host")
+                            .label("Huỷ")
+                            .ghost()
+                            .on_click(cx.listener(|_, _, _, cx| cx.emit(HostDialogEvent::Cancel))),
+                    )
                     .child(
                         Button::new("save-host")
                             .label("Lưu")
                             .primary()
                             .on_click(cx.listener(|this, _, window, cx| this.save(window, cx))),
-                    )
-                    .child(
-                        Button::new("cancel-host")
-                            .label("Huỷ")
-                            .on_click(cx.listener(|_, _, _, cx| cx.emit(HostDialogEvent::Cancel))),
                     ),
             )
     }

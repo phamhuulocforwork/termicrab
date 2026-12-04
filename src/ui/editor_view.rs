@@ -5,11 +5,11 @@ use std::{ops::Range, sync::Arc};
 use gpui::prelude::*;
 use gpui::{
     Context, Entity, EventEmitter, HighlightStyle, Render, ScrollDelta, ScrollStrategy,
-    ScrollWheelEvent, StyledText, UniformListScrollHandle, Window, div,
+    ScrollWheelEvent, StyledText, UniformListScrollHandle, Window, div, px,
 };
 use gpui_component::button::Button;
 use gpui_component::input::{Input, InputEvent, InputState};
-use gpui_component::{ActiveTheme, h_flex, v_flex};
+use gpui_component::{ActiveTheme, IconName, h_flex, v_flex};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
@@ -416,6 +416,18 @@ impl Render for EditorView {
         let path = self.document.path.clone();
         let line_count = self.document.line_count();
         let total_len = self.document.total_len;
+        let match_label = if self.matches.is_empty() {
+            "Không có kết quả tìm kiếm".to_string()
+        } else {
+            format!(
+                "Kết quả {}/{}",
+                self.current_match.map(|index| index + 1).unwrap_or(0),
+                self.matches.len()
+            )
+        };
+        let muted = cx.theme().muted_foreground;
+        let border = cx.theme().border;
+        let list_hover = cx.theme().list_hover;
 
         let mut root = v_flex()
             .id("editor-view")
@@ -428,12 +440,14 @@ impl Render for EditorView {
                     .child(Input::new(&self.search_input))
                     .child(
                         Button::new("editor-prev")
-                            .label("Trước")
+                            .icon(IconName::ChevronUp)
+                            .tooltip("Kết quả trước")
                             .on_click(cx.listener(|this, _, _, cx| this.step_match(-1, cx))),
                     )
                     .child(
                         Button::new("editor-next")
-                            .label("Sau")
+                            .icon(IconName::ChevronDown)
+                            .tooltip("Kết quả sau")
                             .on_click(cx.listener(|this, _, _, cx| this.step_match(1, cx))),
                     )
                     .child(
@@ -456,8 +470,18 @@ impl Render for EditorView {
                                 .map(|ix| {
                                     let line = &lines[ix - range.start];
                                     h_flex()
-                                        .gap_2()
-                                        .child(format!("{}", ix + 1))
+                                        .gap(px(12.))
+                                        .px(px(12.))
+                                        .items_center()
+                                        .hover(|style| style.bg(list_hover))
+                                        .child(
+                                            div()
+                                                .w(px(48.))
+                                                .text_right()
+                                                .text_xs()
+                                                .text_color(muted)
+                                                .child(format!("{}", ix + 1)),
+                                        )
                                         .child(
                                             StyledText::new(line.text.clone())
                                                 .with_highlights(line.spans.iter().cloned()),
@@ -504,7 +528,31 @@ impl Render for EditorView {
             }
             root = root.child(row);
         }
-        root.child(format!("{} · {} dòng · {} bytes", path, line_count, total_len))
+        root = root.child(
+            h_flex()
+                .items_center()
+                .gap(px(12.))
+                .px(px(12.))
+                .py(px(6.))
+                .border_t_1()
+                .border_color(border)
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_xs()
+                        .text_color(muted)
+                        .child(path),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(muted)
+                        .child(format!("{line_count} dòng · {total_len} bytes")),
+                )
+                .child(div().text_xs().text_color(cx.theme().foreground).child(match_label)),
+        );
+        root
     }
 }
 

@@ -11,3 +11,43 @@ pub mod workspace;
 
 pub use host_list::HostListView;
 pub use unlock::UnlockView;
+
+#[cfg(test)]
+mod tests {
+    use gpui::AssetSource;
+    use gpui_component::{IconName, IconNamed};
+
+    /// Every icon the UI names must exist in the bundled asset source,
+    /// otherwise GPUI silently paints nothing.
+    #[test]
+    fn bundled_icons_resolve() {
+        let assets = gpui_component_assets::Assets;
+        for icon in [
+            IconName::ArrowDown,
+            IconName::ArrowUp,
+            IconName::ChevronDown,
+            IconName::ChevronUp,
+            IconName::CircleX,
+            IconName::Close,
+            IconName::Delete,
+            IconName::Eye,
+            IconName::EyeOff,
+            IconName::Folder,
+            IconName::FolderOpen,
+            IconName::Moon,
+            IconName::Plus,
+            IconName::Replace,
+            IconName::Search,
+            IconName::Settings2,
+            IconName::SquareTerminal,
+            IconName::Sun,
+            IconName::TriangleAlert,
+        ] {
+            let path = icon.path();
+            assert!(
+                assets.load(path.as_ref()).expect("asset source").is_some(),
+                "missing icon asset: {path}"
+            );
+        }
+    }
+}

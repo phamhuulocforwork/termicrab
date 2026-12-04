@@ -3,10 +3,11 @@
 use std::sync::Arc;
 
 use alacritty_terminal::{event::Event, term::TermMode};
+use gpui_component::ActiveTheme;
 use gpui::{
     Bounds, Context, EntityInputHandler, FocusHandle, InteractiveElement, KeyDownEvent, MouseButton,
     MouseDownEvent, ParentElement, Pixels, Render, ScrollDelta, ScrollWheelEvent, Styled,
-    UTF16Selection, Window, div,
+    UTF16Selection, Window, div, px,
 };
 use crate::{
     ssh::Pty,
@@ -181,9 +182,12 @@ impl EntityInputHandler for TerminalView {
 }
 
 impl Render for TerminalView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl gpui::IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl gpui::IntoElement {
         let focus = self.focus.clone();
         let view = cx.weak_entity();
+        let focused = self.focus.is_focused(window);
+        let border = cx.theme().border;
+        let accent = cx.theme().accent;
         div()
             // The terminal occupies this element, not the whole window. Derive the
             // grid size from the painted child's bounds so the PTY matches what the
@@ -199,6 +203,9 @@ impl Render for TerminalView {
             })
             .id("terminal-view")
             .size_full()
+            .p(px(12.))
+            .border_1()
+            .border_color(if focused { accent } else { border })
             .overflow_hidden()
             .track_focus(&focus)
             .key_context("Terminal")

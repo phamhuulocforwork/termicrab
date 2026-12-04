@@ -4,7 +4,7 @@ use gpui::prelude::*;
 use gpui::{Context, Entity, EventEmitter, FocusHandle, Render, Window, div, px};
 use gpui_component::button::{Button, ButtonVariants};
 use gpui_component::input::{Input, InputState};
-use gpui_component::{ActiveTheme, h_flex, v_flex};
+use gpui_component::{ActiveTheme, Icon, IconName, h_flex, v_flex};
 
 use crate::host::Host;
 
@@ -56,37 +56,69 @@ impl Render for SidebarView {
                     || h.tags.iter().any(|t| t.to_lowercase().contains(&query))
             })
             .collect();
+        let muted = cx.theme().muted_foreground;
+        let foreground = cx.theme().foreground;
+        let border = cx.theme().border;
+        let list_hover = cx.theme().list_hover;
+
         let items = hosts
             .into_iter()
             .enumerate()
             .map(|(i, host)| {
-                v_flex()
-                    .gap(px(4.))
-                    .p(px(8.))
-                    .border_b_1()
-                    .border_color(cx.theme().border)
-                    .child(
+                let tags = if host.tags.is_empty() {
+                    None
+                } else {
+                    Some(
                         div()
-                            .text_color(cx.theme().foreground)
-                            .child(host.name.clone())
-                            .child(div().text_color(cx.theme().muted_foreground).child(format!("{}@{}:{}", host.username, host.address, host.port))),
+                            .text_xs()
+                            .text_color(muted)
+                            .child(host.tags.join(" · ")),
+                    )
+                };
+                v_flex()
+                    .gap(px(8.))
+                    .px(px(8.))
+                    .py(px(8.))
+                    .border_b_1()
+                    .border_color(border)
+                    .hover(move |style| style.bg(list_hover))
+                    .child(
+                        v_flex()
+                            .gap(px(4.))
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(foreground)
+                                    .child(host.name.clone()),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(muted)
+                                    .child(format!("{}@{}:{}", host.username, host.address, host.port)),
+                            )
+                            .when_some(tags, |this, tags| this.child(tags)),
                     )
                     .child(
                         h_flex()
                             .gap(px(6.))
-                            .child(Button::new(("term", i)).label("Terminal").on_click(cx.listener({
+                            .child(Button::new(("term", i)).label("Terminal").icon(IconName::SquareTerminal).compact().on_click(cx.listener({
                                 let host = host.clone();
                                 move |this, _, _, cx| this.emit_host(SidebarEvent::OpenTerminal(host.clone()), cx)
                             })))
-                            .child(Button::new(("sftp", i)).label("SFTP").on_click(cx.listener({
+                            .child(Button::new(("sftp", i)).label("SFTP").icon(IconName::FolderOpen).compact().on_click(cx.listener({
                                 let host = host.clone();
                                 move |this, _, _, cx| this.emit_host(SidebarEvent::OpenSftp(host.clone()), cx)
-                            })))
-                            .child(Button::new(("edit", i)).label("Sửa").on_click(cx.listener({
+                            }))),
+                    )
+                    .child(
+                        h_flex()
+                            .gap(px(6.))
+                            .child(Button::new(("edit", i)).label("Sửa").icon(IconName::Settings2).ghost().compact().on_click(cx.listener({
                                 let host = host.clone();
                                 move |this, _, _, cx| this.emit_host(SidebarEvent::Edit(host.clone()), cx)
                             })))
-                            .child(Button::new(("del", i)).label("Xoá").on_click(cx.listener({
+                            .child(Button::new(("del", i)).label("Xoá").icon(IconName::Delete).danger().compact().on_click(cx.listener({
                                 let host = host.clone();
                                 move |this, _, _, cx| this.emit_host(SidebarEvent::Delete(host.clone()), cx)
                             }))),
@@ -99,12 +131,26 @@ impl Render for SidebarView {
             .w(px(280.))
             .h_full()
             .p(px(12.))
-            .gap(px(10.))
+            .gap(px(8.))
             .border_r_1()
             .border_color(cx.theme().border)
             .bg(cx.theme().sidebar)
-            .child(Input::new(&self.query))
-            .child(Button::new("add-host").label("+ Thêm host").primary().on_click(cx.listener(|this, _, _, cx| this.emit_host(SidebarEvent::Add, cx))))
-            .child(div().id("sidebar-scroll").flex_1().overflow_y_scroll().children(items))
+            .child(
+                h_flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .child(div().text_xs().text_color(muted).child("Hosts"))
+                    .child(
+                        Button::new("add-host")
+                            .label("Thêm host")
+                            .icon(IconName::Plus)
+                            .primary()
+                            .compact()
+                            .on_click(cx.listener(|this, _, _, cx| this.emit_host(SidebarEvent::Add, cx))),
+                    ),
+            )
+            .child(Input::new(&self.query).prefix(Icon::new(IconName::Search)))
+            .child(div().id("sidebar-scroll").flex_1().min_h_0().overflow_y_scroll().children(items))
     }
 }
