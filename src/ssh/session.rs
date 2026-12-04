@@ -4,16 +4,28 @@ use super::known_hosts::{check_known_hosts_path, key_is_allowed, learn_known_hos
 use crate::host::{AuthMethod, Host};
 use anyhow::{anyhow, Result};
 use russh::client::{self, AuthResult, Handle};
-use russh::keys::{load_secret_key, ssh_key::PublicKey, PrivateKeyWithHashAlg};
+use russh::keys::{
+    load_secret_key,
+    ssh_key::{HashAlg, PublicKey},
+    PrivateKeyWithHashAlg,
+};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::oneshot;
+use tokio::sync::{mpsc, oneshot};
+
+/// A first-seen host key needs the user's decision from the UI.
+pub struct KeyPrompt {
+    pub host: String,
+    pub fingerprint: String,
+    pub response: oneshot::Sender<bool>,
+}
 
 /// russh calls this during the handshake, before authentication.
 pub struct ClientHandler {
     host: String,
     port: u16,
     approval: Option<oneshot::Receiver<bool>>,
+    notice: Option<mpsc::UnboundedSender<KeyPrompt>>,
 }
 
 impl client::Handler for ClientHandler {
@@ -28,6 +40,7 @@ impl client::Handler for ClientHandler {
         let port = self.port;
         let key = server_public_key.clone();
         let mut approval = self.approval.take();
+        let notice = self.notice.clone();
 
         async move {
             let status = match path {
@@ -35,6 +48,20 @@ impl client::Handler for ClientHandler {
                     .unwrap_or(HostKeyStatus::Changed),
                 None => HostKeyStatus::Changed,
             };
+            if status == HostKeyStatus::Unknown {
+                if let Some(notice) = notice {
+                    let (tx, rx) = oneshot::channel();
+                    let prompt = KeyPrompt {
+                        host: host.clone(),
+                        fingerprint: key.fingerprint(HashAlg::Sha256).to_string(),
+                        response: tx,
+                    };
+                    if notice.send(prompt).is_err() {
+                        return Ok(false);
+                    }
+                    approval = Some(rx);
+                }
+            }
             let allowed = key_is_allowed(status, &mut approval).await.unwrap_or(false);
             if allowed && status == HostKeyStatus::Unknown {
                 if let Some(path) = path {
@@ -58,6 +85,23 @@ impl SshSession {
     /// `approval` is used only when the host key is seen for the first time.
     /// A changed key is refused before the receiver is touched.
     pub async fn connect(host: &Host, approval: oneshot::Receiver<bool>) -> Result<Self> {
+        Self::connect_inner(host, Some(approval), None).await
+    }
+
+    /// Like `connect`, but sends unknown-key prompts to the UI instead of a
+    /// pre-approved `oneshot`.
+    pub async fn connect_with_notice(
+        host: &Host,
+        notice: mpsc::UnboundedSender<KeyPrompt>,
+    ) -> Result<Self> {
+        Self::connect_inner(host, None, Some(notice)).await
+    }
+
+    async fn connect_inner(
+        host: &Host,
+        approval: Option<oneshot::Receiver<bool>>,
+        notice: Option<mpsc::UnboundedSender<KeyPrompt>>,
+    ) -> Result<Self> {
         let config = Arc::new(client::Config {
             keepalive_interval: Some(Duration::from_secs(15)),
             keepalive_max: 3,
@@ -66,7 +110,8 @@ impl SshSession {
         let handler = ClientHandler {
             host: host.address.clone(),
             port: host.port,
-            approval: Some(approval),
+            approval,
+            notice,
         };
         let mut handle = client::connect(config, (host.address.as_str(), host.port), handler)
             .await

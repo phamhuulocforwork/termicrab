@@ -1,0 +1,465 @@
+//! Main application shell: host list, tabs, sessions and connection prompts.
+
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex as StdMutex},
+};
+
+use gpui::prelude::*;
+use gpui::{Context, Entity, Render, Window, div, px};
+use gpui_component::button::{Button, ButtonVariants};
+use gpui_component::{ActiveTheme, h_flex, v_flex};
+use tokio::sync::{Mutex, mpsc};
+use uuid::Uuid;
+
+use crate::{
+    host::Host,
+    ssh::{KeyPrompt, Pty, SshSession},
+    terminal::TerminalEngine,
+    vault::Vault,
+};
+
+use super::{
+    host_dialog::{HostDialog, HostDialogEvent, HostDialogMode},
+    sidebar::{SidebarEvent, SidebarView},
+    tabs::{AppTab, PlaceholderView, TabKind, TabStrip, TabsEvent},
+    terminal_view::TerminalView,
+};
+
+#[derive(Clone)]
+enum TabRequest {
+    Terminal,
+    Sftp(String),
+    File(String),
+}
+
+pub struct WorkspaceView {
+    vault: Vault,
+    sessions: HashMap<Uuid, Arc<SshSession>>,
+    tabs: Vec<AppTab>,
+    requests: Vec<TabRequest>,
+    active: Option<usize>,
+    sidebar: Entity<SidebarView>,
+    tab_strip: Entity<TabStrip>,
+    dialog: Option<Entity<HostDialog>>,
+    notice_tx: mpsc::UnboundedSender<KeyPrompt>,
+    pending_prompt: Option<KeyPrompt>,
+    error: Option<String>,
+    disconnected: Vec<Uuid>,
+}
+
+impl WorkspaceView {
+    pub fn new(vault: Vault, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let (notice_tx, notice_rx) = mpsc::unbounded_channel();
+        let rx = Arc::new(Mutex::new(notice_rx));
+        let this = cx.spawn(async move |this, cx| loop {
+            let prompt = { rx.lock().await.recv().await };
+            let Some(prompt) = prompt else { break };
+            let _ = this.update(cx, |this, cx| {
+                this.pending_prompt = Some(prompt);
+                cx.notify();
+            });
+        });
+        this.detach();
+
+        let sidebar = cx.new(|cx| SidebarView::new(window, cx));
+        let tab_strip = cx.new(|_| TabStrip::new());
+        let mut this = Self {
+            vault,
+            sessions: HashMap::new(),
+            tabs: Vec::new(),
+            requests: Vec::new(),
+            active: None,
+            sidebar,
+            tab_strip,
+            dialog: None,
+            notice_tx,
+            pending_prompt: None,
+            error: None,
+            disconnected: Vec::new(),
+        };
+        this.refresh_hosts(cx);
+
+        cx.subscribe_in(&this.sidebar, window, |this, _, event, window, cx| {
+            match event {
+                SidebarEvent::Add => this.open_add_dialog(window, cx),
+                SidebarEvent::Edit(host) => this.open_edit_dialog(host.clone(), window, cx),
+                SidebarEvent::Delete(host) => {
+                    if let Err(err) = this.vault.remove_host(host.id) {
+                        this.error = Some(err.to_string());
+                    }
+                    this.sessions.remove(&host.id);
+                    this.refresh_hosts(cx);
+                }
+                SidebarEvent::OpenTerminal(host) => this.open_host_terminal(host.clone(), cx),
+                SidebarEvent::OpenSftp(host) => this.open_host_sftp(host.clone(), cx),
+            }
+        })
+        .detach();
+        cx.subscribe_in(&this.tab_strip, window, |this, _, event, _, cx| match event {
+            TabsEvent::Select(index) => {
+                this.active = Some(*index);
+                this.sync_tabs(cx);
+            }
+            TabsEvent::Close(index) => {
+                if *index < this.tabs.len() {
+                    this.tabs.remove(*index);
+                    this.requests.remove(*index);
+                    this.active = if this.tabs.is_empty() {
+                        None
+                    } else {
+                        Some((*index).min(this.tabs.len() - 1))
+                    };
+                    this.sync_tabs(cx);
+                }
+            }
+        })
+        .detach();
+        this
+    }
+
+    fn refresh_hosts(&mut self, cx: &mut Context<Self>) {
+        let hosts = self.vault.hosts().to_vec();
+        self.sidebar.update(cx, |sidebar, cx| sidebar.set_hosts(hosts, cx));
+    }
+
+    fn sync_tabs(&mut self, cx: &mut Context<Self>) {
+        let tabs = self
+            .tabs
+            .iter()
+            .map(|tab| AppTab {
+                host_id: tab.host_id,
+                title: tab.title.clone(),
+                kind: match &tab.kind {
+                    TabKind::Terminal(view) => TabKind::Terminal(view.clone()),
+                    TabKind::Sftp(view) => TabKind::Sftp(view.clone()),
+                    TabKind::File(view) => TabKind::File(view.clone()),
+                },
+            })
+            .collect();
+        self.tab_strip
+            .update(cx, |strip, cx| strip.set_tabs(tabs, self.active, cx));
+        cx.notify();
+    }
+
+    fn open_add_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let dialog = cx.new(|cx| HostDialog::new(HostDialogMode::Add, window, cx));
+        self.watch_dialog(dialog, window, cx);
+    }
+
+    fn open_edit_dialog(&mut self, host: Host, window: &mut Window, cx: &mut Context<Self>) {
+        let dialog = cx.new(|cx| HostDialog::new(HostDialogMode::Edit(host.id), window, cx));
+        dialog.update(cx, |dialog, cx| dialog.with_host(&host, window, cx));
+        self.watch_dialog(dialog, window, cx);
+    }
+
+    fn watch_dialog(
+        &mut self,
+        dialog: Entity<HostDialog>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        cx.subscribe_in(&dialog, window, |this, _, event, _, cx| match event {
+            HostDialogEvent::Save(host) => {
+                let result = if this.vault.hosts().iter().any(|h| h.id == host.id) {
+                    this.vault.update_host(host.clone())
+                } else {
+                    this.vault.add_host(host.clone())
+                };
+                if let Err(err) = result {
+                    this.error = Some(err.to_string());
+                } else {
+                    this.refresh_hosts(cx);
+                    this.dialog = None;
+                    cx.notify();
+                }
+            }
+            HostDialogEvent::Cancel => {
+                this.dialog = None;
+                cx.notify();
+            }
+        })
+        .detach();
+        self.dialog = Some(dialog);
+        cx.notify();
+    }
+
+    fn session_for(
+        &self,
+        host: &Host,
+    ) -> Option<Arc<SshSession>> {
+        self.sessions.get(&host.id).cloned()
+    }
+
+    pub fn open_host_terminal(&mut self, host: Host, cx: &mut Context<Self>) {
+        let sessions = self.sessions.clone();
+        let notice = self.notice_tx.clone();
+        if let Some(session) = self.session_for(&host) {
+            self.push_terminal_tab(&host, session, cx);
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            let session = match Self::connect_session_static(&host, sessions, notice).await {
+                Ok(session) => session,
+                Err(err) => {
+                    let _ = this.update(cx, |this, cx| {
+                        this.error = Some(format!("{}: {}", host.name, err));
+                        cx.notify();
+                    });
+                    return;
+                }
+            };
+            let pty = match Pty::open(session.handle.as_ref(), 80, 24).await {
+                Ok(pty) => pty,
+                Err(err) => {
+                    let _ = this.update(cx, |this, cx| {
+                        this.error = Some(format!("{}: {}", host.name, err));
+                        cx.notify();
+                    });
+                    return;
+                }
+            };
+            let _ = this.update(cx, |this, cx| {
+                this.sessions.insert(host.id, session);
+                this.disconnected.retain(|id| *id != host.id);
+                let view = cx.new(|cx| TerminalView::new(TerminalEngine::new(80, 24), cx));
+                view.update(cx, |view, cx| view.attach_pty(pty, cx));
+                this.tabs.push(AppTab {
+                    host_id: host.id,
+                    title: format!("{} — terminal", host.name),
+                    kind: TabKind::Terminal(view),
+                });
+                this.requests.push(TabRequest::Terminal);
+                this.active = Some(this.tabs.len() - 1);
+                this.sync_tabs(cx);
+            });
+        })
+        .detach();
+    }
+
+    async fn connect_session_static(
+        host: &Host,
+        sessions: HashMap<Uuid, Arc<SshSession>>,
+        notice: mpsc::UnboundedSender<KeyPrompt>,
+    ) -> anyhow::Result<Arc<SshSession>> {
+        if let Some(session) = sessions.get(&host.id) {
+            return Ok(session.clone());
+        }
+        Ok(Arc::new(SshSession::connect_with_notice(host, notice).await?))
+    }
+
+    fn push_terminal_tab(&mut self, host: &Host, session: Arc<SshSession>, cx: &mut Context<Self>) {
+        let handle = session.handle.clone();
+        let name = host.name.clone();
+        let id = host.id;
+        cx.spawn(async move |this, cx| {
+            let pty = match Pty::open(handle.as_ref(), 80, 24).await {
+                Ok(pty) => pty,
+                Err(err) => {
+                    let _ = this.update(cx, |this, cx| {
+                        this.error = Some(format!("{name}: {err}"));
+                        cx.notify();
+                    });
+                    return;
+                }
+            };
+            let _ = this.update(cx, |this, cx| {
+                let view = cx.new(|cx| TerminalView::new(TerminalEngine::new(80, 24), cx));
+                view.update(cx, |view, cx| view.attach_pty(pty, cx));
+                this.tabs.push(AppTab {
+                    host_id: id,
+                    title: format!("{name} — terminal"),
+                    kind: TabKind::Terminal(view),
+                });
+                this.requests.push(TabRequest::Terminal);
+                this.active = Some(this.tabs.len() - 1);
+                this.sync_tabs(cx);
+            });
+        })
+        .detach();
+    }
+
+    pub fn open_host_sftp(&mut self, host: Host, cx: &mut Context<Self>) {
+        let name = host.name.clone();
+        let id = host.id;
+        let view = cx.new(|_| PlaceholderView::new(format!("{name} — SFTP (đang kết nối…)")));
+        self.tabs.push(AppTab {
+            host_id: id,
+            title: format!("{name} — SFTP"),
+            kind: TabKind::Sftp(view),
+        });
+        self.requests.push(TabRequest::Sftp(".".to_string()));
+        self.active = Some(self.tabs.len() - 1);
+        let sessions = self.sessions.clone();
+        if !sessions.contains_key(&id) {
+            let notice = self.notice_tx.clone();
+            cx.spawn(async move |this, cx| {
+                match SshSession::connect_with_notice(&host, notice).await {
+                    Ok(session) => {
+                        let _ = this.update(cx, |this, cx| {
+                            this.sessions.insert(id, Arc::new(session));
+                            this.disconnected.retain(|x| *x != id);
+                            cx.notify();
+                        });
+                    }
+                    Err(err) => {
+                        let _ = this.update(cx, |this, cx| {
+                            this.error = Some(format!("{name}: {err}"));
+                            this.disconnected.push(id);
+                            cx.notify();
+                        });
+                    }
+                }
+            })
+            .detach();
+        }
+        self.sync_tabs(cx);
+    }
+
+    pub fn reconnect_host(&mut self, host_id: Uuid, cx: &mut Context<Self>) {
+        let Some(host) = self.vault.hosts().iter().find(|h| h.id == host_id).cloned() else {
+            return;
+        };
+        let specs: Vec<TabRequest> = self
+            .requests
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| self.tabs[*i].host_id == host_id)
+            .map(|(_, spec)| spec.clone())
+            .collect();
+        self.sessions.remove(&host_id);
+        let indices: Vec<usize> = (0..self.tabs.len())
+            .filter(|i| self.tabs[*i].host_id == host_id)
+            .collect();
+        for index in indices.into_iter().rev() {
+            self.tabs.remove(index);
+            self.requests.remove(index);
+        }
+        self.active = None;
+        self.disconnected.retain(|id| *id != host_id);
+        for spec in specs {
+            match spec {
+                TabRequest::Terminal => self.open_host_terminal(host.clone(), cx),
+                TabRequest::Sftp(path) => self.open_host_sftp_at(host.clone(), path, cx),
+                TabRequest::File(path) => self.open_file_at(host.clone(), path, cx),
+            }
+        }
+        self.sync_tabs(cx);
+    }
+
+    fn open_host_sftp_at(&mut self, host: Host, _path: String, cx: &mut Context<Self>) {
+        self.open_host_sftp(host, cx);
+    }
+
+    fn open_file_at(&mut self, host: Host, path: String, cx: &mut Context<Self>) {
+        let name = host.name.clone();
+        let id = host.id;
+        let view = cx.new(|_| PlaceholderView::new(format!("{name}: {path}")));
+        self.tabs.push(AppTab {
+            host_id: id,
+            title: path.rsplit('/').next().unwrap_or(&path).to_string(),
+            kind: TabKind::File(view),
+        });
+        self.requests.push(TabRequest::File(path));
+        self.active = Some(self.tabs.len() - 1);
+        self.sync_tabs(cx);
+    }
+}
+
+impl Render for WorkspaceView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let content = self.tabs.get(self.active.unwrap_or(0)).map(|tab| match &tab.kind {
+            TabKind::Terminal(view) => div().size_full().child(view.clone()),
+            TabKind::Sftp(view) => div().size_full().child(view.clone()),
+            TabKind::File(view) => div().size_full().child(view.clone()),
+        });
+
+        let mut root = v_flex()
+            .size_full()
+            .bg(cx.theme().background)
+            .text_color(cx.theme().foreground);
+
+        if let Some(error) = &self.error {
+            root = root.child(
+                div()
+                    .px(px(12.))
+                    .py(px(6.))
+                    .bg(cx.theme().danger)
+                    .text_color(cx.theme().background)
+                    .child(error.clone()),
+            );
+        }
+        if let Some(id) = self.disconnected.first().copied() {
+            let name = self
+                .vault
+                .hosts()
+                .iter()
+                .find(|h| h.id == id)
+                .map(|h| h.name.clone())
+                .unwrap_or_else(|| id.to_string());
+            root = root.child(
+                h_flex()
+                    .px(px(12.))
+                    .py(px(6.))
+                    .child(format!("{name}: kết nối mất"))
+                    .child(
+                        Button::new("reconnect")
+                            .label("Reconnect")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.reconnect_host(id, cx);
+                            })),
+                    ),
+            );
+        }
+
+        if let Some(prompt) = self.pending_prompt.take() {
+            let response = Arc::new(StdMutex::new(Some(prompt.response)));
+            let host = prompt.host;
+            let fingerprint = prompt.fingerprint;
+            let accept = response.clone();
+            let reject = response;
+            let dialog = v_flex()
+                .gap(px(12.))
+                .p(px(20.))
+                .bg(cx.theme().background)
+                .border_1()
+                .border_color(cx.theme().border)
+                .rounded(px(8.))
+                .child(format!("Host key mới cho {host}"))
+                .child(format!("SHA256: {fingerprint}"))
+                .child(
+                    h_flex().gap(px(8.))
+                        .child(Button::new("key-accept").label("Chấp nhận").primary().on_click(cx.listener(move |_, _, _, _| {
+                            if let Some(tx) = accept.lock().unwrap().take() { let _ = tx.send(true); }
+                        })))
+                        .child(Button::new("key-reject").label("Từ chối").on_click(cx.listener(move |_, _, _, _| {
+                            if let Some(tx) = reject.lock().unwrap().take() { let _ = tx.send(false); }
+                        }))),
+                );
+            root = root.child(
+                div().absolute().inset_0().flex().items_center().justify_center().bg(gpui::rgba(0x00000099)).child(dialog),
+            );
+        }
+
+        root.child(h_flex().flex_1().min_h_0().child(self.sidebar.clone()).child(
+            v_flex()
+                .flex_1()
+                .min_w_0()
+                .child(self.tab_strip.clone())
+                .child(
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .child(content.unwrap_or_else(|| {
+                            div()
+                                .size_full()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_color(cx.theme().muted_foreground)
+                                .child("Chọn một host để bắt đầu")
+                        })),
+                ),
+        ))
+    }
+}
