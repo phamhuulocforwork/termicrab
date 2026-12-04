@@ -192,7 +192,7 @@ impl EditorView {
         let text = self.document.line_str(line).unwrap_or_default();
         let mut spans = self.highlighter.highlight(&text, &mut self.context);
         for (range, style) in match_spans {
-            spans.push((range.clone(), style.clone()));
+            spans.push((range.clone(), *style));
         }
         HighlightedLine { text, spans }
     }
@@ -231,7 +231,7 @@ impl Render for EditorView {
         }
 
         let error = self.error.clone();
-        let progress = self.progress.clone();
+        let progress = self.progress;
         let path = self.document.path.clone();
         let line_count = self.document.line_count();
         let total_len = self.document.total_len;

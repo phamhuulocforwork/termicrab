@@ -55,6 +55,12 @@ pub struct TabStrip {
     active: Option<usize>,
 }
 
+impl Default for TabStrip {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl TabStrip {
     pub fn new() -> Self {
         Self { tabs: Vec::new(), active: None }

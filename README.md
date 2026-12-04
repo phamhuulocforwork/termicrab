@@ -1,84 +1,89 @@
-# termicrab — scaffold
+# termicrab
 
-A starting point for a desktop host manager + encrypted vault + SFTP
-browser, built on [GPUI](https://www.gpui.rs/) (Zed's UI framework) and
-[gpui-component](https://github.com/longbridge/gpui-component) for widgets.
+Desktop SSH client trên GPUI: quản lý host, terminal PTY tương tác, SFTP tích hợp và khung xem file log có tô màu + tail -f. Ưu tiên Linux (môi trường phát triển và kiểm thử là Linux); macOS/Windows chưa được kiểm tra.
 
-## What's actually implemented vs. sketched
+## Tính năng
 
-| Piece | Status |
-|---|---|
-| `src/vault/` — Argon2id + AES-256-GCM encrypted vault, CRUD on hosts | **Fully implemented.** No GPUI dependency — you can `cargo test` the crypto round-trip independent of the UI. |
-| `src/host.rs` — host data model | **Fully implemented.** |
-| `src/ssh/sftp.rs` — connect, list dir, upload, download | **Implemented, not verified by compiling** (see below). Host-key checking is a stub (`Ok(true)`) — read the comment above `check_server_key`. |
-| `src/ui/` — unlock screen, host list + add-host form, kick off an SFTP connect | **Scaffold.** Wiring (events, async spawn, state transitions) is the real content here; exact `gpui-component` widget method names need a pass once you can compile against it. |
-| SFTP file-browser panel (actually browsing files after connecting) | **Not built.** `HostListView::connect_sftp` gets you a live `SftpConnection` and then drops it — that's the extension point. |
+- **Vault**: mã hoá danh sách host bằng Argon2id + AES-256-GCM; mở bằng master password. Tạo vault khi chạy lần đầu.
+- **Quản lý host**: thêm/sửa/xoá host, tìm kiếm, tag, port tuỳ ý, xác thực bằng password hoặc private key (+ passphrase).
+- **Terminal PTY thật**: nhiều tab cho mỗi host, emulator của `alacritty_terminal`, màu ANSI/truecolor, scrollback 10.000 dòng, selection, IME, resize theo cửa sổ, chạy được `vim`, `htop`, `tmux`.
+- **SFTP**: duyệt thư mục, Upload/Download, tạo thư mục, đổi tên, xoá (có xác nhận), ẩn/hiện file dot, path bar. Truyền file chia khối 4 MB, nhiều khối song song, có thanh tiến độ và nút Huỷ.
+- **Xem file**: mở file từ SFTP trong tab chỉ đọc, ảo hoá theo dòng, tô màu log (timestamp, level, module, key=value, JSON, stack trace Java/Python/Rust/Go/Node, ANSI), tìm kiếm regex Next/Prev, tail -f tự nhận diện truncate/rotate, cuộn ngang dòng dài. Đọc nhiều dải byte song song qua SFTP để không bị bó bởi RTT; giới hạn 256 MB (file lớn hơn chỉ xem 64 MB cuối).
+- **Host key**: trust-on-first-use với hộp thoại xác nhận fingerprint SHA256; lưu vào `known_hosts` riêng của app; từ chối nếu key thay đổi.
+- **Reconnect**: khi kết nối rớt, bấm Reconnect để dựng lại phiên và mở lại mọi tab của host đó (terminal là shell mới).
 
-## Why "not verified by compiling" — please run this yourself
+## Chạy
 
-This was drafted in a sandbox whose only available Rust toolchain was
-**1.75.0 (Dec 2023)**, installed via `apt`, with no path to a newer one
-(no access to `static.rust-lang.org` for `rustup`, no system graphics libs
-for linking a GPU-accelerated UI anyway). `gpui`'s dependency tree needs a
-2024-edition-capable toolchain, so `cargo check` failed immediately on a
-transitive dependency, before it ever got near this code. First thing to
-do on your machine:
+Yêu cầu Rust 1.85+ (đã kiểm tra với 1.99.1), hệ thống có GPU/graphics stack cho GPUI, và `pkg-config` để build dependency.
 
 ```sh
-rustup update stable   # need something recent, 1.85+ for edition2024
+cargo build --release
+cargo run --release
+```
+
+Lần đầu chương trình hỏi master password để tạo vault. Dữ liệu nằm trong thư mục dữ liệu của app (`directories::ProjectDirs("dev", "termicrab", "termicrab")`), gồm `vault.bin` và `known_hosts`.
+
+Phím tắt trong terminal: `Ctrl+Shift+C` copy selection, `Ctrl+Shift+V` paste. Mở file: bấm đúp vào file trong trình duyệt SFTP.
+
+## Kiến trúc
+
+```
+src/
+  main.rs                 khởi tạo tokio runtime + GPUI + gpui-component; mở cửa sổ
+  lib.rs                  host, ssh, terminal, editor, vault, ui
+  vault/                  vault mã hoá (Argon2id + AES-256-GCM), CRUD host
+  host.rs                 Host, AuthMethod
+  ssh/
+    session.rs            kết nối, xác thực, prompt host key, mở channel
+    known_hosts.rs        TOFU + đối chiếu fingerprint
+    pty.rs                PTY channel: request_pty/shell, write/recv/resize
+    sftp.rs               SftpClient: list/stat, đọc dải song song, truyền file chia khối
+  terminal/
+    mod.rs                TerminalEngine (alacritty Term + VTE processor)
+    keys.rs               keystroke/chuột → escape sequence
+    palette.rs            ANSI 16/256/truecolor
+    element.rs            GPUI Element vẽ lưới ô
+  editor/
+    document.rs           bộ đệm byte + LineIndex, nạp song song, tail
+    highlighter.rs        trait LineHighlighter + trạng thái dòng
+    log_highlighter.rs    tokenizer log
+    search.rs             tìm kiếm regex trên bộ đệm
+  ui/
+    root.rs               unlock → workspace
+    workspace.rs          vỏ app, session, tab, reconnect
+    sidebar.rs            danh sách/tìm kiếm host
+    host_dialog.rs        form thêm/sửa host + validate
+    tabs.rs               thanh tab
+    terminal_view.rs      view terminal + input/IME
+    sftp_view.rs          trình duyệt SFTP + tiến độ truyền file
+    editor_view.rs        khung xem file + search UI
+```
+
+Luồng bất đồng bộ: mọi công việc mạng chạy trong `tokio::spawn`, được một task `cx.spawn` của GPUI chờ rồi cập nhật lại entity trên main thread (`AsyncApp` không `Send`).
+
+## Test
+
+```sh
 cargo check
+cargo clippy --all-targets -- -D warnings
+cargo test
 ```
 
-Expect some errors on first try, concentrated in `src/ui/*.rs` and the
-`main.rs` entry point — those are marked with `// NOTE on verification`
-comments explaining exactly what to check against `gpui-component`'s docs
-(`cargo doc --open -p gpui-component`) or its `examples/` directory. The
-pure-Rust logic (`vault/`, `host.rs`) has no such caveat — it only depends
-on well-established crates (`aes-gcm`, `argon2`, `serde`) whose APIs are
-stable, so that part should just work.
+Integration test cần một sshd local trên `127.0.0.1:2222` (tự tạo host key, config, user tạm; dùng uid 1000) nên được đánh dấu `#[ignore]`:
 
-## Architecture
-
-```
-main.rs          -- opens the window, owns RootView
-ui/
-  unlock.rs       -- password screen; emits UnlockEvent::Unlocked(Vault)
-  host_list.rs     -- host CRUD + "Open SFTP" button
-vault/
-  mod.rs          -- Vault: load/save the encrypted file, host CRUD
-  crypto.rs       -- Argon2id key derivation + AES-256-GCM encrypt/decrypt
-ssh/
-  sftp.rs         -- SftpConnection: connect/list_dir/upload/download
-host.rs           -- Host, AuthMethod data model
+```sh
+cargo test --test ssh_integration -- --ignored
 ```
 
-Data flow: `RootView` starts showing `UnlockView`. On successful
-unlock/create, `UnlockView` emits `UnlockEvent::Unlocked(vault)`;
-`RootView` subscribes to that and swaps in `HostListView`, handing it
-ownership of the now-decrypted `Vault`. `HostListView` reads/writes hosts
-straight through `Vault`'s methods (each mutation re-encrypts and
-re-saves the whole file — fine at the scale of a personal host list;
-revisit if you ever store thousands of hosts). Clicking "Open SFTP" spawns
-an async task (`cx.spawn`) that calls `SftpConnection::connect`, so the
-handshake doesn't block the UI thread.
+Các test bao phủ: kết nối/từ chối host key đổi, PTY shell + resize + byte thô, SFTP list/read theo dải/roundtrip 4 MB/huỷ truyền, tokenizer log, LineIndex, tail rotate/truncate, validation form và sắp xếp file.
 
-## Known gaps worth fixing before this is daily-driver-safe
+## Giới hạn hiện tại
 
-1. **Host-key verification is a stub.** `ssh/sftp.rs`'s `check_server_key`
-   accepts anything — add a known_hosts-style store (fingerprint pinned on
-   first connect, like OpenSSH) before pointing this at a real server.
-2. **No file-browser view yet.** `SftpConnection` has `list_dir`,
-   `download`, `upload`; nothing in `ui/` calls them yet beyond the
-   initial `connect`.
-3. **Private-key passphrases and the master password both live as
-   `String`s in memory** without zeroizing on drop. For a vault app,
-   consider the `zeroize` crate on sensitive fields.
-4. **Port is hard-coded to 22** in the add-host form — trivial to expose,
-   just didn't want to bloat the scaffold.
+- Chỉ xác thực password + private key; chưa hỗ trợ keyboard-interactive/2FA, jump host, agent forwarding, port forwarding.
+- Khung xem file chỉ đọc; chưa sửa/lưu file; mới có highlight cho log (chưa highlight ngôn ngữ lập trình).
+- Chưa lọc dòng theo level, chưa collapse stack trace.
+- Mật khẩu và passphrase nằm trong `String` trong bộ nhớ, chưa zeroize khi drop.
+- Bảng SFTP chưa có sắp xếp theo cột và chưa hiển thị quyền (chỉ có tên, loại, kích thước).
+- macOS/Windows chưa được kiểm tra.
 
-## Next step
-
-Pick one and I can flesh it out further:
-- the SFTP file-browser panel (the actual missing feature)
-- real host-key pinning (`known_hosts` style)
-- an edit/delete flow for saved hosts (currently add-only)
+Không dùng crate nào từ cây `zed/` trong repo này: gpui trong Zed HEAD đã lệch API so với bản crates.io 0.2.2 và code terminal/theme của Zed là GPL-3.0.

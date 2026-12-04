@@ -6,14 +6,14 @@ use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use termicrab::host::{AuthMethod, Host};
 use termicrab::ssh::known_hosts::{learn_known_hosts_path, known_hosts_path};
 use termicrab::ssh::session::SshSession;
 use tokio::sync::oneshot;
 
-static SSHD_LOCK: Mutex<()> = Mutex::new(());
+static SSHD_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 pub struct Sshd {
     dir: PathBuf,
@@ -114,9 +114,9 @@ pub fn whoami() -> String {
 #[tokio::test]
 #[ignore]
 async fn connects_and_refuses_changed_key() -> Result<()> {
-    let _guard = SSHD_LOCK.lock().unwrap();
+    let _guard = SSHD_LOCK.lock().await;
     let sshd = Sshd::start()?;
-    std::env::set_var("XDG_DATA_HOME", &sshd.data_dir());
+    std::env::set_var("XDG_DATA_HOME", sshd.data_dir());
     let host = sshd.host();
 
     let (tx, rx) = oneshot::channel();
@@ -179,11 +179,11 @@ async fn drain_until_idle(pty: &mut termicrab::ssh::pty::Pty) -> Result<()> {
 #[tokio::test]
 #[ignore]
 async fn pty_runs_shell_and_resizes() -> Result<()> {
-    let _guard = SSHD_LOCK.lock().unwrap();
+    let _guard = SSHD_LOCK.lock().await;
     let sshd = Sshd::start_with(
         "ForceCommand /usr/bin/env -i HOME=/tmp PATH=/usr/bin:/bin /bin/sh\n",
     )?;
-    std::env::set_var("XDG_DATA_HOME", &sshd.data_dir());
+    std::env::set_var("XDG_DATA_HOME", sshd.data_dir());
     let host = sshd.host();
     let (tx, rx) = oneshot::channel();
     tx.send(true).map_err(|_| anyhow!("approval channel closed"))?;
@@ -208,11 +208,11 @@ async fn pty_runs_shell_and_resizes() -> Result<()> {
 #[tokio::test]
 #[ignore]
 async fn pty_output_is_not_newline_munged() -> Result<()> {
-    let _guard = SSHD_LOCK.lock().unwrap();
+    let _guard = SSHD_LOCK.lock().await;
     let sshd = Sshd::start_with(
         "ForceCommand /usr/bin/env -i HOME=/tmp PATH=/usr/bin:/bin /bin/sh\n",
     )?;
-    std::env::set_var("XDG_DATA_HOME", &sshd.data_dir());
+    std::env::set_var("XDG_DATA_HOME", sshd.data_dir());
     let host = sshd.host();
     let (tx, rx) = oneshot::channel();
     tx.send(true).map_err(|_| anyhow!("approval channel closed"))?;
@@ -250,9 +250,9 @@ async fn put_remote_file(
 #[tokio::test]
 #[ignore]
 async fn range_reads_match_sequential() -> Result<()> {
-    let _guard = SSHD_LOCK.lock().unwrap();
+    let _guard = SSHD_LOCK.lock().await;
     let sshd = Sshd::start()?;
-    std::env::set_var("XDG_DATA_HOME", &sshd.data_dir());
+    std::env::set_var("XDG_DATA_HOME", sshd.data_dir());
     let client = open_sftp(&sshd).await?;
     let data: Vec<u8> = (0..1_000_000_u32).map(|i| (i % 251) as u8).collect();
     let remote = put_remote_file(&client, &sshd.dir, "ranges.bin", &data).await?;
@@ -272,9 +272,9 @@ async fn range_reads_match_sequential() -> Result<()> {
 #[ignore]
 async fn parallel_reads_preserve_order() -> Result<()> {
     use termicrab::ssh::sftp::for_each_limited;
-    let _guard = SSHD_LOCK.lock().unwrap();
+    let _guard = SSHD_LOCK.lock().await;
     let sshd = Sshd::start()?;
-    std::env::set_var("XDG_DATA_HOME", &sshd.data_dir());
+    std::env::set_var("XDG_DATA_HOME", sshd.data_dir());
     let client = open_sftp(&sshd).await?;
     let data: Vec<u8> = (0..12 * 4096_u32).map(|i| (i / 4096) as u8).collect();
     let remote = put_remote_file(&client, &sshd.dir, "ordered.bin", &data).await?;
@@ -310,9 +310,9 @@ async fn parallel_reads_preserve_order() -> Result<()> {
 #[tokio::test]
 #[ignore]
 async fn chunked_roundtrip_4mb() -> Result<()> {
-    let _guard = SSHD_LOCK.lock().unwrap();
+    let _guard = SSHD_LOCK.lock().await;
     let sshd = Sshd::start()?;
-    std::env::set_var("XDG_DATA_HOME", &sshd.data_dir());
+    std::env::set_var("XDG_DATA_HOME", sshd.data_dir());
     let client = open_sftp(&sshd).await?;
     let data: Vec<u8> = (0..4 * 1024 * 1024_u32).map(|i| (i % 257) as u8).collect();
     let remote = put_remote_file(&client, &sshd.dir, "roundtrip.bin", &data).await?;
@@ -338,9 +338,9 @@ async fn chunked_roundtrip_4mb() -> Result<()> {
 #[tokio::test]
 #[ignore]
 async fn cancel_transfer_leaves_no_partial() -> Result<()> {
-    let _guard = SSHD_LOCK.lock().unwrap();
+    let _guard = SSHD_LOCK.lock().await;
     let sshd = Sshd::start()?;
-    std::env::set_var("XDG_DATA_HOME", &sshd.data_dir());
+    std::env::set_var("XDG_DATA_HOME", sshd.data_dir());
     let client = open_sftp(&sshd).await?;
     let data: Vec<u8> = (0..256 * 1024_u32).map(|i| i as u8).collect();
     let remote = put_remote_file(&client, &sshd.dir, "cancel.bin", &data).await?;
@@ -354,6 +354,39 @@ async fn cancel_transfer_leaves_no_partial() -> Result<()> {
     assert!(
         !sshd.dir.join("cancelled.termicrab-partial").exists(),
         "partial file must be removed on cancellation"
+    );
+    Ok(())
+}
+
+/// Throughput probe: read 200 MB with six concurrent byte-range handles.
+/// Run under artificial latency (e.g. netem delay 25ms on loopback) to check
+/// that throughput is not bounded by 256 KB per RTT.
+#[tokio::test]
+#[ignore]
+async fn high_rtt_200mb_parallel_read_throughput() -> Result<()> {
+    let _guard = SSHD_LOCK.lock().await;
+    let sshd = Sshd::start()?;
+    let client = open_sftp(&sshd).await?;
+
+    const SIZE: usize = 200 * 1024 * 1024;
+    const CHUNK: usize = 1024 * 1024;
+    let data = vec![b'x'; SIZE];
+    let remote = put_remote_file(&client, &sshd.dir, "large.log", &data).await?;
+
+    let ranges: Vec<(u64, usize)> = (0..SIZE)
+        .step_by(CHUNK)
+        .map(|offset| (offset as u64, CHUNK.min(SIZE - offset)))
+        .collect();
+    let started = Instant::now();
+    let chunks = client.read_ranges_parallel(&remote, &ranges, 6).await?;
+    let elapsed = started.elapsed();
+    let total: usize = chunks.iter().map(|chunk| chunk.len()).sum();
+    assert_eq!(total, SIZE);
+    assert!(chunks.iter().all(|chunk| chunk.iter().all(|b| *b == b'x')));
+
+    let mbps = SIZE as f64 / 1024.0 / 1024.0 / elapsed.as_secs_f64();
+    println!(
+        "parallel read: {SIZE} bytes in {elapsed:?} ({mbps:.1} MiB/s, single-handle bound at 50ms RTT would be ~5 MiB/s)"
     );
     Ok(())
 }

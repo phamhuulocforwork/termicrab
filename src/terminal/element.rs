@@ -152,7 +152,7 @@ impl<V: 'static + gpui::EntityInputHandler> Element for TerminalElement<V> {
         }
 
         // Backgrounds and selection.
-        for row in 0..rows {
+        for (row, grid_row) in grid.iter().enumerate() {
             let mut col = 0;
             while col < cols {
                 let grid_point = Point::new(
@@ -166,7 +166,7 @@ impl<V: 'static + gpui::EntityInputHandler> Element for TerminalElement<V> {
                 let bg = if selected {
                     Some(selection_color)
                 } else {
-                    grid[row][col]
+                    grid_row[col]
                         .as_ref()
                         .filter(|c| !c.zero_width && c.bg != default_bg)
                         .map(|c| c.bg)
@@ -182,7 +182,7 @@ impl<V: 'static + gpui::EntityInputHandler> Element for TerminalElement<V> {
                         let next_bg = if next_selected {
                             Some(selection_color)
                         } else {
-                            grid[row][col + 1]
+                            grid_row[col + 1]
                                 .as_ref()
                                 .filter(|c| !c.zero_width && c.bg != default_bg)
                                 .map(|c| c.bg)
@@ -239,11 +239,11 @@ impl<V: 'static + gpui::EntityInputHandler> Element for TerminalElement<V> {
         // Glyphs, grouped into runs with identical style.
         let font = window.text_style().font();
         let font_size = window.text_style().font_size.to_pixels(window.rem_size());
-        for row in 0..rows {
+        for (row, grid_row) in grid.iter().enumerate() {
             let mut text = String::new();
             let mut runs: Vec<TextRun> = Vec::new();
-            for col in 0..cols {
-                let Some(cell) = grid[row][col].as_ref() else {
+            for cell_view in grid_row.iter() {
+                let Some(cell) = cell_view.as_ref() else {
                     continue;
                 };
                 let fg = gpui::Hsla::from(cell.fg);

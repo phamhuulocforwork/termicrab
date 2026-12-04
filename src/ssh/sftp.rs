@@ -208,7 +208,7 @@ impl SftpClient {
                 }
                 let mut source = tokio::fs::File::open(local.as_path()).await?;
                 source.seek(SeekFrom::Start(offset)).await?;
-                let mut data = vec![0u8; len as usize];
+                let mut data = vec![0u8; len];
                 let mut filled = 0;
                 while filled < data.len() {
                     let read = source.read(&mut data[filled..]).await?;

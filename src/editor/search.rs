@@ -96,7 +96,7 @@ mod tests {
     #[test]
     fn search_caps_results_at_the_limit() {
         let mut line = String::with_capacity(20_001);
-        line.extend(std::iter::repeat('x').take(20_000));
+        line.extend(std::iter::repeat_n('x', 20_000));
         line.push('\n');
         let document = document(line.as_bytes());
         let re = Regex::new("x").unwrap();

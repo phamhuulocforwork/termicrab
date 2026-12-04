@@ -28,7 +28,7 @@ impl Pty {
 
     pub async fn write(&self, data: &[u8]) -> Result<()> {
         self.channel
-            .data(&data[..])
+            .data(data)
             .await
             .map_err(|e| anyhow!("could not write to PTY: {e}"))
     }

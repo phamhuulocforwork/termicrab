@@ -177,7 +177,7 @@ impl SftpView {
             };
             let progress = move |p: TransferProgress| done.store(p.done, Ordering::Relaxed);
             let result = tokio::spawn(async move {
-                client.download(&path, &local.path(), progress, token).await
+                client.download(&path, local.path(), progress, token).await
             })
             .await;
             let _ = this.update(cx, |this, cx| {
@@ -210,7 +210,7 @@ impl SftpView {
                 .unwrap_or((Arc::new(AtomicU64::new(0)), CancellationToken::new()));
             let progress = move |p: TransferProgress| done.store(p.done, Ordering::Relaxed);
             let result = tokio::spawn(async move {
-                client.upload(&local.path(), &remote, progress, token).await
+                client.upload(local.path(), &remote, progress, token).await
             })
             .await;
             let _ = this.update(cx, |this, cx| {
