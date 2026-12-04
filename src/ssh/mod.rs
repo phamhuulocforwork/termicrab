@@ -3,4 +3,4 @@ pub mod pty;
 pub mod session;
 pub mod sftp;
 
-pub use sftp::{join_remote, parent_remote, DirEntry, SftpConnection};
+pub use sftp::{join_remote, parent_remote, FileMeta, SftpClient};

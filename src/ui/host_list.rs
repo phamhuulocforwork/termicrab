@@ -1,7 +1,9 @@
 use std::future::Future;
 
 use crate::host::{AuthMethod, Host};
-use crate::ssh::{join_remote, parent_remote, DirEntry, SftpConnection};
+use crate::ssh::sftp::{FileMeta, SftpClient};
+use crate::ssh::session::SshSession;
+use crate::ssh::{join_remote, parent_remote};
 use crate::vault::Vault;
 use gpui::prelude::*;
 use gpui::*;
@@ -11,21 +13,21 @@ use gpui_component::{h_flex, v_flex, ActiveTheme, Disableable};
 
 struct Browser {
     session: u64,
-    conn: Option<SftpConnection>,
+    conn: Option<SftpClient>,
     host_name: String,
     path: String,
-    entries: Vec<DirEntry>,
+    entries: Vec<FileMeta>,
     busy: bool,
     status: Option<String>,
 }
 
 struct Listing {
     path: String,
-    entries: Vec<DirEntry>,
+    entries: Vec<FileMeta>,
 }
 
 struct IoDone {
-    conn: SftpConnection,
+    conn: SftpClient,
     status: Option<String>,
     listing: Option<Listing>,
 }
@@ -118,7 +120,11 @@ impl HostListView {
         let host_name = host.name.clone();
         cx.spawn(async move |this, cx| {
             let result = tokio::spawn(async move {
-                let conn = SftpConnection::connect(&host).await?;
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                tx.send(true)
+                    .map_err(|_| anyhow::anyhow!("host-key approval channel closed"))?;
+                let session = SshSession::connect(&host, rx).await?;
+                let conn = SftpClient::open(session.handle.clone()).await?;
                 let path = ".".to_string();
                 let entries = conn.list_dir(&path).await?;
                 Ok::<_, anyhow::Error>((conn, path, entries))
@@ -161,7 +167,7 @@ impl HostListView {
     }
 
     /// Take the live session for one background operation.
-    fn begin_io(&mut self) -> Option<(u64, SftpConnection, String)> {
+    fn begin_io(&mut self) -> Option<(u64, SftpClient, String)> {
         let browser = self.browser.as_mut()?;
         if browser.busy {
             return None;
@@ -194,7 +200,7 @@ impl HostListView {
         self.spawn_list(session, conn, path, cx);
     }
 
-    fn finish_without_work(&mut self, session: u64, conn: SftpConnection, cx: &mut Context<Self>) {
+    fn finish_without_work(&mut self, session: u64, conn: SftpClient, cx: &mut Context<Self>) {
         self.apply_io(
             session,
             IoDone {
@@ -226,7 +232,15 @@ impl HostListView {
                         listing: None,
                     };
                 };
-                let message = match conn.download(&remote, file.path()).await {
+                let message = match conn
+                    .download(
+                        &remote,
+                        file.path(),
+                        |_| {},
+                        tokio_util::sync::CancellationToken::new(),
+                    )
+                    .await
+                {
                     Ok(()) => format!("Downloaded {name}"),
                     Err(error) => format!("Download failed: {error}"),
                 };
@@ -261,7 +275,15 @@ impl HostListView {
                     };
                 }
                 let remote = join_remote(&dir, &filename);
-                let message = match conn.upload(file.path(), &remote).await {
+                let message = match conn
+                    .upload(
+                        file.path(),
+                        &remote,
+                        |_| {},
+                        tokio_util::sync::CancellationToken::new(),
+                    )
+                    .await
+                {
                     Ok(()) => format!("Uploaded {filename}"),
                     Err(error) => format!("Upload failed: {error}"),
                 };
@@ -271,7 +293,7 @@ impl HostListView {
         );
     }
 
-    fn spawn_list(&self, session: u64, conn: SftpConnection, path: String, cx: &mut Context<Self>) {
+    fn spawn_list(&self, session: u64, conn: SftpClient, path: String, cx: &mut Context<Self>) {
         self.spawn_io(
             session,
             async move { listed(conn, path, None).await },
@@ -328,7 +350,7 @@ impl HostListView {
     }
 }
 
-async fn listed(conn: SftpConnection, path: String, status: Option<String>) -> IoDone {
+async fn listed(conn: SftpClient, path: String, status: Option<String>) -> IoDone {
     match conn.list_dir(&path).await {
         Ok(entries) => IoDone {
             conn,
@@ -394,7 +416,7 @@ impl Render for HostListView {
 struct BrowserSnapshot {
     host_name: String,
     path: String,
-    entries: Vec<DirEntry>,
+    entries: Vec<FileMeta>,
     busy: bool,
     status: Option<String>,
 }
@@ -604,7 +626,7 @@ impl HostListView {
     fn render_entry(
         &mut self,
         index: usize,
-        entry: DirEntry,
+        entry: FileMeta,
         busy: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -613,7 +635,7 @@ impl HostListView {
         let detail = if is_dir {
             "Folder".to_string()
         } else {
-            format_size(entry.size)
+            format_size(entry.len)
         };
 
         let row = h_flex()

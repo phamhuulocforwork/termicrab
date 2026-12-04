@@ -1,17 +1,29 @@
-// NOTE on verification: this module could not be compiled in the sandbox
-// this was drafted in (only an old, pre-edition-2024 rustc was available,
-// too old for gpui's dependency tree), so treat the exact method names below
-// (`authenticate_password`, `request_subsystem`, `read_dir`, ...) as "this is
-// the right shape of API" rather than guaranteed-correct for the exact
-// russh/russh-sftp versions you end up pinning. Run `cargo doc --open -p
-// russh -p russh-sftp` after `cargo add` and diff against this file.
+//! SFTP operations used by the browser and the file viewer.
+//!
+//! russh-sftp's `File` issues one `READ` per poll (capped by the negotiated
+//! packet size), so a single handle would make throughput ~packet/RTT. Large
+//! reads and transfers therefore use several independent handles over
+//! disjoint byte ranges, bounded by a semaphore.
 
-use crate::host::{AuthMethod, Host};
 use anyhow::{anyhow, Result};
-use russh::client::{self, Handle};
-use russh::keys::{load_secret_key, PrivateKeyWithHashAlg};
 use russh_sftp::client::SftpSession;
+use russh_sftp::protocol::OpenFlags;
+use std::future::Future;
+use std::io::SeekFrom;
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
+use tokio::sync::Semaphore;
+use tokio::task::JoinSet;
+use tokio_util::sync::CancellationToken;
+
+use crate::ssh::session::ClientHandler;
+
+const READ_BUF: usize = 256 * 1024;
+const CHUNK: u64 = 4 * 1024 * 1024;
+const TRANSFER_CONCURRENCY: usize = 4;
 
 /// Join a remote directory and a file name with `/`. SFTP paths are POSIX
 /// even when the local OS is not.
@@ -35,123 +47,281 @@ pub fn parent_remote(path: &str) -> String {
     }
 }
 
-/// Accepts whatever host key the server presents.
-///
-/// This is a placeholder so the scaffold connects at all. Before this
-/// touches a real server, replace `check_server_key` with a real
-/// known_hosts-style check (store the fingerprint on first connect, like
-/// OpenSSH does, and refuse silently-changed keys) -- otherwise every
-/// connection is open to a MITM.
-struct ClientHandler;
+#[derive(Debug, Clone)]
+pub struct FileMeta {
+    pub name: String,
+    pub path: String,
+    pub is_dir: bool,
+    pub len: u64,
+    pub modified: Option<SystemTime>,
+}
 
-impl client::Handler for ClientHandler {
-    type Error = russh::Error;
+#[derive(Debug, Clone, Copy)]
+pub struct TransferProgress {
+    pub done: u64,
+    pub total: u64,
+}
 
-    fn check_server_key(
-        &mut self,
-        _server_public_key: &russh::keys::ssh_key::PublicKey,
-    ) -> impl std::future::Future<Output = Result<bool, Self::Error>> + Send {
-        async { Ok(true) } // TODO: replaced by known_hosts TOFU in ssh/session.rs
+/// Run `f` over `items` with at most `concurrency` futures in flight,
+/// returning outputs in the original order.
+pub async fn for_each_limited<T, F, Fut>(items: Vec<T>, concurrency: usize, f: F) -> Vec<Fut::Output>
+where
+    T: Send + 'static,
+    F: Fn(T) -> Fut,
+    Fut: Future + Send + 'static,
+    Fut::Output: Send + 'static,
+{
+    let semaphore = Arc::new(Semaphore::new(concurrency.max(1)));
+    let mut tasks = JoinSet::new();
+    for (index, item) in items.into_iter().enumerate() {
+        let permit_semaphore = semaphore.clone();
+        let future = f(item);
+        tasks.spawn(async move {
+            let _permit = permit_semaphore.acquire().await.expect("semaphore closed");
+            (index, future.await)
+        });
     }
+    let mut output = Vec::new();
+    while let Some(joined) = tasks.join_next().await {
+        let (index, value) = joined.expect("worker task panicked");
+        output.push((index, value));
+    }
+    output.sort_by_key(|(index, _)| *index);
+    output.into_iter().map(|(_, value)| value).collect()
 }
 
-pub struct SftpConnection {
-    pub sftp: SftpSession,
-    // Keeping the handle alive keeps the underlying TCP/SSH connection open.
-    _handle: Handle<ClientHandler>,
+#[derive(Clone)]
+pub struct SftpClient {
+    sftp: Arc<SftpSession>,
+    // Keeps the SSH connection alive as long as any client (or clone) exists.
+    _handle: Arc<russh::client::Handle<ClientHandler>>,
 }
 
-impl SftpConnection {
-    pub async fn connect(host: &Host) -> Result<Self> {
-        let config = Arc::new(client::Config::default());
-        let mut handle = client::connect(config, (host.address.as_str(), host.port), ClientHandler)
-            .await
-            .map_err(|e| anyhow!("could not reach {}:{}: {e}", host.address, host.port))?;
-
-        let authenticated = match &host.auth {
-            AuthMethod::Password(password) => handle
-                .authenticate_password(&host.username, password)
-                .await
-                .map_err(|e| anyhow!("password auth failed: {e}"))?,
-            AuthMethod::PrivateKey { path, passphrase } => {
-                let key = load_secret_key(path, passphrase.as_deref())
-                    .map_err(|e| anyhow!("could not load key {path}: {e}"))?;
-                handle
-                    .authenticate_publickey(
-                        &host.username,
-                        PrivateKeyWithHashAlg::new(Arc::new(key), None),
-                    )
-                    .await
-                    .map_err(|e| anyhow!("public-key auth failed: {e}"))?
-            }
-        };
-        match authenticated {
-            client::AuthResult::Success => {}
-            client::AuthResult::Failure { .. } => {
-                return Err(anyhow!(
-                    "server rejected authentication for {}@{}",
-                    host.username,
-                    host.address
-                ));
-            }
-        }
-
-        // Open a channel and ask the server to start the SFTP subsystem on
-        // it, then hand the raw stream to russh-sftp.
+impl SftpClient {
+    pub async fn open(handle: Arc<russh::client::Handle<ClientHandler>>) -> Result<Self> {
         let channel = handle.channel_open_session().await?;
         channel.request_subsystem(true, "sftp").await?;
-        let sftp = SftpSession::new(channel.into_stream()).await?;
-
+        let sftp = Arc::new(SftpSession::new(channel.into_stream()).await?);
         Ok(Self {
             sftp,
             _handle: handle,
         })
     }
 
-    /// List one directory. Returns bare file names, not full paths --
-    /// the UI layer is expected to join them with the current path.
-    pub async fn list_dir(&self, path: &str) -> Result<Vec<DirEntry>> {
+    pub async fn list_dir(&self, path: &str) -> Result<Vec<FileMeta>> {
         let mut out = Vec::new();
         for entry in self.sftp.read_dir(path).await? {
-            out.push(DirEntry {
-                name: entry.file_name(),
+            let name = entry.file_name();
+            let attrs = entry.metadata();
+            out.push(FileMeta {
+                path: join_remote(path, &name),
+                name,
                 is_dir: entry.file_type().is_dir(),
-                size: entry.metadata().size.unwrap_or(0),
+                len: attrs.size.unwrap_or(0),
+                modified: attrs.mtime.map(|t| UNIX_EPOCH + Duration::from_secs(t as u64)),
             });
         }
         out.sort_by(|a, b| match (a.is_dir, b.is_dir) {
             (true, false) => std::cmp::Ordering::Less,
             (false, true) => std::cmp::Ordering::Greater,
-            _ => a.name.cmp(&b.name),
+            _ => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
         });
         Ok(out)
     }
 
-    pub async fn download(&self, remote_path: &str, local_path: &std::path::Path) -> Result<()> {
-        let mut remote = self.sftp.open(remote_path).await?;
-        let mut local = tokio::fs::File::create(local_path).await?;
-        tokio::io::copy(&mut remote, &mut local).await?;
+    pub async fn metadata(&self, path: &str) -> Result<FileMeta> {
+        let attrs = self.sftp.metadata(path).await?;
+        let name = path.trim_end_matches('/').rsplit('/').next().unwrap_or(path);
+        Ok(FileMeta {
+            name: name.to_string(),
+            path: path.to_string(),
+            is_dir: attrs.is_dir(),
+            len: attrs.size.unwrap_or(0),
+            modified: attrs.mtime.map(|t| UNIX_EPOCH + Duration::from_secs(t as u64)),
+        })
+    }
+
+    /// Read exactly `len` bytes starting at `offset` (or up to EOF) with one
+    /// handle and a 256 KB buffer.
+    pub async fn read_range(&self, path: &str, offset: u64, len: usize) -> Result<Vec<u8>> {
+        let mut file = self.sftp.open(path).await?;
+        file.seek(SeekFrom::Start(offset)).await?;
+        let mut out = Vec::with_capacity(len.min(1024 * 1024));
+        let mut buf = vec![0u8; READ_BUF.min(len.max(1))];
+        while out.len() < len {
+            let slice = (len - out.len()).min(buf.len());
+            let read = file.read(&mut buf[..slice]).await?;
+            if read == 0 {
+                break;
+            }
+            out.extend_from_slice(&buf[..read]);
+        }
+        Ok(out)
+    }
+
+    pub async fn read_ranges_parallel(
+        &self,
+        path: &str,
+        ranges: &[(u64, usize)],
+        concurrency: usize,
+    ) -> Result<Vec<Vec<u8>>> {
+        let results = for_each_limited(ranges.to_vec(), concurrency, |(offset, len)| {
+            let client = self.clone();
+            let path = path.to_string();
+            async move {
+                match client.read_range(&path, offset, len).await {
+                    Ok(bytes) => Ok(bytes),
+                    Err(_) => client.read_range(&path, offset, len).await,
+                }
+            }
+        })
+        .await;
+        results.into_iter().collect()
+    }
+
+    pub async fn upload<F>(
+        &self,
+        local: &Path,
+        remote: &str,
+        progress: F,
+        cancel: CancellationToken,
+    ) -> Result<()>
+    where
+        F: Fn(TransferProgress) + Send + Sync + 'static,
+    {
+        let total = tokio::fs::metadata(local).await?.len();
+        // Create/truncate once; chunk handles then open with WRITE only.
+        self.sftp.create(remote).await?.close().await?;
+        let done = Arc::new(AtomicU64::new(0));
+        let progress = Arc::new(progress);
+        let local = Arc::new(local.to_path_buf());
+        let results = for_each_limited(chunk_ranges(total), TRANSFER_CONCURRENCY, |(offset, len)| {
+            let client = self.clone();
+            let remote = remote.to_string();
+            let local = local.clone();
+            let done = done.clone();
+            let progress = progress.clone();
+            let cancel = cancel.clone();
+            async move {
+                if cancel.is_cancelled() {
+                    return Err(anyhow!("transfer cancelled"));
+                }
+                let mut source = tokio::fs::File::open(local.as_path()).await?;
+                source.seek(SeekFrom::Start(offset)).await?;
+                let mut data = vec![0u8; len as usize];
+                let mut filled = 0;
+                while filled < data.len() {
+                    let read = source.read(&mut data[filled..]).await?;
+                    if read == 0 {
+                        break;
+                    }
+                    filled += read;
+                }
+                data.truncate(filled);
+                if cancel.is_cancelled() {
+                    return Err(anyhow!("transfer cancelled"));
+                }
+                let mut target = client
+                    .sftp
+                    .open_with_flags(remote.as_str(), OpenFlags::WRITE)
+                    .await?;
+                target.seek(SeekFrom::Start(offset)).await?;
+                target.write_all(&data).await?;
+                target.flush().await?;
+                target.shutdown().await?;
+                let written = done.fetch_add(data.len() as u64, Ordering::Relaxed) + data.len() as u64;
+                progress(TransferProgress { done: written, total });
+                Ok(())
+            }
+        })
+        .await;
+        if let Some(error) = results.into_iter().find_map(Result::err) {
+            return Err(error);
+        }
         Ok(())
     }
 
-    pub async fn upload(&self, local_path: &std::path::Path, remote_path: &str) -> Result<()> {
-        let mut local = tokio::fs::File::open(local_path).await?;
-        let mut remote = self.sftp.create(remote_path).await?;
-        tokio::io::copy(&mut local, &mut remote).await?;
+    pub async fn download<F>(
+        &self,
+        remote: &str,
+        local: &Path,
+        progress: F,
+        cancel: CancellationToken,
+    ) -> Result<()>
+    where
+        F: Fn(TransferProgress) + Send + Sync + 'static,
+    {
+        let total = self.metadata(remote).await?.len;
+        let partial = local.with_extension("termicrab-partial");
+        if partial.exists() {
+            tokio::fs::remove_file(&partial).await?;
+        }
+        let _ = tokio::fs::File::create(&partial).await?;
+        let done = Arc::new(AtomicU64::new(0));
+        let progress = Arc::new(progress);
+        let results = for_each_limited(chunk_ranges(total), TRANSFER_CONCURRENCY, |(offset, len)| {
+            let client = self.clone();
+            let remote = remote.to_string();
+            let partial = partial.clone();
+            let done = done.clone();
+            let progress = progress.clone();
+            let cancel = cancel.clone();
+            async move {
+                if cancel.is_cancelled() {
+                    return Err(anyhow!("transfer cancelled"));
+                }
+                let bytes = client.read_range(&remote, offset, len).await?;
+                if cancel.is_cancelled() {
+                    return Err(anyhow!("transfer cancelled"));
+                }
+                let mut target = tokio::fs::OpenOptions::new()
+                    .write(true)
+                    .open(&partial)
+                    .await?;
+                target.seek(SeekFrom::Start(offset)).await?;
+                target.write_all(&bytes).await?;
+                target.flush().await?;
+                let written = done.fetch_add(bytes.len() as u64, Ordering::Relaxed) + bytes.len() as u64;
+                progress(TransferProgress { done: written, total });
+                Ok(())
+            }
+        })
+        .await;
+        if cancel.is_cancelled() || results.iter().any(Result::is_err) {
+            let _ = tokio::fs::remove_file(&partial).await;
+            return Err(anyhow!("transfer cancelled"));
+        }
+        tokio::fs::rename(&partial, local).await?;
         Ok(())
+    }
+
+    pub async fn create_dir(&self, path: &str) -> Result<()> {
+        Ok(self.sftp.create_dir(path).await?)
+    }
+
+    pub async fn remove_file(&self, path: &str) -> Result<()> {
+        Ok(self.sftp.remove_file(path).await?)
+    }
+
+    pub async fn remove_dir(&self, path: &str) -> Result<()> {
+        Ok(self.sftp.remove_dir(path).await?)
+    }
+
+    pub async fn rename(&self, from: &str, to: &str) -> Result<()> {
+        Ok(self.sftp.rename(from, to).await?)
     }
 }
 
-#[derive(Debug, Clone)]
-pub struct DirEntry {
-    pub name: String,
-    pub is_dir: bool,
-    pub size: u64,
+fn chunk_ranges(total: u64) -> Vec<(u64, usize)> {
+    (0..total)
+        .step_by(CHUNK as usize)
+        .map(|offset| (offset, CHUNK.min(total - offset) as usize))
+        .collect()
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{join_remote, parent_remote};
+    use super::{chunk_ranges, join_remote, parent_remote};
 
     #[test]
     fn join_remote_paths() {
@@ -168,5 +338,16 @@ mod tests {
         assert_eq!(parent_remote("/"), "/");
         assert_eq!(parent_remote(""), "/");
         assert_eq!(parent_remote("/home/user/"), "/home");
+    }
+
+    #[test]
+    fn chunk_ranges_cover_the_whole_file() {
+        assert_eq!(chunk_ranges(0), Vec::<(u64, usize)>::new());
+        assert_eq!(chunk_ranges(10), vec![(0, 10)]);
+        assert_eq!(chunk_ranges(4 * 1024 * 1024), vec![(0, 4 * 1024 * 1024)]);
+        assert_eq!(
+            chunk_ranges(4 * 1024 * 1024 + 7),
+            vec![(0, 4 * 1024 * 1024), (4 * 1024 * 1024, 7)]
+        );
     }
 }

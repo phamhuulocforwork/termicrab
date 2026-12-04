@@ -5,7 +5,8 @@ use anyhow::{anyhow, Result};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use termicrab::host::{AuthMethod, Host};
 use termicrab::ssh::known_hosts::{learn_known_hosts_path, known_hosts_path};
@@ -222,5 +223,137 @@ async fn pty_output_is_not_newline_munged() -> Result<()> {
     pty.write(b"printf 'a\\nb\\n'\n").await?;
     let out = recv_until(&mut pty, b"a\r\nb").await?;
     assert!(out.windows(b"a\r\nb".len()).any(|w| w == b"a\r\nb"), "raw PTY output was rewritten: {:?}", out);
+    Ok(())
+}
+
+async fn open_sftp(sshd: &Sshd) -> Result<termicrab::ssh::sftp::SftpClient> {
+    let (tx, rx) = oneshot::channel();
+    tx.send(true).map_err(|_| anyhow!("approval channel closed"))?;
+    let session = SshSession::connect(&sshd.host(), rx).await?;
+    termicrab::ssh::sftp::SftpClient::open(session.handle.clone()).await
+}
+
+async fn put_remote_file(
+    client: &termicrab::ssh::sftp::SftpClient,
+    dir: &Path,
+    name: &str,
+    data: &[u8],
+) -> Result<String> {
+    let local = dir.join(format!("{name}.local"));
+    std::fs::write(&local, data)?;
+    client
+        .upload(&local, name, |_| {}, tokio_util::sync::CancellationToken::new())
+        .await?;
+    Ok(name.to_string())
+}
+
+#[tokio::test]
+#[ignore]
+async fn range_reads_match_sequential() -> Result<()> {
+    let _guard = SSHD_LOCK.lock().unwrap();
+    let sshd = Sshd::start()?;
+    std::env::set_var("XDG_DATA_HOME", &sshd.data_dir());
+    let client = open_sftp(&sshd).await?;
+    let data: Vec<u8> = (0..1_000_000_u32).map(|i| (i % 251) as u8).collect();
+    let remote = put_remote_file(&client, &sshd.dir, "ranges.bin", &data).await?;
+
+    let ranges = [
+        (0_u64, 250_000_usize),
+        (250_000, 250_000),
+        (500_000, 250_000),
+        (750_000, 250_000),
+    ];
+    let chunks = client.read_ranges_parallel(&remote, &ranges, 4).await?;
+    assert_eq!(chunks.concat(), data);
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore]
+async fn parallel_reads_preserve_order() -> Result<()> {
+    use termicrab::ssh::sftp::for_each_limited;
+    let _guard = SSHD_LOCK.lock().unwrap();
+    let sshd = Sshd::start()?;
+    std::env::set_var("XDG_DATA_HOME", &sshd.data_dir());
+    let client = open_sftp(&sshd).await?;
+    let data: Vec<u8> = (0..12 * 4096_u32).map(|i| (i / 4096) as u8).collect();
+    let remote = put_remote_file(&client, &sshd.dir, "ordered.bin", &data).await?;
+
+    let current = Arc::new(AtomicUsize::new(0));
+    let peak = Arc::new(AtomicUsize::new(0));
+    let ranges: Vec<(u64, usize)> = (0..12).map(|i| (i * 4096, 4096)).collect();
+    let chunks = for_each_limited(ranges, 4, |(offset, len)| {
+        let client = client.clone();
+        let remote = remote.clone();
+        let current = current.clone();
+        let peak = peak.clone();
+        async move {
+            let live = current.fetch_add(1, Ordering::SeqCst) + 1;
+            peak.fetch_max(live, Ordering::SeqCst);
+            let out = client.read_range(&remote, offset, len).await.unwrap();
+            current.fetch_sub(1, Ordering::SeqCst);
+            out
+        }
+    })
+    .await;
+
+    assert_eq!(chunks.len(), 12);
+    for (i, chunk) in chunks.iter().enumerate() {
+        assert_eq!(chunk[0], i as u8, "range {i} landed in the wrong slot");
+    }
+    let peak = peak.load(Ordering::SeqCst);
+    assert!(peak > 1, "reads were not parallel: peak = {peak}");
+    assert!(peak <= 4, "concurrency limit exceeded: peak = {peak}");
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore]
+async fn chunked_roundtrip_4mb() -> Result<()> {
+    let _guard = SSHD_LOCK.lock().unwrap();
+    let sshd = Sshd::start()?;
+    std::env::set_var("XDG_DATA_HOME", &sshd.data_dir());
+    let client = open_sftp(&sshd).await?;
+    let data: Vec<u8> = (0..4 * 1024 * 1024_u32).map(|i| (i % 257) as u8).collect();
+    let remote = put_remote_file(&client, &sshd.dir, "roundtrip.bin", &data).await?;
+
+    let done = Arc::new(AtomicUsize::new(0));
+    let progress_done = done.clone();
+    let target = sshd.dir.join("roundtrip-download.bin");
+    client
+        .download(
+            &remote,
+            &target,
+            move |p| {
+                progress_done.store(p.done as usize, Ordering::SeqCst);
+            },
+            tokio_util::sync::CancellationToken::new(),
+        )
+        .await?;
+    assert_eq!(std::fs::read(&target)?, data);
+    assert_eq!(done.load(Ordering::SeqCst), data.len());
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore]
+async fn cancel_transfer_leaves_no_partial() -> Result<()> {
+    let _guard = SSHD_LOCK.lock().unwrap();
+    let sshd = Sshd::start()?;
+    std::env::set_var("XDG_DATA_HOME", &sshd.data_dir());
+    let client = open_sftp(&sshd).await?;
+    let data: Vec<u8> = (0..256 * 1024_u32).map(|i| i as u8).collect();
+    let remote = put_remote_file(&client, &sshd.dir, "cancel.bin", &data).await?;
+
+    let token = tokio_util::sync::CancellationToken::new();
+    token.cancel();
+    let target = sshd.dir.join("cancelled.bin");
+    let result = client.download(&remote, &target, |_| {}, token).await;
+    assert!(result.is_err(), "cancelled download must report cancellation");
+    assert!(!target.exists(), "target file must not survive cancellation");
+    assert!(
+        !sshd.dir.join("cancelled.termicrab-partial").exists(),
+        "partial file must be removed on cancellation"
+    );
     Ok(())
 }

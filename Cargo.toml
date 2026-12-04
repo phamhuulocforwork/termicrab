@@ -22,6 +22,7 @@ log = "0.4"
 
 # Async runtime -- needed by gpui's cx.spawn() and by russh.
 tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "time", "fs", "macros"] }
+tokio-util = "0.7"
 
 # Native open/save dialogs for SFTP upload and download. xdg-portal keeps the
 # dialog off the GTK main thread so it can run inside a tokio task.
