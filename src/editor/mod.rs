@@ -1,0 +1,12 @@
+//! Read-only file viewer core: byte buffer + line index, log highlighting,
+//! and regex search over the buffer.
+
+pub mod document;
+pub mod highlighter;
+pub mod log_highlighter;
+pub mod search;
+
+pub use document::{decode_lossy, Document, LineIndex, TailAction, TailUpdate};
+pub use highlighter::{HighlightColors, HighlightContext, LineHighlighter, LogLevel};
+pub use log_highlighter::LogHighlighter;
+pub use search::{compile_regex, find_matches, SearchMatch};
