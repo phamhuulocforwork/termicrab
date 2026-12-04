@@ -6,6 +6,7 @@ use gpui_component::button::Button;
 use gpui_component::{ActiveTheme, h_flex};
 use uuid::Uuid;
 
+use super::sftp_view::SftpView;
 use super::terminal_view::TerminalView;
 
 pub struct PlaceholderView {
@@ -32,7 +33,7 @@ impl Render for PlaceholderView {
 
 pub enum TabKind {
     Terminal(Entity<TerminalView>),
-    Sftp(Entity<PlaceholderView>),
+    Sftp(Entity<SftpView>),
     File(Entity<PlaceholderView>),
 }
 

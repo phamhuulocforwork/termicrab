@@ -14,17 +14,25 @@ use uuid::Uuid;
 
 use crate::{
     host::Host,
-    ssh::{KeyPrompt, Pty, SshSession},
+    ssh::{KeyPrompt, Pty, SftpClient, SshSession},
     terminal::TerminalEngine,
     vault::Vault,
 };
 
 use super::{
     host_dialog::{HostDialog, HostDialogEvent, HostDialogMode},
+    sftp_view::{SftpEvent, SftpView},
     sidebar::{SidebarEvent, SidebarView},
     tabs::{AppTab, PlaceholderView, TabKind, TabStrip, TabsEvent},
     terminal_view::TerminalView,
 };
+
+struct PendingSftp {
+    host_id: Uuid,
+    host_name: String,
+    client: SftpClient,
+    path: String,
+}
 
 #[derive(Clone)]
 enum TabRequest {
@@ -44,6 +52,7 @@ pub struct WorkspaceView {
     dialog: Option<Entity<HostDialog>>,
     notice_tx: mpsc::UnboundedSender<KeyPrompt>,
     pending_prompt: Option<KeyPrompt>,
+    pending_sftp: Vec<PendingSftp>,
     error: Option<String>,
     disconnected: Vec<Uuid>,
 }
@@ -75,6 +84,7 @@ impl WorkspaceView {
             dialog: None,
             notice_tx,
             pending_prompt: None,
+            pending_sftp: Vec::new(),
             error: None,
             disconnected: Vec::new(),
         };
@@ -280,46 +290,21 @@ impl WorkspaceView {
     }
 
     pub fn open_host_sftp(&mut self, host: Host, cx: &mut Context<Self>) {
-        let name = host.name.clone();
-        let id = host.id;
-        let view = cx.new(|_| PlaceholderView::new(format!("{name} — SFTP (đang kết nối…)")));
-        self.tabs.push(AppTab {
-            host_id: id,
-            title: format!("{name} — SFTP"),
-            kind: TabKind::Sftp(view),
-        });
-        self.requests.push(TabRequest::Sftp(".".to_string()));
-        self.active = Some(self.tabs.len() - 1);
-        let sessions = self.sessions.clone();
-        if !sessions.contains_key(&id) {
-            let notice = self.notice_tx.clone();
-            cx.spawn(async move |this, cx| {
-                match SshSession::connect_with_notice(&host, notice).await {
-                    Ok(session) => {
-                        let _ = this.update(cx, |this, cx| {
-                            this.sessions.insert(id, Arc::new(session));
-                            this.disconnected.retain(|x| *x != id);
-                            cx.notify();
-                        });
-                    }
-                    Err(err) => {
-                        let _ = this.update(cx, |this, cx| {
-                            this.error = Some(format!("{name}: {err}"));
-                            this.disconnected.push(id);
-                            cx.notify();
-                        });
-                    }
-                }
-            })
-            .detach();
-        }
-        self.sync_tabs(cx);
+        self.open_host_sftp_at(host, ".".to_string(), cx);
     }
 
     pub fn reconnect_host(&mut self, host_id: Uuid, cx: &mut Context<Self>) {
         let Some(host) = self.vault.hosts().iter().find(|h| h.id == host_id).cloned() else {
             return;
         };
+        // Preserve each SFTP tab's current directory before tearing it down.
+        for (index, tab) in self.tabs.iter().enumerate() {
+            if let TabKind::Sftp(view) = &tab.kind {
+                if let Some(TabRequest::Sftp(path)) = self.requests.get_mut(index) {
+                    *path = view.read(cx).current_path();
+                }
+            }
+        }
         let specs: Vec<TabRequest> = self
             .requests
             .iter()
@@ -335,28 +320,95 @@ impl WorkspaceView {
             self.tabs.remove(index);
             self.requests.remove(index);
         }
+        self.pending_sftp.retain(|pending| pending.host_id != host_id);
         self.active = None;
         self.disconnected.retain(|id| *id != host_id);
         for spec in specs {
             match spec {
                 TabRequest::Terminal => self.open_host_terminal(host.clone(), cx),
                 TabRequest::Sftp(path) => self.open_host_sftp_at(host.clone(), path, cx),
-                TabRequest::File(path) => self.open_file_at(host.clone(), path, cx),
+                TabRequest::File(path) => self.open_file_at(host.id, path, cx),
             }
         }
         self.sync_tabs(cx);
     }
 
-    fn open_host_sftp_at(&mut self, host: Host, _path: String, cx: &mut Context<Self>) {
-        self.open_host_sftp(host, cx);
+    fn open_host_sftp_at(&mut self, host: Host, path: String, cx: &mut Context<Self>) {
+        let name = host.name.clone();
+        let host_id = host.id;
+        let sessions = self.sessions.clone();
+        let notice = self.notice_tx.clone();
+        cx.spawn(async move |this, cx| {
+            let session = match Self::connect_session_static(&host, sessions, notice).await {
+                Ok(session) => session,
+                Err(err) => {
+                    let _ = this.update(cx, |this, cx| {
+                        this.error = Some(format!("{name}: {err}"));
+                        cx.notify();
+                    });
+                    return;
+                }
+            };
+            let client = match SftpClient::open(session.handle.clone()).await {
+                Ok(client) => client,
+                Err(err) => {
+                    let _ = this.update(cx, |this, cx| {
+                        this.error = Some(format!("{name}: {err}"));
+                        cx.notify();
+                    });
+                    return;
+                }
+            };
+            let _ = this.update(cx, |this, cx| {
+                this.sessions.insert(host_id, session);
+                this.disconnected.retain(|x| *x != host_id);
+                this.pending_sftp.push(PendingSftp {
+                    host_id,
+                    host_name: name,
+                    client,
+                    path,
+                });
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
-    fn open_file_at(&mut self, host: Host, path: String, cx: &mut Context<Self>) {
-        let name = host.name.clone();
-        let id = host.id;
+    fn install_sftp(
+        &mut self,
+        pending: PendingSftp,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let PendingSftp { host_id, host_name, client, path } = pending;
+        let view = cx.new(|cx| SftpView::new(client, path.clone(), window, cx));
+        cx.subscribe_in(&view, window, move |this, _, event: &SftpEvent, _, cx| {
+            match event {
+                SftpEvent::OpenFile(path) => this.open_file_at(host_id, path.clone(), cx),
+            }
+        })
+        .detach();
+        self.tabs.push(AppTab {
+            host_id,
+            title: format!("{host_name} — SFTP"),
+            kind: TabKind::Sftp(view),
+        });
+        self.requests.push(TabRequest::Sftp(path));
+        self.active = Some(self.tabs.len() - 1);
+        self.sync_tabs(cx);
+    }
+
+    fn open_file_at(&mut self, host_id: Uuid, path: String, cx: &mut Context<Self>) {
+        let name = self
+            .vault
+            .hosts()
+            .iter()
+            .find(|h| h.id == host_id)
+            .map(|h| h.name.clone())
+            .unwrap_or_default();
         let view = cx.new(|_| PlaceholderView::new(format!("{name}: {path}")));
         self.tabs.push(AppTab {
-            host_id: id,
+            host_id,
             title: path.rsplit('/').next().unwrap_or(&path).to_string(),
             kind: TabKind::File(view),
         });
@@ -367,7 +419,15 @@ impl WorkspaceView {
 }
 
 impl Render for WorkspaceView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if !self.pending_sftp.is_empty() {
+            let pending = std::mem::take(&mut self.pending_sftp);
+            cx.defer_in(window, move |this, window, cx| {
+                for pending in pending {
+                    this.install_sftp(pending, window, cx);
+                }
+            });
+        }
         let content = self.tabs.get(self.active.unwrap_or(0)).map(|tab| match &tab.kind {
             TabKind::Terminal(view) => div().size_full().child(view.clone()),
             TabKind::Sftp(view) => div().size_full().child(view.clone()),
