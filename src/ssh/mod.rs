@@ -1,4 +1,5 @@
 pub mod known_hosts;
+pub mod pty;
 pub mod session;
 pub mod sftp;
 
