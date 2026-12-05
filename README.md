@@ -7,14 +7,14 @@ Desktop SSH client trên GPUI: quản lý host, terminal PTY tương tác, SFTP 
 - **Vault**: mã hoá danh sách host bằng Argon2id + AES-256-GCM; mở bằng master password. Tạo vault khi chạy lần đầu.
 - **Quản lý host**: thêm/sửa/xoá host, tìm kiếm, tag, port tuỳ ý, xác thực bằng password hoặc private key (+ passphrase).
 - **Terminal PTY thật**: nhiều tab cho mỗi host, emulator của `alacritty_terminal`, màu ANSI/truecolor, scrollback 10.000 dòng, selection, IME, resize theo cửa sổ; hỗ trợ ứng dụng toàn màn hình như `vim`, `htop`, `tmux` (chưa kiểm chứng bằng GUI).
-- **SFTP**: duyệt thư mục, Upload/Download, tạo thư mục, đổi tên, xoá (có xác nhận), ẩn/hiện file dot, path bar. Truyền file chia khối 4 MB, nhiều khối song song, có thanh tiến độ và nút Huỷ.
+- **SFTP**: duyệt thư mục, Upload/Download, tạo thư mục, đổi tên, xoá (có xác nhận), ẩn/hiện file dot, sắp xếp theo tên hoặc kích thước, path bar. Truyền file chia khối 4 MB, nhiều khối song song, có thanh tiến độ và nút Huỷ.
 - **Xem file**: mở file từ SFTP trong tab chỉ đọc, ảo hoá theo dòng, tô màu log (timestamp, level, module, key=value, JSON, stack trace Java/Python/Rust/Go/Node, ANSI), tìm kiếm regex Next/Prev, tail -f tự nhận diện truncate/rotate, cuộn ngang dòng dài. Đọc nhiều dải byte song song qua SFTP để không bị bó bởi RTT; giới hạn 256 MB (file lớn hơn chỉ xem 64 MB cuối).
 - **Host key**: trust-on-first-use với hộp thoại xác nhận fingerprint SHA256; lưu vào `known_hosts` riêng của app; từ chối nếu key thay đổi.
 - **Reconnect**: khi kết nối rớt, bấm Reconnect để dựng lại phiên và mở lại mọi tab của host đó (terminal là shell mới).
 
 ## Chạy
 
-Yêu cầu Rust 1.85+ (đã kiểm tra với 1.99.1), hệ thống có GPU/graphics stack cho GPUI, và `pkg-config` để build dependency.
+Yêu cầu Rust 1.100 (đã pin trong `rust-toolchain.toml` vì macro của `gpui-fast` cần `str::trim_prefix`), hệ thống có GPU/graphics stack cho GPUI, và `pkg-config` để build dependency.
 
 ```sh
 cargo build --release
@@ -29,7 +29,7 @@ Phím tắt clipboard trong terminal (`Ctrl+Shift+C`/`Ctrl+Shift+V`) chưa đư�
 
 ```
 src/
-  main.rs                 khởi tạo tokio runtime + GPUI + gpui-component; mở cửa sổ
+  main.rs                 khởi tạo tokio runtime + gpui-kit (gpui-fast); mở cửa sổ
   lib.rs                  host, ssh, terminal, editor, vault, ui
   vault/                  vault mã hoá (Argon2id + AES-256-GCM), CRUD host
   host.rs                 Host, AuthMethod
@@ -60,6 +60,8 @@ src/
 ```
 
 Luồng bất đồng bộ: mọi công việc mạng chạy trong `tokio::spawn`, được một task `cx.spawn` của GPUI chờ rồi cập nhật lại entity trên main thread (`AsyncApp` không `Send`).
+
+Tầng UI dùng `gpui-kit 0.12` (một dependency duy nhất, re-export `gpui`, `gpui-base` và `gpui-component`) với backend `gpui-fast` — bản fork Apache-2.0 đang thử nghiệm của GPUI. Không thêm `gpui`/`gpui-component` trực tiếp: trộn type của Kit với GPUI upstream sẽ lỗi biên dịch. `gpui-fast` dùng retained mode, nên mọi state đọc ngoài entity (ví dụ `Arc<FairMutex<Term>>` của terminal) phải đi kèm `cx.notify()`. Khi nghi ngờ lỗi hiển thị do retention, chạy lại với `GPUI_VIEW_RETENTION=0` để so sánh với hành vi upstream.
 
 ## Test
 
@@ -100,7 +102,7 @@ Bộ test `tests/ssh_lab/` có 26 test `#[ignore]`, bao phủ password/pubkey, h
 - Khung xem file chỉ đọc; chưa sửa/lưu file; mới có highlight cho log (chưa highlight ngôn ngữ lập trình).
 - Chưa lọc dòng theo level, chưa collapse stack trace.
 - Mật khẩu và passphrase nằm trong `String` trong bộ nhớ, chưa zeroize khi drop.
-- Bảng SFTP chưa có sắp xếp theo cột và chưa hiển thị quyền (chỉ có tên, loại, kích thước).
+- Bảng SFTP đã sắp xếp được theo tên/kích thước nhưng chưa hiển thị quyền (chỉ có tên, loại, kích thước).
 - macOS/Windows chưa được kiểm tra.
 
-Không dùng crate nào từ cây `zed/` trong repo này: gpui trong Zed HEAD đã lệch API so với bản crates.io 0.2.2 và code terminal/theme của Zed là GPL-3.0.
+Không dùng crate nào từ cây `zed/` trong repo này. UI dùng `gpui-kit 0.12` với backend `gpui-fast` — fork Apache-2.0 của GPUI (đang thử nghiệm, ghim toolchain 1.100 trong `rust-toolchain.toml`). Bản GPUI trên crates.io (0.2.2) không còn được dùng.
