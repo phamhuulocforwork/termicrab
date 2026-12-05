@@ -16,6 +16,14 @@ Desktop SSH client trên GPUI: quản lý host, terminal PTY tương tác, SFTP 
 
 Yêu cầu Rust 1.100 (đã pin trong `rust-toolchain.toml` vì macro của `gpui-fast` cần `str::trim_prefix`), hệ thống có GPU/graphics stack cho GPUI, và `pkg-config` để build dependency.
 
+Terminal vẽ bằng font `FiraCode Nerd Font Mono` cỡ 13px (hằng số trong `src/terminal/element.rs`). Máy không có font này vẫn chạy nhưng có thể lệch ô; app ghi `warn` vào log khi font không phải monospace.
+
+Trên Wayland/Hyprland app đặt `app_id = "termicrab"`. File desktop mẫu nằm ở `packaging/termicrab.desktop`; copy vào `~/.local/share/applications/` để app launcher tìm thấy:
+
+```sh
+install -m 644 packaging/termicrab.desktop ~/.local/share/applications/
+```
+
 ```sh
 cargo build --release
 cargo run --release

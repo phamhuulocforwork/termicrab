@@ -29,6 +29,7 @@ fn main() {
             let bounds = WindowBounds::centered(None, size(px(1100.), px(700.)), cx);
             gpui_kit::open_window(
                 WindowOptions {
+                    app_id: Some("termicrab".to_string()),
                     window_bounds: Some(bounds),
                     titlebar: Some(TitlebarOptions {
                         title: Some(SharedString::from("termicrab")),

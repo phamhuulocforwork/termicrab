@@ -9,12 +9,19 @@ use alacritty_terminal::{
     vte::ansi::{CursorShape, NamedColor},
 };
 use gpui_kit::gpui::{
-    App, Bounds, Element, Entity, FocusHandle, GlobalElementId, InspectorElementId, LayoutId,
-    Pixels, SharedString, StrikethroughStyle, Style, TextRun, UnderlineStyle, Window, fill, point,
-    px, relative, rgb,
+    App, Bounds, Element, Entity, FocusHandle, GlobalElementId, Hsla, InspectorElementId,
+    LayoutId, Pixels, SharedString, ShapedLine, StrikethroughStyle, Style, TextRun, UnderlineStyle,
+    Window, fill, font, point, px, relative, rgb,
 };
 
 use super::{EventProxy, palette};
+
+/// Terminal font. Must be monospace: the grid assumes every cell is the same
+/// width, and a proportional font drifts the cursor away from typed text.
+pub const TERMINAL_FONT_FAMILY: &str = "FiraCode Nerd Font Mono";
+
+/// Terminal cell font size, in logical pixels.
+pub const TERMINAL_FONT_SIZE: f32 = 13.0;
 
 /// Map an alacritty grid point to a screen row, accounting for scrollback.
 ///
@@ -24,14 +31,48 @@ pub(crate) fn screen_row(point: Point, display_offset: usize) -> usize {
     (point.line.0 + display_offset as i32).max(0) as usize
 }
 
-/// Cell size derived from the window's current text style.
+/// Shape `text` with the terminal font so the grid and the painted glyphs
+/// measure the same face.
+fn shape_terminal_sample(window: &Window, text: &str) -> ShapedLine {
+    let run = TextRun {
+        len: text.len(),
+        font: font(TERMINAL_FONT_FAMILY),
+        color: Hsla::default(),
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+    window.text_system().shape_line(
+        SharedString::from(text.to_string()),
+        px(TERMINAL_FONT_SIZE),
+        &[run],
+        None,
+    )
+}
+
+/// Cell size derived from the terminal font.
+///
+/// Width comes from ten monospace glyphs averaged to reduce rounding error;
+/// height is the face's ascent + descent, not the UI line height.
 pub fn cell_size(window: &mut Window, _cx: &mut App) -> (Pixels, Pixels) {
-    let text_style = window.text_style();
-    let font_size = text_style.font_size.to_pixels(window.rem_size());
-    let sample = window
-        .text_system()
-        .shape_line(SharedString::from("M".to_string()), font_size, &[], None);
-    (sample.width.max(px(1.)), window.line_height())
+    static WARNED: std::sync::Once = std::sync::Once::new();
+
+    let wide = shape_terminal_sample(window, "MMMMMMMMMM");
+    let cell_width = (wide.width / 10.0).max(px(1.));
+    let line_height = (wide.ascent + wide.descent).max(px(1.));
+
+    let narrow = shape_terminal_sample(window, "iiiiiiiiii");
+    if (narrow.width - wide.width).abs() > px(0.5) {
+        WARNED.call_once(|| {
+            log::warn!(
+                "terminal font {TERMINAL_FONT_FAMILY:?} is not monospace; \
+                 the cursor and grid may drift. Install the font or change \
+                 TERMINAL_FONT_FAMILY."
+            );
+        });
+    }
+
+    (cell_width, line_height)
 }
 
 #[derive(Clone)]
@@ -102,6 +143,8 @@ pub struct TerminalElement<V: 'static> {
     pub term: Arc<FairMutex<Term<EventProxy>>>,
     pub focus: FocusHandle,
     pub view: Entity<V>,
+    /// Whether the blink cycle currently shows the cursor.
+    pub cursor_visible: bool,
 }
 
 impl<V: 'static + gpui_kit::gpui::EntityInputHandler> Element for TerminalElement<V> {
@@ -258,7 +301,11 @@ impl<V: 'static + gpui_kit::gpui::EntityInputHandler> Element for TerminalElemen
         }
 
         // Cursor, before glyphs.
-        if content.mode.contains(alacritty_terminal::term::TermMode::SHOW_CURSOR) {
+        if self.cursor_visible
+            && content
+                .mode
+                .contains(alacritty_terminal::term::TermMode::SHOW_CURSOR)
+        {
             let crow = screen_row(content.cursor.point, content.display_offset);
             let ccol = content.cursor.point.column.0;
             if crow < rows && ccol < cols {
@@ -290,8 +337,8 @@ impl<V: 'static + gpui_kit::gpui::EntityInputHandler> Element for TerminalElemen
 
         // Glyphs, grouped into runs with identical style. Each run is painted
         // at its own column so styled spans and spaces keep their position.
-        let font = window.text_style().font();
-        let font_size = window.text_style().font_size.to_pixels(window.rem_size());
+        let terminal_font = font(TERMINAL_FONT_FAMILY);
+        let font_size = px(TERMINAL_FONT_SIZE);
         for (row, grid_row) in grid.iter().enumerate() {
             for run in glyph_runs(grid_row) {
                 // Nothing to draw for runs made only of blanks; their
@@ -311,7 +358,7 @@ impl<V: 'static + gpui_kit::gpui::EntityInputHandler> Element for TerminalElemen
                 });
                 let text = TextRun {
                     len: run.text.len(),
-                    font: font.clone(),
+                    font: terminal_font.clone(),
                     color: fg,
                     background_color: None,
                     underline,

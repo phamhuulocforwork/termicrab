@@ -1,6 +1,7 @@
 //! An interactive terminal tab: GPUI view around an alacritty grid and a PTY channel.
 
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use alacritty_terminal::{event::Event, term::TermMode};
 use gpui_kit::component::ActiveTheme;
@@ -13,10 +14,19 @@ use crate::{
     ssh::Pty,
     terminal::{
         TerminalEngine,
-        element::{TerminalElement, cell_size},
+        element::{TERMINAL_FONT_FAMILY, TERMINAL_FONT_SIZE, TerminalElement, cell_size},
         keys,
     },
 };
+
+/// Half of the cursor blink cycle, in milliseconds.
+const BLINK_PERIOD_MS: u128 = 530;
+
+/// Whether the cursor is in its visible half at `elapsed` since the last
+/// input. Starts visible so a newly opened terminal shows the cursor.
+pub(crate) fn cursor_visible(elapsed: Duration) -> bool {
+    elapsed.as_millis() % (2 * BLINK_PERIOD_MS) < BLINK_PERIOD_MS
+}
 
 pub struct TerminalView {
     engine: TerminalEngine,
@@ -25,10 +35,13 @@ pub struct TerminalView {
     title: String,
     cols: usize,
     rows: usize,
+    /// When the cursor blink cycle last restarted (on input or output).
+    blink_epoch: Instant,
 }
 
 impl TerminalView {
     pub fn new(engine: TerminalEngine, cx: &mut Context<Self>) -> Self {
+        Self::spawn_blink(cx);
         Self {
             engine,
             pty: None,
@@ -36,7 +49,29 @@ impl TerminalView {
             title: "terminal".to_string(),
             cols: 80,
             rows: 24,
+            blink_epoch: Instant::now(),
         }
+    }
+
+    /// Repaint twice per blink cycle so the cursor toggles. Under gpui-fast's
+    /// retained mode nothing repaints on its own, hence the explicit notify.
+    fn spawn_blink(cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| loop {
+            tokio::time::sleep(Duration::from_millis(BLINK_PERIOD_MS as u64)).await;
+            let updated = this.update(cx, |this, cx| {
+                if this.engine.mode().contains(TermMode::SHOW_CURSOR) {
+                    cx.notify();
+                }
+            });
+            if updated.is_err() {
+                break;
+            }
+        })
+        .detach();
+    }
+
+    fn reset_blink(&mut self) {
+        self.blink_epoch = Instant::now();
     }
 
     pub fn attach_pty(&mut self, pty: Pty, cx: &mut Context<Self>) {
@@ -64,6 +99,7 @@ impl TerminalView {
         }
         self.cols = cols;
         self.rows = rows;
+        self.reset_blink();
         self.engine.resize(cols, rows);
         let pty = self.pty.clone();
         cx.spawn(async move |_this, _cx| {
@@ -87,6 +123,7 @@ impl TerminalView {
                     break;
                 };
                 let updated = this.update(cx, |this, cx| {
+                    this.blink_epoch = Instant::now();
                     this.engine.advance(&chunk);
                     for event in this.engine.events.drain() {
                         match event {
@@ -211,6 +248,8 @@ impl Render for TerminalView {
             })
             .id("terminal-view")
             .size_full()
+            .font_family(TERMINAL_FONT_FAMILY)
+            .text_size(px(TERMINAL_FONT_SIZE))
             .p(px(12.))
             .border_1()
             .border_color(if focused { accent } else { border })
@@ -218,6 +257,7 @@ impl Render for TerminalView {
             .track_focus(&focus)
             .key_context("Terminal")
             .on_key_down(cx.listener(|this: &mut Self, event: &KeyDownEvent, _window, cx| {
+                this.reset_blink();
                 if let Some(bytes) = keys::encode_key(&event.keystroke, this.engine.mode()) {
                     this.send(bytes, cx);
                 }
@@ -226,6 +266,7 @@ impl Render for TerminalView {
                 gpui_kit::gpui::MouseButton::Left,
                 cx.listener(|this: &mut Self, event: &MouseDownEvent, window, cx| {
                     this.focus.focus(window, cx);
+                    this.reset_blink();
                     let (cell_width, line_height) = cell_size(window, cx);
                     let col = (f32::from(event.position.x) / f32::from(cell_width)).max(0.) as usize;
                     let row = (f32::from(event.position.y) / f32::from(line_height)).max(0.) as usize;
@@ -248,7 +289,8 @@ impl Render for TerminalView {
                 let lines = match event.delta {
                     ScrollDelta::Lines(lines) => lines.y,
                     ScrollDelta::Pixels(pixels) => {
-                        f32::from(pixels.y) / f32::from(window.line_height())
+                        let (_, line_height) = cell_size(window, cx);
+                        f32::from(pixels.y) / f32::from(line_height)
                     }
                 };
                 if this.engine.mode().contains(TermMode::ALTERNATE_SCROLL) {
@@ -266,6 +308,22 @@ impl Render for TerminalView {
                 term: self.engine.term.clone(),
                 focus,
                 view: cx.entity(),
+                cursor_visible: cursor_visible(self.blink_epoch.elapsed()),
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn cursor_blinks_on_and_off_every_530ms() {
+        assert!(cursor_visible(Duration::ZERO));
+        assert!(cursor_visible(Duration::from_millis(529)));
+        assert!(!cursor_visible(Duration::from_millis(530)));
+        assert!(!cursor_visible(Duration::from_millis(1059)));
+        assert!(cursor_visible(Duration::from_millis(1060)));
     }
 }

@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=termicrab
+Comment=SSH client
+Exec=termicrab
+Icon=utilities-terminal
+Categories=Utility;TerminalEmulator;
+StartupWMClass=termicrab
