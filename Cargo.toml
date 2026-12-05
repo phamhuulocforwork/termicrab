@@ -9,7 +9,7 @@ edition = "2021"
 # add `gpui` or `gpui-component` directly: Kit types and upstream GPUI types
 # do not mix. `gpui-fast` selects the Longbridge rendering/layout engine;
 # `test-support` powers the headless UI tests.
-gpui-kit = { version = "0.12", features = ["gpui-fast", "test-support"] }
+gpui-kit = { version = "0.12", features = ["gpui-fast"] }
 
 # Terminal emulator (Apache-2.0). GPUI element and key mapping are our own.
 alacritty_terminal = "0.26"
@@ -49,3 +49,8 @@ uuid = { version = "1", features = ["v4", "serde"] }
 anyhow = "1"
 directories = "5"
 
+
+[dev-dependencies]
+# Test-only: headless window/test harness. Kept out of `[dependencies]` so the
+# release binary does not compile proptest/postage into the app.
+gpui-kit = { version = "0.12", features = ["test-support"] }

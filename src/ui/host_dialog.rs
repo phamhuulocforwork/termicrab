@@ -115,7 +115,15 @@ impl HostDialog {
         self.tags.update(cx, |i, cx| i.set_value(host.tags.join(", "), window, cx));
     }
 
+    /// Surface a failure that happened outside the dialog (for example the
+    /// vault refusing to save) without closing it.
+    pub fn show_error(&mut self, message: impl Into<String>, cx: &mut Context<Self>) {
+        self.error = Some(message.into());
+        cx.notify();
+    }
+
     fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.error = None;
         let name = self.name.read(cx).value().trim().to_string();
         let address = self.address.read(cx).value().trim().to_string();
         let username = self.username.read(cx).value().trim().to_string();
@@ -201,6 +209,8 @@ impl gpui_kit::gpui::Render for HostDialog {
                 div().into_any()
             } else {
                 h_flex()
+                    .id("dialog-error")
+                    .debug_selector(|| "#dialog-error".to_string())
                     .items_start()
                     .gap(px(8.))
                     .text_xs()
@@ -220,10 +230,16 @@ impl gpui_kit::gpui::Render for HostDialog {
                             .on_click(cx.listener(|_, _, _, cx| cx.emit(HostDialogEvent::Cancel))),
                     )
                     .child(
-                        Button::new("save-host")
-                            .label("Lưu")
-                            .primary()
-                            .on_click(cx.listener(|this, _, window, cx| this.save(window, cx))),
+                        div()
+                            .debug_selector(|| "#save-host".to_string())
+                            .child(
+                                Button::new("save-host")
+                                    .label("Lưu")
+                                    .primary()
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.save(window, cx)
+                                    })),
+                            ),
                     ),
             )
     }
@@ -257,6 +273,76 @@ mod tests {
         assert!(parse_port("0").is_err());
         assert!(parse_port("70000").is_err());
         assert!(parse_port("-22").is_err());
+    }
+
+    #[tokio::test]
+    async fn save_emits_the_host_and_shows_then_clears_errors() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+        use gpui_kit::gpui::AppContext as _;
+
+        let _guard = tokio::runtime::Handle::current().enter();
+        let cx = gpui_kit::gpui::TestAppContext::single();
+        cx.update(gpui_kit::component::init);
+        let (window, dialog) = cx.update(|cx| {
+            gpui_kit::open_window(
+                gpui_kit::gpui::WindowOptions::default(),
+                cx,
+                |window, cx| {
+                    cx.new(|cx| super::HostDialog::new(super::HostDialogMode::Add, window, cx))
+                },
+            )
+            .expect("open dialog window")
+        });
+        let cx = gpui_kit::gpui::VisualTestContext::from_window(window, &cx).into_mut();
+        cx.run_until_parked();
+
+        let saved = Rc::new(RefCell::new(None));
+        let sink = saved.clone();
+        cx.update(|_, cx| {
+            cx.subscribe(
+                &dialog,
+                move |_: gpui_kit::gpui::Entity<super::HostDialog>,
+                      event: &super::HostDialogEvent,
+                      _: &mut gpui_kit::gpui::App| {
+                    if let super::HostDialogEvent::Save(host) = event {
+                        *sink.borrow_mut() = Some(host.clone());
+                    }
+                },
+            )
+            .detach();
+        });
+
+        dialog.update_in(cx, |this, window, cx| {
+            this.name.update(cx, |i, cx| i.set_value("box", window, cx));
+            this.address
+                .update(cx, |i, cx| i.set_value("example.com", window, cx));
+            this.username
+                .update(cx, |i, cx| i.set_value("root", window, cx));
+            this.show_error("Vault đang bị khoá", cx);
+        });
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds("#dialog-error").is_some(),
+            "the dialog must be able to show a workspace-side failure"
+        );
+
+        let save = cx.debug_bounds("#save-host").expect("save button bounds");
+        cx.simulate_click(
+            save.center(),
+            gpui_kit::gpui::Modifiers::default(),
+        );
+        cx.run_until_parked();
+
+        let host = saved.borrow().clone().expect("Save event");
+        assert_eq!(host.name, "box");
+        assert_eq!(host.address, "example.com");
+        assert_eq!(host.username, "root");
+        assert_eq!(host.port, 22);
+        assert!(
+            cx.debug_bounds("#dialog-error").is_none(),
+            "a successful save must clear the previous error"
+        );
     }
 
     #[test]

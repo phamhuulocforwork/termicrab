@@ -76,7 +76,13 @@ impl Render for TabStrip {
                 .tooltip("Đóng tab")
                 .ghost()
                 .compact()
-                .on_click(cx.listener(move |_this, _, _, cx| cx.emit(TabsEvent::Close(i))));
+                .on_click(cx.listener(move |_this, _, _, cx| {
+                    // The close button lives inside the Tab, whose own click
+                    // handler selects the tab. Without this, one close click
+                    // emits Close followed by Select with the stale index.
+                    cx.stop_propagation();
+                    cx.emit(TabsEvent::Close(i));
+                }));
             let strip = cx.entity();
             Tab::new()
                 .label(tab.title.clone())

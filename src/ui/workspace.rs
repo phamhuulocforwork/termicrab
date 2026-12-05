@@ -129,7 +129,12 @@ impl WorkspaceView {
         .detach();
         cx.subscribe_in(&this.tab_strip, window, |this, _, event, _, cx| match event {
             TabsEvent::Select(index) => {
-                this.active = Some(*index);
+                // Guard against a stale index emitted while a tab was closing.
+                this.active = if this.tabs.is_empty() {
+                    None
+                } else {
+                    Some((*index).min(this.tabs.len() - 1))
+                };
                 this.sync_tabs(cx);
             }
             TabsEvent::Close(index) => {
@@ -239,7 +244,8 @@ impl WorkspaceView {
     ) {
         self.error = None;
         self.confirm_delete = None;
-        cx.subscribe_in(&dialog, window, |this, _, event, window, cx| match event {
+        let dialog_handle = dialog.clone();
+        cx.subscribe_in(&dialog, window, move |this, _, event, window, cx| match event {
             HostDialogEvent::Save(host) => {
                 let result = if this.vault.hosts().iter().any(|h| h.id == host.id) {
                     this.vault.update_host(host.clone())
@@ -247,7 +253,8 @@ impl WorkspaceView {
                     this.vault.add_host(host.clone())
                 };
                 if let Err(err) = result {
-                    this.error = Some(err.to_string());
+                    let message = err.to_string();
+                    dialog_handle.update(cx, |dialog, cx| dialog.show_error(message, cx));
                 } else {
                     this.refresh_hosts(cx);
                     window.close_dialog(cx);
@@ -261,7 +268,13 @@ impl WorkspaceView {
         })
         .detach();
         window.open_dialog(cx, move |sheet, _, _| {
-            sheet.title(title).w(px(520.)).child(dialog.clone())
+            sheet
+                .title(title)
+                .w(px(520.))
+                // A stray click on the scrim must not silently discard a
+                // half-filled form; Esc and the close button still cancel.
+                .overlay_closable(false)
+                .child(dialog.clone())
         });
         cx.notify();
     }
@@ -915,6 +928,33 @@ mod tests {
         let cx = VisualTestContext::from_window(window, cx).into_mut();
         cx.run_until_parked();
         (view, cx)
+    }
+
+    #[tokio::test]
+    async fn select_event_with_stale_index_keeps_active_valid() {
+        let _guard = tokio::runtime::Handle::current().enter();
+        let mut cx = TestAppContext::single();
+        cx.update(gpui_kit::component::init);
+        let dir = std::env::temp_dir().join(format!("termicrab-stale-select-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let vault = Vault::create_at(dir.join("vault.bin"), "pw").unwrap();
+        let (view, cx) = open_workspace(&mut cx, vault);
+
+        // A close click inside a Tab bubbles to the tab's own click handler in
+        // gpui-fast; the stale Select must never point past the tab list.
+        view.update(cx, |this, cx| {
+            this.tab_strip
+                .update(cx, |_, cx| cx.emit(TabsEvent::Select(99)));
+        });
+        cx.run_until_parked();
+
+        let active = cx.update(|_, app| view.read(app).active);
+        assert_eq!(
+            active,
+            None,
+            "selecting a missing tab must leave the workspace on no tab, not a dangling index"
+        );
+        std::fs::remove_dir_all(dir).ok();
     }
 
     #[tokio::test]
