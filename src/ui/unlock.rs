@@ -1,9 +1,9 @@
 use crate::vault::Vault;
-use gpui::*;
-use gpui::prelude::*;
-use gpui_component::button::{Button, ButtonVariants};
-use gpui_component::input::{Input, InputEvent, InputState};
-use gpui_component::{ActiveTheme, v_flex};
+use gpui_kit::gpui::*;
+use gpui_kit::gpui::prelude::*;
+use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::{ActiveTheme, v_flex};
 
 pub enum UnlockEvent {
     Unlocked(Vault),

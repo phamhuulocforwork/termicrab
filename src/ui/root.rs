@@ -1,7 +1,7 @@
 //! Root view: lock screen until the vault is unlocked, then the workspace.
 
-use gpui::prelude::*;
-use gpui::{Context, Entity, Render, Window, div};
+use gpui_kit::gpui::prelude::*;
+use gpui_kit::gpui::{Context, Entity, Render, Window, div};
 
 use super::{unlock::UnlockEvent, workspace::WorkspaceView, UnlockView};
 
@@ -31,7 +31,7 @@ impl RootView {
 }
 
 impl Render for RootView {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl gpui::IntoElement {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl gpui_kit::gpui::IntoElement {
         div().size_full().child(match &self.state {
             AppState::Locked(view) => div().size_full().child(view.clone()),
             AppState::Unlocked(view) => div().size_full().child(view.clone()),

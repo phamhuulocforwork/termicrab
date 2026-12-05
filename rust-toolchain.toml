@@ -1,0 +1,5 @@
+[toolchain]
+# gpui-fast / gpui-pre macros call str::trim_prefix, which only compiles on
+# 1.100+ (stabilised after 1.99). Keep the project on a toolchain where the
+# pinned gpui-kit 0.12 release builds.
+channel = "1.100.0"

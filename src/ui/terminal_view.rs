@@ -3,10 +3,10 @@
 use std::sync::Arc;
 
 use alacritty_terminal::{event::Event, term::TermMode};
-use gpui_component::ActiveTheme;
-use gpui::{
+use gpui_kit::component::ActiveTheme;
+use gpui_kit::gpui::{
     Bounds, Context, EntityInputHandler, FocusHandle, InteractiveElement, KeyDownEvent, MouseButton,
-    MouseDownEvent, ParentElement, Pixels, Render, ScrollDelta, ScrollWheelEvent, Styled,
+    MouseDownEvent, ParentElement, Pixels, Render, ScrollDelta, ScrollEvent, Styled,
     UTF16Selection, Window, div, px,
 };
 use crate::{
@@ -173,7 +173,7 @@ impl EntityInputHandler for TerminalView {
 
     fn character_index_for_point(
         &mut self,
-        _point: gpui::Point<Pixels>,
+        _point: gpui_kit::gpui::Point<Pixels>,
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<usize> {
@@ -182,7 +182,7 @@ impl EntityInputHandler for TerminalView {
 }
 
 impl Render for TerminalView {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl gpui::IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl gpui_kit::gpui::IntoElement {
         let focus = self.focus.clone();
         let view = cx.weak_entity();
         let focused = self.focus.is_focused(window);
@@ -199,7 +199,15 @@ impl Render for TerminalView {
                     (f32::from(bounds.size.width) / f32::from(cell_width)).max(1.) as usize;
                 let rows =
                     (f32::from(bounds.size.height) / f32::from(line_height)).max(1.) as usize;
-                let _ = view.update(cx, |this, cx| this.resize_to(cols, rows, cx));
+                // gpui-fast retains this view: updating the entity during paint
+                // marks it as written and forces another frame. Read first and
+                // only touch the PTY when the grid actually changed.
+                let current = view.read_with(&*cx, |this, _| (this.cols, this.rows));
+                if current.is_ok_and(|(current_cols, current_rows)| {
+                    current_cols != cols || current_rows != rows
+                }) {
+                    let _ = view.update(cx, |this, cx| this.resize_to(cols, rows, cx));
+                }
             })
             .id("terminal-view")
             .size_full()
@@ -215,9 +223,9 @@ impl Render for TerminalView {
                 }
             }))
             .on_mouse_down(
-                gpui::MouseButton::Left,
+                gpui_kit::gpui::MouseButton::Left,
                 cx.listener(|this: &mut Self, event: &MouseDownEvent, window, cx| {
-                    this.focus.focus(window);
+                    this.focus.focus(window, cx);
                     let (cell_width, line_height) = cell_size(window, cx);
                     let col = (f32::from(event.position.x) / f32::from(cell_width)).max(0.) as usize;
                     let row = (f32::from(event.position.y) / f32::from(line_height)).max(0.) as usize;
@@ -236,7 +244,7 @@ impl Render for TerminalView {
                     cx.notify();
                 }),
             )
-            .on_scroll_wheel(cx.listener(|this: &mut Self, event: &ScrollWheelEvent, window, cx| {
+            .on_scroll(cx.listener(|this: &mut Self, event: &ScrollEvent, window, cx| {
                 let lines = match event.delta {
                     ScrollDelta::Lines(lines) => lines.y,
                     ScrollDelta::Pixels(pixels) => {

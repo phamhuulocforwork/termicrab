@@ -4,7 +4,7 @@
 use std::ops::Range;
 use std::sync::OnceLock;
 
-use gpui::HighlightStyle;
+use gpui_kit::gpui::HighlightStyle;
 use regex::Regex;
 
 use super::highlighter::{
@@ -281,7 +281,7 @@ fn apply_sgr(params: &str, style: &mut HighlightStyle, colors: &HighlightColors)
         let code = part.trim().parse::<u32>().unwrap_or(0);
         match code {
             0 => *style = HighlightStyle::default(),
-            1 => style.font_weight = Some(gpui::FontWeight::BOLD),
+            1 => style.font_weight = Some(gpui_kit::gpui::FontWeight::BOLD),
             2 => style.fade_out = Some(0.55),
             22 => {
                 style.font_weight = None;
@@ -434,7 +434,7 @@ mod tests {
         let mut ctx = HighlightContext::default();
         let spans = highlighter.highlight(line, &mut ctx);
         let style = color_covering(&spans, line, "ERROR").expect("level span");
-        assert_eq!(style.font_weight, Some(gpui::FontWeight::BOLD));
+        assert_eq!(style.font_weight, Some(gpui_kit::gpui::FontWeight::BOLD));
     }
 
     #[test]

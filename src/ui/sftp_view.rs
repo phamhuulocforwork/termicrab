@@ -5,11 +5,12 @@ use std::sync::{
     atomic::{AtomicU64, Ordering},
 };
 
-use gpui::prelude::*;
-use gpui::{Context, Entity, EventEmitter, MouseButton, MouseDownEvent, Render, Window, div, px};
-use gpui_component::button::{Button, ButtonVariants};
-use gpui_component::input::{Input, InputEvent, InputState};
-use gpui_component::{ActiveTheme, IconName, h_flex, v_flex};
+use gpui_kit::gpui::prelude::*;
+use gpui_kit::gpui::{Context, Entity, EventEmitter, MouseButton, MouseDownEvent, Render, Window, div, px};
+use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::progress::Progress;
+use gpui_kit::component::{ActiveTheme, IconName, h_flex, v_flex};
 use tokio_util::sync::CancellationToken;
 
 use crate::ssh::sftp::TransferProgress;
@@ -19,11 +20,40 @@ pub enum SftpEvent {
     OpenFile(String),
 }
 
-fn sort_entries(entries: &mut [FileMeta]) {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SortKey {
+    Name,
+    Size,
+}
+
+#[derive(Clone, Copy)]
+struct SortOrder {
+    key: SortKey,
+    ascending: bool,
+}
+
+impl Default for SortOrder {
+    fn default() -> Self {
+        Self {
+            key: SortKey::Name,
+            ascending: true,
+        }
+    }
+}
+
+/// Directories always come first; `order` controls the order within each kind.
+fn sort_entries(entries: &mut [FileMeta], order: SortOrder) {
     entries.sort_by(|a, b| {
-        b.is_dir
-            .cmp(&a.is_dir)
-            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+        b.is_dir.cmp(&a.is_dir).then_with(|| {
+            let by_key = match order.key {
+                SortKey::Name => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
+                SortKey::Size => a
+                    .len
+                    .cmp(&b.len)
+                    .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())),
+            };
+            if order.ascending { by_key } else { by_key.reverse() }
+        })
     });
 }
 
@@ -65,7 +95,8 @@ pub struct SftpView {
     error: Option<String>,
     transfer: Option<TransferState>,
     confirm_delete: Option<String>,
-    scroll: gpui::UniformListScrollHandle,
+    sort: SortOrder,
+    scroll: gpui_kit::gpui::UniformListScrollHandle,
 }
 
 impl SftpView {
@@ -94,7 +125,8 @@ impl SftpView {
             error: None,
             transfer: None,
             confirm_delete: None,
-            scroll: gpui::UniformListScrollHandle::new(),
+            sort: SortOrder::default(),
+            scroll: gpui_kit::gpui::UniformListScrollHandle::new(),
         };
         this.load(start_path, window, cx);
         this
@@ -102,6 +134,19 @@ impl SftpView {
 
     pub fn current_path(&self) -> String {
         self.path.clone()
+    }
+
+    fn toggle_sort(&mut self, key: SortKey, cx: &mut Context<Self>) {
+        if self.sort.key == key {
+            self.sort.ascending = !self.sort.ascending;
+        } else {
+            self.sort = SortOrder {
+                key,
+                ascending: true,
+            };
+        }
+        sort_entries(&mut self.entries, self.sort);
+        cx.notify();
     }
 
     fn load(&mut self, path: String, window: &mut Window, cx: &mut Context<Self>) {
@@ -121,7 +166,7 @@ impl SftpView {
                         this.path = path;
                         this.error = None;
                         this.entries = entries;
-                        sort_entries(&mut this.entries);
+                        sort_entries(&mut this.entries, this.sort);
                     }
                     Ok(Err(err)) => this.error = Some(err.to_string()),
                     Err(err) => this.error = Some(err.to_string()),
@@ -274,7 +319,7 @@ impl FileOp {
 impl EventEmitter<SftpEvent> for SftpView {}
 
 impl Render for SftpView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl gpui::IntoElement {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl gpui_kit::gpui::IntoElement {
         let error = self.error.clone();
         let transfer = self.transfer.clone();
         let this = cx.entity();
@@ -287,7 +332,7 @@ impl Render for SftpView {
         let hidden = self.hidden;
 
         let list = v_flex().id("sftp-list").flex_1().overflow_hidden().child(
-            gpui::uniform_list("sftp-entries", entries.len(), move |range, window, app| {
+            gpui_kit::gpui::uniform_list("sftp-entries", entries.len(), move |range, window, app| {
                 let muted = app.theme().muted_foreground;
                 let accent = app.theme().accent;
                 let border = app.theme().border;
@@ -401,9 +446,47 @@ impl Render for SftpView {
                     })
                     .collect::<Vec<_>>()
             })
-            .track_scroll(self.scroll.clone())
-            .with_horizontal_sizing_behavior(gpui::ListHorizontalSizingBehavior::Unconstrained),
+            .track_scroll(&self.scroll)
+            .with_horizontal_sizing_behavior(gpui_kit::gpui::ListHorizontalSizingBehavior::Unconstrained),
         );
+
+        let sort = self.sort;
+        let sort_arrow = |key: SortKey| {
+            if sort.key == key {
+                if sort.ascending { " ▲" } else { " ▼" }
+            } else {
+                ""
+            }
+        };
+        let sort_header = h_flex()
+            .items_center()
+            .gap(px(8.))
+            .px(px(12.))
+            .py(px(4.))
+            .border_b_1()
+            .border_color(cx.theme().border)
+            .text_xs()
+            .text_color(cx.theme().muted_foreground)
+            .child(div().w(px(32.)).child("Loại"))
+            .child(
+                div()
+                    .id("sftp-sort-name")
+                    .flex_1()
+                    .min_w_0()
+                    .cursor_pointer()
+                    .child(format!("Tên{}", sort_arrow(SortKey::Name)))
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_sort(SortKey::Name, cx))),
+            )
+            .child(
+                div()
+                    .id("sftp-sort-size")
+                    .w(px(88.))
+                    .text_right()
+                    .cursor_pointer()
+                    .child(format!("Kích thước{}", sort_arrow(SortKey::Size)))
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_sort(SortKey::Size, cx))),
+            )
+            .child(div().w(px(120.)));
 
         let mut root = v_flex()
             .id("sftp-view")
@@ -490,6 +573,7 @@ impl Render for SftpView {
                             })),
                     ),
             )
+            .child(sort_header)
             .child(list);
 
         if let Some(path) = &self.confirm_delete {
@@ -511,27 +595,35 @@ impl Render for SftpView {
             );
         }
         if let Some(state) = transfer {
+            let done = state.done.load(Ordering::Relaxed);
+            let percent = if state.total == 0 {
+                0.
+            } else {
+                (done as f32 / state.total as f32) * 100.
+            };
             root = root.child(
-                h_flex()
-                    .gap(px(8.))
+                v_flex()
+                    .gap(px(4.))
                     .px(px(12.))
-                    .text_xs()
-                    .child(state.label)
-                    .child(format!(
-                        "{}/{}",
-                        state.done.load(Ordering::Relaxed),
-                        state.total
-                    ))
                     .child(
-                        Button::new("sftp-cancel")
-                            .label("Cancel")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                if let Some(state) = &this.transfer {
-                                    state.cancel.cancel();
-                                }
-                                cx.notify();
-                            })),
-                    ),
+                        h_flex()
+                            .gap(px(8.))
+                            .text_xs()
+                            .child(state.label)
+                            .child(format!("{done}/{}", state.total))
+                            .child(
+                                Button::new("sftp-cancel")
+                                    .label("Cancel")
+                                    .compact()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if let Some(state) = &this.transfer {
+                                            state.cancel.cancel();
+                                        }
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .child(Progress::new("sftp-progress").value(percent)),
             );
         }
         root
@@ -567,10 +659,79 @@ mod tests {
                 modified: None,
             },
         ];
-        sort_entries(&mut entries);
+        sort_entries(&mut entries, SortOrder::default());
         assert_eq!(entries[0].name, "b");
         assert_eq!(entries[1].name, "a.txt");
         assert_eq!(entries[2].name, "z.txt");
+    }
+
+    #[test]
+    fn sort_entries_by_size_keeps_directories_first() {
+        let mut entries = vec![
+            FileMeta {
+                name: "big.txt".into(),
+                path: "/big.txt".into(),
+                is_dir: false,
+                len: 9_000,
+                modified: None,
+            },
+            FileMeta {
+                name: "dir".into(),
+                path: "/dir".into(),
+                is_dir: true,
+                len: 0,
+                modified: None,
+            },
+            FileMeta {
+                name: "small.txt".into(),
+                path: "/small.txt".into(),
+                is_dir: false,
+                len: 1,
+                modified: None,
+            },
+        ];
+        sort_entries(
+            &mut entries,
+            SortOrder {
+                key: SortKey::Size,
+                ascending: true,
+            },
+        );
+        assert_eq!(
+            entries.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(),
+            ["dir", "small.txt", "big.txt"]
+        );
+    }
+
+    #[test]
+    fn sort_entries_descending_reverses_order() {
+        let mut entries = vec![
+            FileMeta {
+                name: "a.txt".into(),
+                path: "/a.txt".into(),
+                is_dir: false,
+                len: 1,
+                modified: None,
+            },
+            FileMeta {
+                name: "z.txt".into(),
+                path: "/z.txt".into(),
+                is_dir: false,
+                len: 2,
+                modified: None,
+            },
+        ];
+        sort_entries(
+            &mut entries,
+            SortOrder {
+                key: SortKey::Name,
+                ascending: false,
+            },
+        );
+        assert_eq!(
+            entries.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(),
+            ["z.txt", "a.txt"]
+        );
     }
 
     #[test]

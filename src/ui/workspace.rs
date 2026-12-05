@@ -5,10 +5,11 @@ use std::{
     sync::Arc,
 };
 
-use gpui::prelude::*;
-use gpui::{Context, Entity, Render, Window, div, px};
-use gpui_component::button::{Button, ButtonVariants};
-use gpui_component::{ActiveTheme, IconName, Theme, ThemeMode, h_flex, v_flex};
+use gpui_kit::gpui::prelude::*;
+use gpui_kit::gpui::{Context, Entity, Render, Window, div, px};
+use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::WindowExt as _;
+use gpui_kit::component::{ActiveTheme, IconName, Theme, ThemeMode, h_flex, v_flex};
 use tokio::sync::{Mutex, mpsc};
 use uuid::Uuid;
 
@@ -59,7 +60,6 @@ pub struct WorkspaceView {
     active: Option<usize>,
     sidebar: Entity<SidebarView>,
     tab_strip: Entity<TabStrip>,
-    dialog: Option<Entity<HostDialog>>,
     notice_tx: mpsc::UnboundedSender<KeyPrompt>,
     /// Host-key prompts are queued so a second request cannot overwrite an
     /// unanswered first one. The id addresses one entry from its buttons.
@@ -99,7 +99,6 @@ impl WorkspaceView {
             active: None,
             sidebar,
             tab_strip,
-            dialog: None,
             notice_tx,
             pending_prompt: Vec::new(),
             next_prompt_id: 0,
@@ -222,24 +221,25 @@ impl WorkspaceView {
 
     fn open_add_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let dialog = cx.new(|cx| HostDialog::new(HostDialogMode::Add, window, cx));
-        self.watch_dialog(dialog, window, cx);
+        self.watch_dialog(dialog, "Thêm host", window, cx);
     }
 
     fn open_edit_dialog(&mut self, host: Host, window: &mut Window, cx: &mut Context<Self>) {
         let dialog = cx.new(|cx| HostDialog::new(HostDialogMode::Edit(host.id), window, cx));
         dialog.update(cx, |dialog, cx| dialog.with_host(&host, window, cx));
-        self.watch_dialog(dialog, window, cx);
+        self.watch_dialog(dialog, "Sửa host", window, cx);
     }
 
     fn watch_dialog(
         &mut self,
         dialog: Entity<HostDialog>,
+        title: &'static str,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.error = None;
         self.confirm_delete = None;
-        cx.subscribe_in(&dialog, window, |this, _, event, _, cx| match event {
+        cx.subscribe_in(&dialog, window, |this, _, event, window, cx| match event {
             HostDialogEvent::Save(host) => {
                 let result = if this.vault.hosts().iter().any(|h| h.id == host.id) {
                     this.vault.update_host(host.clone())
@@ -250,17 +250,19 @@ impl WorkspaceView {
                     this.error = Some(err.to_string());
                 } else {
                     this.refresh_hosts(cx);
-                    this.dialog = None;
+                    window.close_dialog(cx);
                     cx.notify();
                 }
             }
             HostDialogEvent::Cancel => {
-                this.dialog = None;
+                window.close_dialog(cx);
                 cx.notify();
             }
         })
         .detach();
-        self.dialog = Some(dialog);
+        window.open_dialog(cx, move |sheet, _, _| {
+            sheet.title(title).w(px(520.)).child(dialog.clone())
+        });
         cx.notify();
     }
 
@@ -676,7 +678,7 @@ impl Render for WorkspaceView {
                     .gap(px(12.))
                     .px(px(12.))
                     .py(px(6.))
-                    .bg(cx.theme().list)
+                    .bg(cx.theme().colors.list)
                     .border_b_1()
                     .border_color(cx.theme().danger)
                     .text_color(cx.theme().danger)
@@ -828,19 +830,6 @@ impl Render for WorkspaceView {
 
         // Overlays must be added *after* the main content: GPUI paints children
         // in insertion order, so adding them earlier buries the dialog under it.
-        if let Some(dialog) = &self.dialog {
-            root = root.child(
-                div()
-                    .absolute()
-                    .inset_0()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .bg(gpui::rgba(0x00000099))
-                    .child(dialog.clone()),
-            );
-        }
-
         if !self.pending_prompt.is_empty() {
             let mut dialogs = Vec::with_capacity(self.pending_prompt.len());
             for (id, prompt) in &self.pending_prompt {
@@ -890,7 +879,7 @@ impl Render for WorkspaceView {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .bg(gpui::rgba(0x00000099))
+                    .bg(gpui_kit::gpui::rgba(0x00000099))
                     .child(v_flex().gap(px(12.)).children(dialogs)),
             );
         }
@@ -904,17 +893,39 @@ mod tests {
     use super::*;
     use crate::host::AuthMethod;
     use crate::vault::Vault;
-    use gpui::{Modifiers, TestAppContext};
+    use gpui_kit::gpui::{Modifiers, TestAppContext, VisualTestContext};
+
+    /// Termicrab windows are mounted under gpui-base's `Root` (that is what
+    /// `gpui_kit::open_window` does), and that root is what registers the
+    /// dialog/notification layers. `TestAppContext::add_window_view` mounts the
+    /// view directly, so Kit dialogs panic with "component window state is
+    /// missing" unless the test opens the window the way the app does.
+    fn open_workspace(
+        cx: &mut TestAppContext,
+        vault: Vault,
+    ) -> (Entity<WorkspaceView>, &'static mut VisualTestContext) {
+        let (window, view) = cx.update(|cx| {
+            gpui_kit::open_window(
+                gpui_kit::gpui::WindowOptions::default(),
+                cx,
+                |window, cx| cx.new(|cx| WorkspaceView::new(vault, window, cx)),
+            )
+            .expect("open test window")
+        });
+        let cx = VisualTestContext::from_window(window, cx).into_mut();
+        cx.run_until_parked();
+        (view, cx)
+    }
 
     #[tokio::test]
     async fn add_host_shows_the_dialog() {
         let _guard = tokio::runtime::Handle::current().enter();
         let mut cx = TestAppContext::single();
-        cx.update(gpui_component::init);
+        cx.update(gpui_kit::component::init);
         let dir = std::env::temp_dir().join(format!("termicrab-add-dialog-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let vault = Vault::create_at(dir.join("vault.bin"), "pw").unwrap();
-        let (view, cx) = cx.add_window_view(|window, cx| WorkspaceView::new(vault, window, cx));
+        let (view, cx) = open_workspace(&mut cx, vault);
 
         assert!(cx.debug_bounds("#host-dialog").is_none());
         view.update_in(cx, |this, window, cx| this.open_add_dialog(window, cx));
@@ -931,7 +942,7 @@ mod tests {
     async fn delete_host_requires_a_second_click() {
         let _guard = tokio::runtime::Handle::current().enter();
         let mut cx = TestAppContext::single();
-        cx.update(gpui_component::init);
+        cx.update(gpui_kit::component::init);
         let dir = std::env::temp_dir().join(format!("termicrab-delete-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let mut vault = Vault::create_at(dir.join("vault.bin"), "pw").unwrap();
@@ -944,7 +955,7 @@ mod tests {
         );
         let host_id = host.id;
         vault.add_host(host.clone()).unwrap();
-        let (view, cx) = cx.add_window_view(|window, cx| WorkspaceView::new(vault, window, cx));
+        let (view, cx) = open_workspace(&mut cx, vault);
 
         view.update_in(cx, |this, _, cx| {
             this.sidebar
@@ -973,11 +984,11 @@ mod tests {
     async fn error_banner_can_be_dismissed() {
         let _guard = tokio::runtime::Handle::current().enter();
         let mut cx = TestAppContext::single();
-        cx.update(gpui_component::init);
+        cx.update(gpui_kit::component::init);
         let dir = std::env::temp_dir().join(format!("termicrab-error-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let vault = Vault::create_at(dir.join("vault.bin"), "pw").unwrap();
-        let (view, cx) = cx.add_window_view(|window, cx| WorkspaceView::new(vault, window, cx));
+        let (view, cx) = open_workspace(&mut cx, vault);
 
         view.update_in(cx, |this, _, cx| {
             this.error = Some("Không kết nối được".into());
@@ -1000,11 +1011,11 @@ mod tests {
     async fn content_column_fills_the_window_height() {
         let _guard = tokio::runtime::Handle::current().enter();
         let mut cx = TestAppContext::single();
-        cx.update(gpui_component::init);
+        cx.update(gpui_kit::component::init);
         let dir = std::env::temp_dir().join(format!("termicrab-layout-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let vault = Vault::create_at(dir.join("vault.bin"), "pw").unwrap();
-        let (view, cx) = cx.add_window_view(|window, cx| WorkspaceView::new(vault, window, cx));
+        let (view, cx) = open_workspace(&mut cx, vault);
         cx.run_until_parked();
 
         let column = cx

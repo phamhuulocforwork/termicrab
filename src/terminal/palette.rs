@@ -1,6 +1,6 @@
 use alacritty_terminal::term::color::Colors;
 use alacritty_terminal::vte::ansi::{Color as VteColor, NamedColor, Rgb};
-use gpui::{rgb, Rgba};
+use gpui_kit::gpui::{rgb, Rgba};
 
 /// Traditional ANSI-16 palette (xterm defaults).
 pub fn ansi16() -> [Rgba; 16] {

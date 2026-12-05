@@ -2,14 +2,14 @@
 
 use std::{ops::Range, sync::Arc};
 
-use gpui::prelude::*;
-use gpui::{
+use gpui_kit::gpui::prelude::*;
+use gpui_kit::gpui::{
     Context, Entity, EventEmitter, HighlightStyle, Render, ScrollDelta, ScrollStrategy,
-    ScrollWheelEvent, StyledText, UniformListScrollHandle, Window, div, px,
+    ScrollEvent, StyledText, UniformListScrollHandle, Window, div, px,
 };
-use gpui_component::button::Button;
-use gpui_component::input::{Input, InputEvent, InputState};
-use gpui_component::{ActiveTheme, IconName, h_flex, v_flex};
+use gpui_kit::component::button::Button;
+use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::{ActiveTheme, IconName, h_flex, v_flex};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
@@ -375,7 +375,7 @@ impl EditorView {
 impl EventEmitter<()> for EditorView {}
 
 impl Render for EditorView {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl gpui::IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl gpui_kit::gpui::IntoElement {
         let rows = (f32::from(window.viewport_size().height) / f32::from(window.line_height()))
             .max(1.) as usize
             + 2;
@@ -465,7 +465,7 @@ impl Render for EditorView {
                     .flex_1()
                     .overflow_hidden()
                     .child(
-                        gpui::uniform_list("editor-lines", line_count, move |visible, _window, _cx| {
+                        gpui_kit::gpui::uniform_list("editor-lines", line_count, move |visible, _window, _cx| {
                             visible
                                 .map(|ix| {
                                     let line = &lines[ix - range.start];
@@ -489,14 +489,14 @@ impl Render for EditorView {
                                 })
                                 .collect::<Vec<_>>()
                         })
-                        .track_scroll(self.scroll.clone())
+                        .track_scroll(&self.scroll)
                         .with_horizontal_sizing_behavior(
-                            gpui::ListHorizontalSizingBehavior::Unconstrained,
+                            gpui_kit::gpui::ListHorizontalSizingBehavior::Unconstrained,
                         )
                         .with_width_from_item(Some(
                             self.document.index.longest_line.min(MAX_WIDTH_ITEM),
                         ))
-                        .on_scroll_wheel(cx.listener(|this, event: &ScrollWheelEvent, window, cx| {
+                        .on_scroll(cx.listener(|this, event: &ScrollEvent, window, cx| {
                             let lines = match event.delta {
                                 ScrollDelta::Lines(lines) => lines.y,
                                 ScrollDelta::Pixels(pixels) => {

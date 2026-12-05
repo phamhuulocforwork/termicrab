@@ -5,11 +5,11 @@ use crate::ssh::sftp::{FileMeta, SftpClient};
 use crate::ssh::session::SshSession;
 use crate::ssh::{join_remote, parent_remote};
 use crate::vault::Vault;
-use gpui::prelude::*;
-use gpui::*;
-use gpui_component::button::{Button, ButtonVariants};
-use gpui_component::input::{Input, InputEvent, InputState};
-use gpui_component::{h_flex, v_flex, ActiveTheme, Disableable};
+use gpui_kit::gpui::prelude::*;
+use gpui_kit::gpui::*;
+use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::{h_flex, v_flex, ActiveTheme, Disableable};
 
 struct Browser {
     session: u64,
@@ -460,7 +460,7 @@ impl HostListView {
                             .gap_2()
                             .p_2()
                             .rounded_md()
-                            .bg(cx.theme().list)
+                            .bg(cx.theme().colors.list)
                             .border_1()
                             .border_color(cx.theme().border)
                             .child(

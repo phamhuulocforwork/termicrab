@@ -8,10 +8,10 @@ use alacritty_terminal::{
     term::{Term, cell::Flags},
     vte::ansi::{CursorShape, NamedColor},
 };
-use gpui::{
-    App, Bounds, Element, Entity, FocusHandle, GlobalElementId, InspectorElementId,
-    IntoElement, LayoutId, Pixels, SharedString, StrikethroughStyle, Style, TextRun,
-    UnderlineStyle, Window, fill, point, px, relative, rgb,
+use gpui_kit::gpui::{
+    App, Bounds, Element, Entity, FocusHandle, GlobalElementId, InspectorElementId, LayoutId,
+    Pixels, SharedString, StrikethroughStyle, Style, TextRun, UnderlineStyle, Window, fill, point,
+    px, relative, rgb,
 };
 
 use super::{EventProxy, palette};
@@ -37,8 +37,8 @@ pub fn cell_size(window: &mut Window, _cx: &mut App) -> (Pixels, Pixels) {
 #[derive(Clone)]
 struct CellView {
     c: char,
-    fg: gpui::Rgba,
-    bg: gpui::Rgba,
+    fg: gpui_kit::gpui::Rgba,
+    bg: gpui_kit::gpui::Rgba,
     flags: Flags,
     zero_width: bool,
 }
@@ -46,7 +46,7 @@ struct CellView {
 /// Style shared by every cell in a shaped text run.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct RunStyle {
-    fg: gpui::Rgba,
+    fg: gpui_kit::gpui::Rgba,
     underlined: bool,
     strikethrough: bool,
 }
@@ -104,19 +104,11 @@ pub struct TerminalElement<V: 'static> {
     pub view: Entity<V>,
 }
 
-impl<V: 'static + gpui::EntityInputHandler> IntoElement for TerminalElement<V> {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
-    }
-}
-
-impl<V: 'static + gpui::EntityInputHandler> Element for TerminalElement<V> {
+impl<V: 'static + gpui_kit::gpui::EntityInputHandler> Element for TerminalElement<V> {
     type RequestLayoutState = ();
     type PrepaintState = ();
 
-    fn id(&self) -> Option<gpui::ElementId> {
+    fn id(&self) -> Option<gpui_kit::gpui::ElementId> {
         None
     }
 
@@ -160,7 +152,7 @@ impl<V: 'static + gpui::EntityInputHandler> Element for TerminalElement<V> {
     ) {
         window.handle_input(
             &self.focus,
-            gpui::ElementInputHandler::new(bounds, self.view.clone()),
+            gpui_kit::gpui::ElementInputHandler::new(bounds, self.view.clone()),
             cx,
         );
 
@@ -257,7 +249,7 @@ impl<V: 'static + gpui::EntityInputHandler> Element for TerminalElement<V> {
                             bounds.origin.x + px(start as f32 * cell_w),
                             bounds.origin.y + px(row as f32 * line_h),
                         ),
-                        size: gpui::size(px((col - start + 1) as f32 * cell_w), line_height),
+                        size: gpui_kit::gpui::size(px((col - start + 1) as f32 * cell_w), line_height),
                     };
                     window.paint_quad(fill(rect, bg));
                 }
@@ -289,9 +281,9 @@ impl<V: 'static + gpui::EntityInputHandler> Element for TerminalElement<V> {
                 window.paint_quad(fill(
                     Bounds {
                         origin: point(bounds.origin.x + px(ccol as f32 * cell_w), y),
-                        size: gpui::size(width, height),
+                        size: gpui_kit::gpui::size(width, height),
                     },
-                    gpui::Hsla::from(cursor_color).alpha(0.65),
+                    gpui_kit::gpui::Hsla::from(cursor_color).alpha(0.65),
                 ));
             }
         }
@@ -307,7 +299,7 @@ impl<V: 'static + gpui::EntityInputHandler> Element for TerminalElement<V> {
                 if run.text.chars().all(|c| c == ' ') {
                     continue;
                 }
-                let fg = gpui::Hsla::from(run.style.fg);
+                let fg = gpui_kit::gpui::Hsla::from(run.style.fg);
                 let underline = run.style.underlined.then(|| UnderlineStyle {
                     thickness: px(1.),
                     color: Some(fg),
@@ -335,7 +327,14 @@ impl<V: 'static + gpui::EntityInputHandler> Element for TerminalElement<V> {
                     bounds.origin.x + px(run.column as f32 * cell_w),
                     bounds.origin.y + px(row as f32 * line_h),
                 );
-                let _ = line.paint(origin, line_height, window, cx);
+                let _ = line.paint(
+                    origin,
+                    line_height,
+                    gpui_kit::gpui::TextAlign::Left,
+                    None,
+                    window,
+                    cx,
+                );
             }
         }
 
@@ -351,7 +350,7 @@ impl<V: 'static + gpui::EntityInputHandler> Element for TerminalElement<V> {
                         bounds.origin.x + bounds.size.width - px(4.),
                         bounds.origin.y + y,
                     ),
-                    size: gpui::size(px(4.), thumb),
+                    size: gpui_kit::gpui::size(px(4.), thumb),
                 },
                 rgb(0x88888887),
             ));
@@ -363,11 +362,11 @@ impl<V: 'static + gpui::EntityInputHandler> Element for TerminalElement<V> {
 mod tests {
     use alacritty_terminal::index::{Column, Line, Point};
     use alacritty_terminal::term::cell::Flags;
-    use gpui::rgb;
+    use gpui_kit::gpui::rgb;
 
     use super::{CellView, GlyphRun, RunStyle, glyph_runs, screen_row};
 
-    fn cell(c: char, fg: gpui::Rgba) -> CellView {
+    fn cell(c: char, fg: gpui_kit::gpui::Rgba) -> CellView {
         CellView {
             c,
             fg,

@@ -1,8 +1,8 @@
 use termicrab::settings::Settings;
 use termicrab::ui;
 
-use gpui::*;
-use gpui_component::{Root, Theme};
+use gpui_kit::component::Theme;
+use gpui_kit::gpui::*;
 use ui::root::RootView;
 
 fn main() {
@@ -16,29 +16,29 @@ fn main() {
     let _guard = runtime.enter();
     let settings = Settings::load();
 
-    Application::new()
-        .with_assets(gpui_component_assets::Assets)
+    gpui_kit::application()
+        .with_assets(gpui_kit::assets::Assets)
         .run(move |cx: &mut App| {
-            gpui_component::init(cx);
+            // gpui-kit must be initialised before anything else touches a
+            // window: it installs the component globals and the Root view.
+            gpui_kit::init(cx);
             // gpui-component follows the system appearance by default; apply
             // the saved choice explicitly so the first frame is already dark.
             Theme::change(settings.theme, None, cx);
 
-        let bounds = WindowBounds::centered(size(px(1100.), px(700.)), cx);
-        cx.open_window(
-            WindowOptions {
-                window_bounds: Some(bounds),
-                titlebar: Some(TitlebarOptions {
-                    title: Some(SharedString::from("termicrab")),
-                    ..TitlebarOptions::default()
-                }),
-                ..WindowOptions::default()
-            },
-            |window, cx| {
-                let view = cx.new(|cx| RootView::new(window, cx));
-                cx.new(|cx| Root::new(view, window, cx))
-            },
-        )
-        .unwrap();
+            let bounds = WindowBounds::centered(None, size(px(1100.), px(700.)), cx);
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(bounds),
+                    titlebar: Some(TitlebarOptions {
+                        title: Some(SharedString::from("termicrab")),
+                        ..TitlebarOptions::default()
+                    }),
+                    ..WindowOptions::default()
+                },
+                cx,
+                |window, cx| cx.new(|cx| RootView::new(window, cx)),
+            )
+            .expect("failed to open window");
         });
 }

@@ -3,7 +3,7 @@
 
 use std::ops::Range;
 
-use gpui::{hsla, HighlightStyle, Hsla};
+use gpui_kit::gpui::{hsla, HighlightStyle, Hsla};
 
 /// Severity carried from one log line to the next so continuation lines and
 /// stack frames can inherit the colour of the line that introduced them.
@@ -90,7 +90,7 @@ pub trait LineHighlighter: Send + Sync + 'static {
         &self,
         line: &str,
         ctx: &mut HighlightContext,
-    ) -> Vec<(Range<usize>, gpui::HighlightStyle)>;
+    ) -> Vec<(Range<usize>, gpui_kit::gpui::HighlightStyle)>;
 }
 
 /// Style applied to a severity token and inherited by its continuation lines.
@@ -116,7 +116,7 @@ pub fn style_for_level(level: LogLevel, colors: &HighlightColors) -> HighlightSt
         },
         LogLevel::Error | LogLevel::Critical => HighlightStyle {
             color: Some(colors.error),
-            font_weight: Some(gpui::FontWeight::BOLD),
+            font_weight: Some(gpui_kit::gpui::FontWeight::BOLD),
             ..Default::default()
         },
     }

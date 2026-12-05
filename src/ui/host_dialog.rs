@@ -1,10 +1,10 @@
 //! Add/edit host dialog.
 
-use gpui::prelude::*;
-use gpui::{Context, Entity, EventEmitter, FocusHandle, Window, div, px};
-use gpui_component::button::{Button, ButtonVariants};
-use gpui_component::input::{Input, InputState};
-use gpui_component::{ActiveTheme, Icon, IconName, h_flex, v_flex};
+use gpui_kit::gpui::prelude::*;
+use gpui_kit::gpui::{Context, Entity, EventEmitter, FocusHandle, Window, div, px};
+use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::{ActiveTheme, Icon, IconName, h_flex, v_flex};
 use uuid::Uuid;
 
 use crate::host::{AuthMethod, Host};
@@ -170,11 +170,10 @@ impl HostDialog {
     }
 }
 
-impl gpui::Render for HostDialog {
+impl gpui_kit::gpui::Render for HostDialog {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let error = self.error.clone().unwrap_or_default();
         let muted = cx.theme().muted_foreground;
-        let foreground = cx.theme().foreground;
         let danger = cx.theme().danger;
         let field = |label: &'static str, input: &Entity<InputState>| {
             v_flex()
@@ -185,24 +184,7 @@ impl gpui::Render for HostDialog {
         v_flex()
             .id("host-dialog")
             .debug_selector(|| "#host-dialog".to_string())
-            .p(px(20.))
             .gap(px(12.))
-            .w(px(420.))
-            .bg(cx.theme().background)
-            .border_1()
-            .border_color(cx.theme().border)
-            .rounded(px(8.))
-            .child(
-                v_flex()
-                    .gap(px(4.))
-                    .child(div().text_xl().text_color(foreground).child("Host"))
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(muted)
-                            .child("Thông tin kết nối SSH"),
-                    ),
-            )
             .child(field("Tên host", &self.name))
             .child(field("Địa chỉ", &self.address))
             .child(

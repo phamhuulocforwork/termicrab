@@ -1,9 +1,10 @@
 //! Tab strip and tab payloads.
 
-use gpui::prelude::*;
-use gpui::{Context, Entity, Render, Window, px};
-use gpui_component::button::{Button, ButtonVariants};
-use gpui_component::{ActiveTheme, IconName, Selectable, h_flex};
+use gpui_kit::gpui::prelude::*;
+use gpui_kit::gpui::{Context, Entity, Render, Window};
+use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::tab::{Tab, TabBar};
+use gpui_kit::component::IconName;
 use uuid::Uuid;
 
 use super::editor_view::EditorView;
@@ -30,7 +31,7 @@ pub enum TabsEvent {
     Close(usize),
 }
 
-impl gpui::EventEmitter<TabsEvent> for TabStrip {}
+impl gpui_kit::gpui::EventEmitter<TabsEvent> for TabStrip {}
 
 pub struct TabStrip {
     tabs: Vec<AppTab>,
@@ -64,44 +65,30 @@ impl TabStrip {
 
 impl Render for TabStrip {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let buttons = self
-            .tabs
-            .iter()
-            .enumerate()
-            .map(|(i, tab)| {
-                let is_active = self.active == Some(i);
-                h_flex()
-                    .gap(px(4.))
-                    .items_center()
-                    .px(px(8.))
-                    .border_b_2()
-                    .border_color(if is_active {
-                        cx.theme().accent
-                    } else {
-                        cx.theme().border
-                    })
-                    .bg(if is_active {
-                        cx.theme().list_active
-                    } else {
-                        cx.theme().background
-                    })
-                    .child(
-                        Button::new(("tab", i))
-                            .label(tab.title.clone())
-                            .selected(is_active)
-                            .on_click(cx.listener(move |_this, _, _, cx| cx.emit(TabsEvent::Select(i)))),
-                    )
-                    .child(
-                        Button::new(("close-tab", i))
-                            .icon(IconName::Close)
-                            .tooltip("Đóng tab")
-                            .ghost()
-                            .compact()
-                            .on_click(cx.listener(move |_this, _, _, cx| cx.emit(TabsEvent::Close(i)))),
-                    )
-                    .into_any()
-            })
-            .collect::<Vec<_>>();
-        h_flex().h_full().gap(px(4.)).items_center().children(buttons)
+        let tabs = self.tabs.iter().enumerate().map(|(i, tab)| {
+            let icon = match &tab.kind {
+                TabKind::Terminal(_) => IconName::SquareTerminal,
+                TabKind::Sftp(_) => IconName::Folder,
+                TabKind::File(_) => IconName::FileText,
+            };
+            let close = Button::new(("close-tab", i))
+                .icon(IconName::Close)
+                .tooltip("Đóng tab")
+                .ghost()
+                .compact()
+                .on_click(cx.listener(move |_this, _, _, cx| cx.emit(TabsEvent::Close(i))));
+            let strip = cx.entity();
+            Tab::new()
+                .label(tab.title.clone())
+                .icon(icon)
+                .suffix(close)
+                .on_click(move |_, _, cx| {
+                    strip.update(cx, |_this, cx| cx.emit(TabsEvent::Select(i)));
+                })
+        });
+        TabBar::new("app-tabs")
+            .underline()
+            .selected_index(self.active.unwrap_or(0))
+            .children(tabs)
     }
 }

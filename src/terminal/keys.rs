@@ -1,5 +1,5 @@
 use alacritty_terminal::term::TermMode;
-use gpui::Keystroke;
+use gpui_kit::gpui::Keystroke;
 
 /// Encode a keystroke into the byte sequence a terminal expects.
 /// Plain printable text returns `None`: GPUI's input handler owns that path.
@@ -96,7 +96,7 @@ pub fn encode_mouse_press(
 #[cfg(test)]
 mod tests {
     use alacritty_terminal::term::TermMode;
-    use gpui::{Keystroke, Modifiers};
+    use gpui_kit::gpui::{Keystroke, Modifiers};
 
     use super::*;
 

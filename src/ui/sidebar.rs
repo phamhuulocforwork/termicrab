@@ -1,10 +1,10 @@
 //! Host list sidebar.
 
-use gpui::prelude::*;
-use gpui::{Context, Entity, EventEmitter, FocusHandle, Render, Window, div, px};
-use gpui_component::button::{Button, ButtonVariants};
-use gpui_component::input::{Input, InputState};
-use gpui_component::{ActiveTheme, Icon, IconName, h_flex, v_flex};
+use gpui_kit::gpui::prelude::*;
+use gpui_kit::gpui::{Context, Entity, EventEmitter, FocusHandle, Render, Window, div, px};
+use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::{ActiveTheme, Icon, IconName, h_flex, v_flex};
 
 use crate::host::Host;
 
