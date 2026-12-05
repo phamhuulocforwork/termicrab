@@ -69,6 +69,31 @@ mod tests {
         ))
     }
 
+    #[tokio::test]
+    async fn theme_change_applies_the_saved_mode() {
+        let cx = gpui_kit::gpui::TestAppContext::single();
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            gpui_kit::component::Theme::change(
+                gpui_kit::component::ThemeMode::Dark,
+                None,
+                cx,
+            );
+            let theme = gpui_kit::component::ActiveTheme::theme(cx);
+            assert!(theme.mode.is_dark());
+            assert!(
+                theme.background.l < 0.1,
+                "dark theme background should be near-black, got {:?}",
+                theme.background
+            );
+            assert!(
+                theme.foreground.l > 0.9,
+                "dark theme foreground should be near-white, got {:?}",
+                theme.foreground
+            );
+        });
+    }
+
     #[test]
     fn settings_round_trip() {
         let path = temp_path("round-trip");
