@@ -1,0 +1,19 @@
+# Internal target: never published to the host, reachable via the bastion.
+Port 22
+ListenAddress 0.0.0.0
+AddressFamily inet
+HostKey /etc/ssh/ssh_host_ed25519_key
+PidFile /run/sshd.pid
+PermitRootLogin no
+StrictModes yes
+PasswordAuthentication yes
+PubkeyAuthentication yes
+KbdInteractiveAuthentication no
+AuthorizedKeysFile .ssh/authorized_keys
+AllowUsers internaluser
+Subsystem sftp internal-sftp
+AllowTcpForwarding no
+X11Forwarding no
+PrintMotd no
+PrintLastLog no
+LogLevel VERBOSE

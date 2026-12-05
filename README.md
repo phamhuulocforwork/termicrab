@@ -77,6 +77,22 @@ cargo test --test ssh_integration -- --ignored
 
 Các test bao phủ: kết nối/từ chối host key đổi, PTY shell + resize + byte thô, SFTP list/read theo dải/roundtrip 4 MB/huỷ truyền, tokenizer log, LineIndex, tail rotate/truncate, validation form và sắp xếp file.
 
+### SSH Integration Lab (Docker Compose)
+
+Lab SSH dùng OpenSSH thật trong Docker, chạy riêng 4 service trên `127.0.0.1` (xem [docker/ssh-lab/README.md](docker/ssh-lab/README.md)):
+
+```sh
+make ssh-lab-up           # sinh key test + build + đợi healthy
+make ssh-lab-health       # kiểm tra đầy đủ hạ tầng
+make ssh-lab-test         # cargo test --test ssh_lab -- --ignored
+make ssh-lab-test-all     # cả ba lệnh trên
+make ssh-lab-reset ARGS=--yes   # dừng + xoá key/fixture/.env của lab
+```
+
+Bộ test `tests/ssh_lab/` có 26 test `#[ignore]`, bao phủ password/pubkey, host key, exec, PTY, SFTP 8 MB, reconnect và hạ tầng bastion/internal. Khi lab không chạy, test in `SKIP` và vẫn pass; dùng `TERMICRAB_SSH_LAB_REQUIRE=1` để bắt fail trong CI. Port forwarding/SOCKS/jump host chỉ được kiểm tra ở mức hạ tầng bằng `healthcheck.sh` vì app chưa hỗ trợ.
+
+**Lưu ý:** lab dùng `127.0.0.1:2222`, trùng với sshd tạm của `tests/ssh_integration.rs`. Không chạy hai bộ test này cùng lúc; đổi `LAB_PRIMARY_PORT` trong `docker/ssh-lab/.env` nếu cần chạy song song.
+
 ## Giới hạn hiện tại
 
 - Chưa kiểm chứng bằng GUI: các tính năng mới được kiểm tra bằng unit/integration test và `cargo check`, chưa chạy thử đầy đủ giao diện đồ hoạ (bao gồm `vim`/`htop`/`tmux` trong terminal).

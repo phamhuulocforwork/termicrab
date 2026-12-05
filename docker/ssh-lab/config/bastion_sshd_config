@@ -1,0 +1,21 @@
+# Bastion / jump host. Sits on lab-edge and lab-internal, forwards TCP only.
+Port 22
+ListenAddress 0.0.0.0
+AddressFamily inet
+HostKey /etc/ssh/ssh_host_ed25519_key
+PidFile /run/sshd.pid
+PermitRootLogin no
+StrictModes yes
+PasswordAuthentication yes
+PubkeyAuthentication yes
+KbdInteractiveAuthentication no
+AuthorizedKeysFile .ssh/authorized_keys
+AllowUsers jumpuser
+Subsystem sftp internal-sftp
+AllowTcpForwarding yes
+PermitOpen any
+GatewayPorts no
+X11Forwarding no
+PrintMotd no
+PrintLastLog no
+LogLevel VERBOSE

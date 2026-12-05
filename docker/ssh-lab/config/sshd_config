@@ -1,0 +1,35 @@
+# Primary OpenSSH server: password + public key auth, shell, exec, SFTP, TCP forwarding.
+Port 22
+ListenAddress 0.0.0.0
+AddressFamily inet
+HostKey /etc/ssh/ssh_host_ed25519_key
+PidFile /run/sshd.pid
+PermitRootLogin no
+StrictModes yes
+PasswordAuthentication yes
+PubkeyAuthentication yes
+KbdInteractiveAuthentication no
+AuthorizedKeysFile .ssh/authorized_keys
+AllowUsers testuser sftpuser restricteduser noauthuser
+Subsystem sftp internal-sftp
+AllowTcpForwarding yes
+GatewayPorts clientspecified
+PermitTunnel no
+X11Forwarding no
+PrintMotd no
+PrintLastLog no
+LogLevel VERBOSE
+ClientAliveInterval 15
+ClientAliveCountMax 3
+
+# SFTP-only account: no PTY, no command execution, no forwarding.
+Match User restricteduser
+    PermitTTY no
+    ForceCommand internal-sftp -d /home/restricteduser
+    AllowTcpForwarding no
+
+# No authentication method this client supports: exercises the unsupported-method path.
+Match User noauthuser
+    PasswordAuthentication no
+    PubkeyAuthentication no
+    KbdInteractiveAuthentication no

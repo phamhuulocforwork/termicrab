@@ -1,0 +1,5 @@
+# Generated keys, credentials and host-key fixtures are never committed.
+keys/*
+!keys/.gitkeep
+fixtures/known_hosts*
+.env
