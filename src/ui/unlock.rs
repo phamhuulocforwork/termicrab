@@ -1,9 +1,13 @@
+use crate::keystore;
 use crate::vault::Vault;
+use gpui_kit::component::WindowExt as _;
+use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::checkbox::Checkbox;
+use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::notification::Notification;
+use gpui_kit::component::{ActiveTheme, v_flex};
 use gpui_kit::gpui::*;
 use gpui_kit::gpui::prelude::*;
-use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::{ActiveTheme, v_flex};
 
 pub enum UnlockEvent {
     Unlocked(Vault),
@@ -13,6 +17,9 @@ pub struct UnlockView {
     password_input: Entity<InputState>,
     error: Option<String>,
     vault_exists: bool,
+    /// Mirrors the "remember password" checkbox: the owner writes the value
+    /// the checkbox asked for, then repaints.
+    remember: bool,
 }
 
 impl UnlockView {
@@ -23,9 +30,9 @@ impl UnlockView {
                 .masked(true)
         });
 
-        cx.subscribe_in(&password_input, window, |this, _, event, _window, cx| {
+        cx.subscribe_in(&password_input, window, |this, _, event, window, cx| {
             if matches!(event, InputEvent::PressEnter { .. }) {
-                this.submit(cx);
+                this.submit(window, cx);
             }
         })
         .detach();
@@ -34,10 +41,11 @@ impl UnlockView {
             password_input,
             error: None,
             vault_exists: Vault::exists(),
+            remember: false,
         }
     }
 
-    fn submit(&mut self, cx: &mut Context<Self>) {
+    fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let password = self.password_input.read(cx).value().to_string();
 
         if password.is_empty() {
@@ -55,6 +63,7 @@ impl UnlockView {
         match result {
             Ok(vault) => {
                 self.error = None;
+                self.remember_password(&password, window, cx);
                 cx.emit(UnlockEvent::Unlocked(vault));
             }
             Err(e) => {
@@ -64,6 +73,24 @@ impl UnlockView {
                 self.error = Some(e.to_string());
                 cx.notify();
             }
+        }
+    }
+
+    /// Applies the checkbox to the OS credential store. Failing is fine: the
+    /// vault is already unlocked, so this only costs the user a password entry
+    /// on the next launch -- which the toast says out loud.
+    fn remember_password(&mut self, password: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let result = if self.remember {
+            keystore::save(password)
+        } else {
+            keystore::clear()
+        };
+        if let Err(err) = result {
+            window.push_notification(
+                Notification::warning(format!("Không lưu được mật khẩu: {err}"))
+                    .title("Ghi nhớ mật khẩu"),
+                cx,
+            );
         }
     }
 }
@@ -111,6 +138,17 @@ impl Render for UnlockView {
                             .child(hint),
                     )
                     .child(Input::new(&self.password_input))
+                    .child(
+                        Checkbox::new("remember-password")
+                            .label("Ghi nhớ mật khẩu")
+                            .checked(self.remember)
+                            .on_change(cx.listener(
+                                |this: &mut Self, checked: &bool, _window, cx| {
+                                    this.remember = *checked;
+                                    cx.notify();
+                                },
+                            )),
+                    )
                     .when_some(self.error.clone(), |this, err| {
                         this.child(div().text_sm().text_color(cx.theme().danger).child(err))
                     })
@@ -119,8 +157,8 @@ impl Render for UnlockView {
                             .label(label)
                             .primary().cursor_pointer()
                             .w_full()
-                            .on_click(cx.listener(|this, _event, _window, cx| {
-                                this.submit(cx);
+                            .on_click(cx.listener(|this, _event, window, cx| {
+                                this.submit(window, cx);
                             })),
                     ),
             )

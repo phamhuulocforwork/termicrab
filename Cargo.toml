@@ -36,6 +36,10 @@ russh = "0.52"
 russh-sftp = "2"
 async-trait = "0.1"
 
+# OS credential store for the optional "remember master password" feature
+# (Keychain on macOS, Credential Manager on Windows, Secret Service on Linux).
+keyring = "4"
+
 # Vault encryption: Argon2id to turn the master password into a key,
 # AES-256-GCM to encrypt the host/credential list at rest.
 aes-gcm = "0.10"
