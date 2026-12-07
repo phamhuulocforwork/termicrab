@@ -275,3 +275,157 @@ async fn sftp_view_paints_the_login_directory() -> Result<()> {
     assert!(f32::from(last_row.size.height) > 0.);
     Ok(())
 }
+
+/// The tree must line its columns up with the header, nest directory children
+/// under their parent, and preview a file in a dialog rather than a new tab.
+#[tokio::test]
+#[ignore]
+async fn sftp_tree_aligns_columns_nests_directories_and_previews_files() -> Result<()> {
+    use gpui_kit::component::WindowExt as _;
+    use gpui_kit::gpui::{
+        AppContext as _, Bounds, Modifiers, Pixels, TestAppContext,
+        VisualTestContext, WindowBounds, WindowOptions, point, px, size,
+    };
+    use termicrab::ui::sftp_view::SftpView;
+
+    let Some(lab) = Lab::acquire().await else {
+        return Ok(());
+    };
+    let client = sftp(&lab, "sftpuser").await?;
+
+    let cx = TestAppContext::single();
+    cx.update(gpui_kit::component::init);
+    let (window, _view) = cx.update(|cx| {
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                point(px(0.), px(0.)),
+                size(px(900.), px(600.)),
+            ))),
+            ..Default::default()
+        };
+        gpui_kit::open_window(options, cx, move |window, cx| {
+            cx.new(|cx| SftpView::new(client, ".".to_string(), window, cx))
+        })
+        .expect("open test window")
+    });
+    let mut cx = VisualTestContext::from_window(window, &cx);
+
+    async fn wait_for(
+        cx: &mut VisualTestContext,
+        selector: &'static str,
+    ) -> Option<Bounds<Pixels>> {
+        use std::time::Duration;
+        let mut found = None;
+        for _ in 0..100 {
+            cx.run_until_parked();
+            found = cx.debug_bounds(selector);
+            if found.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        found
+    }
+
+    let first_row = wait_for(&mut cx, "#sftp-entry-0")
+        .await
+        .expect("the first entry must be painted");
+    let second_row = cx.debug_bounds("#sftp-entry-1").expect("second entry");
+    assert!(
+        f32::from(first_row.size.width) > 700.,
+        "a row must span the pane, got {:?}",
+        first_row.size
+    );
+    assert!(
+        (f32::from(first_row.size.width) - f32::from(second_row.size.width)).abs() < 0.5,
+        "rows must share one width"
+    );
+
+    let header_size = cx.debug_bounds("#sftp-header-size").expect("header size cell");
+    let row_size = cx.debug_bounds("#sftp-size-0").expect("row size cell");
+    assert!(
+        (f32::from(header_size.origin.x) - f32::from(row_size.origin.x)).abs() < 1.,
+        "the size column must start where the header says: header={:?} row={:?}",
+        header_size,
+        row_size
+    );
+    assert!(
+        (f32::from(header_size.size.width) - f32::from(row_size.size.width)).abs() < 1.,
+        "the size column must be as wide as the header cell"
+    );
+
+    fn row_count(cx: &mut VisualTestContext) -> usize {
+        (0..)
+            .take_while(|ix| cx.debug_bounds(table_row(*ix)).is_some())
+            .count()
+    }
+    fn table_row(ix: usize) -> &'static str {
+        row_selectors()[ix]
+    }
+    fn row_selectors() -> &'static [&'static str] {
+        ROW_SELECTORS
+    }
+    const ROW_SELECTORS: &[&str] = &[
+        "#sftp-entry-0", "#sftp-entry-1", "#sftp-entry-2", "#sftp-entry-3",
+        "#sftp-entry-4", "#sftp-entry-5", "#sftp-entry-6", "#sftp-entry-7",
+        "#sftp-entry-8", "#sftp-entry-9", "#sftp-entry-10", "#sftp-entry-11",
+        "#sftp-entry-12", "#sftp-entry-13", "#sftp-entry-14", "#sftp-entry-15",
+    ];
+
+    let collapsed_rows = row_count(&mut cx);
+    assert!(
+        collapsed_rows >= 8,
+        "the login directory must list its seeded entries, got {collapsed_rows}"
+    );
+
+    let directory = cx.debug_bounds("#sftp-toggle-0").expect("first row is a directory");
+    cx.simulate_click(
+        directory.origin + (directory.size / 2.).into(),
+        Modifiers::default(),
+    );
+    let mut expanded_rows = collapsed_rows;
+    for _ in 0..100 {
+        cx.run_until_parked();
+        expanded_rows = row_count(&mut cx);
+        if expanded_rows > collapsed_rows {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(
+        expanded_rows > collapsed_rows,
+        "expanding the first directory must add its child row ({collapsed_rows} before)"
+    );
+
+    let directory = cx.debug_bounds("#sftp-toggle-0").expect("first row is a directory");
+    cx.simulate_click(
+        directory.origin + (directory.size / 2.).into(),
+        Modifiers::default(),
+    );
+    cx.run_until_parked();
+    assert_eq!(
+        row_count(&mut cx),
+        collapsed_rows,
+        "collapsing the directory must hide its child row again"
+    );
+
+    let preview = wait_for(&mut cx, "#sftp-preview-1")
+        .await
+        .expect("a file row must offer a preview button");
+    cx.simulate_click(
+        preview.origin + (preview.size / 2.).into(),
+        Modifiers::default(),
+    );
+    assert!(
+        cx.update(|window, cx| window.has_active_dialog(cx)),
+        "previewing a file must open a dialog"
+    );
+    let editor = wait_for(&mut cx, "#editor-view")
+        .await
+        .expect("the preview dialog must paint the editor");
+    assert!(
+        f32::from(editor.size.height) > 0.,
+        "the previewed editor must have height"
+    );
+    Ok(())
+}

@@ -15,7 +15,6 @@ use tokio::sync::{Mutex, mpsc};
 use uuid::Uuid;
 
 use crate::{
-    editor::LogHighlighter,
     host::Host,
     settings::Settings,
     ssh::{KeyPrompt, Pty, SftpClient, SshSession},
@@ -24,9 +23,8 @@ use crate::{
 };
 
 use super::{
-    editor_view::EditorView,
     host_dialog::{HostDialog, HostDialogEvent, HostDialogMode},
-    sftp_view::{SftpEvent, SftpView},
+    sftp_view::SftpView,
     sidebar::{SidebarEvent, SidebarView},
     tabs::{AppTab, TabKind, TabStrip, TabsEvent},
     terminal_view::TerminalView,
@@ -39,18 +37,10 @@ struct PendingSftp {
     path: String,
 }
 
-struct PendingFile {
-    host_id: Uuid,
-    host_name: String,
-    client: SftpClient,
-    path: String,
-}
-
 #[derive(Clone)]
 enum TabRequest {
     Terminal,
     Sftp(String),
-    File(String),
 }
 
 pub struct WorkspaceView {
@@ -67,7 +57,6 @@ pub struct WorkspaceView {
     pending_prompt: Vec<(u64, KeyPrompt)>,
     next_prompt_id: u64,
     pending_sftp: Vec<PendingSftp>,
-    pending_file: Vec<PendingFile>,
     disconnected: Vec<Uuid>,
     /// Notices raised where no `Window` is available (async tasks). They are
     /// flushed as toasts at the top of `render`.
@@ -104,7 +93,6 @@ impl WorkspaceView {
             pending_prompt: Vec::new(),
             next_prompt_id: 0,
             pending_sftp: Vec::new(),
-            pending_file: Vec::new(),
             disconnected: Vec::new(),
             pending_notices: Vec::new(),
         };
@@ -269,9 +257,7 @@ impl WorkspaceView {
                 kind: match &tab.kind {
                     TabKind::Terminal(view) => TabKind::Terminal(view.clone()),
                     TabKind::Sftp(view) => TabKind::Sftp(view.clone()),
-                    TabKind::File(view) => TabKind::File(view.clone()),
                 },
-                file_path: tab.file_path.clone(),
             })
             .collect();
         self.tab_strip
@@ -373,7 +359,6 @@ impl WorkspaceView {
                     host_id: host.id,
                     title: format!("{} — terminal", host.name),
                     kind: TabKind::Terminal(view),
-                    file_path: None,
                 });
                 this.requests.push(TabRequest::Terminal);
                 this.active = Some(this.tabs.len() - 1);
@@ -416,7 +401,6 @@ impl WorkspaceView {
                     host_id: id,
                     title: format!("{name} — terminal"),
                     kind: TabKind::Terminal(view),
-                    file_path: None,
                 });
                 this.requests.push(TabRequest::Terminal);
                 this.active = Some(this.tabs.len() - 1);
@@ -458,14 +442,12 @@ impl WorkspaceView {
             self.requests.remove(index);
         }
         self.pending_sftp.retain(|pending| pending.host_id != host_id);
-        self.pending_file.retain(|pending| pending.host_id != host_id);
         self.active = None;
         self.disconnected.retain(|id| *id != host_id);
         for spec in specs {
             match spec {
                 TabRequest::Terminal => self.open_host_terminal(host.clone(), cx),
                 TabRequest::Sftp(path) => self.open_host_sftp_at(host.clone(), path, cx),
-                TabRequest::File(path) => self.open_file_at(host.id, path, cx),
             }
         }
         self.sync_tabs(cx);
@@ -520,114 +502,12 @@ impl WorkspaceView {
     ) {
         let PendingSftp { host_id, host_name, client, path } = pending;
         let view = cx.new(|cx| SftpView::new(client, path.clone(), window, cx));
-        cx.subscribe_in(&view, window, move |this, _, event: &SftpEvent, _, cx| {
-            match event {
-                SftpEvent::OpenFile(path) => this.open_file_at(host_id, path.clone(), cx),
-            }
-        })
-        .detach();
         self.tabs.push(AppTab {
             host_id,
             title: format!("{host_name} — SFTP"),
             kind: TabKind::Sftp(view),
-            file_path: None,
         });
         self.requests.push(TabRequest::Sftp(path));
-        self.active = Some(self.tabs.len() - 1);
-        self.sync_tabs(cx);
-    }
-
-    fn open_file_at(&mut self, host_id: Uuid, path: String, cx: &mut Context<Self>) {
-        // Opening the same remote file twice should focus the existing tab.
-        if let Some(index) = self.focus_file_tab(host_id, &path) {
-            self.active = Some(index);
-            self.sync_tabs(cx);
-            return;
-        }
-
-        let Some(host) = self.vault.hosts().iter().find(|h| h.id == host_id).cloned() else {
-            return;
-        };
-        let name = host.name.clone();
-        let sessions = self.sessions.clone();
-        let notice = self.notice_tx.clone();
-        cx.spawn(async move |this, cx| {
-            let session = match Self::connect_session_static(&host, sessions, notice).await {
-                Ok(session) => session,
-                Err(err) => {
-                    let _ = this.update(cx, |this, cx| {
-                        this.mark_disconnected(host_id);
-                        this.notify_error(format!("{name}: {err}"), cx);
-                    });
-                    return;
-                }
-            };
-            let client = match SftpClient::open(session.handle.clone()).await {
-                Ok(client) => client,
-                Err(err) => {
-                    let _ = this.update(cx, |this, cx| {
-                        this.mark_disconnected(host_id);
-                        this.notify_error(format!("{name}: {err}"), cx);
-                    });
-                    return;
-                }
-            };
-            let _ = this.update(cx, |this, cx| {
-                this.sessions.insert(host_id, session);
-                this.disconnected.retain(|id| *id != host_id);
-                this.pending_file.push(PendingFile {
-                    host_id,
-                    host_name: name,
-                    client,
-                    path,
-                });
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
-    fn focus_file_tab(&self, host_id: Uuid, path: &str) -> Option<usize> {
-        self.tabs
-            .iter()
-            .position(|tab| tab.host_id == host_id && tab.file_path.as_deref() == Some(path))
-    }
-
-    fn install_file(
-        &mut self,
-        pending: PendingFile,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let PendingFile { host_id, host_name, client, path } = pending;
-        // A concurrent open may have installed this file already.
-        if let Some(index) = self.focus_file_tab(host_id, &path) {
-            self.active = Some(index);
-            self.sync_tabs(cx);
-            return;
-        }
-        let view = cx.new(|cx| {
-            EditorView::new(
-                client,
-                path.clone(),
-                Arc::new(LogHighlighter::new()),
-                window,
-                cx,
-            )
-        });
-        let name = path
-            .rsplit('/')
-            .next()
-            .filter(|name| !name.is_empty())
-            .map(str::to_string)
-            .unwrap_or(host_name);
-        self.tabs.push(AppTab {
-            host_id,
-            title: name,
-            kind: TabKind::File(view),
-            file_path: Some(path.clone()),
-        });
-        self.requests.push(TabRequest::File(path));
         self.active = Some(self.tabs.len() - 1);
         self.sync_tabs(cx);
     }
@@ -669,14 +549,6 @@ impl Render for WorkspaceView {
                 }
             });
         }
-        if !self.pending_file.is_empty() {
-            let pending = std::mem::take(&mut self.pending_file);
-            cx.defer_in(window, move |this, window, cx| {
-                for pending in pending {
-                    this.install_file(pending, window, cx);
-                }
-            });
-        }
         if !self.pending_notices.is_empty() {
             let notices = std::mem::take(&mut self.pending_notices);
             cx.defer_in(window, move |_, window, cx| {
@@ -688,7 +560,6 @@ impl Render for WorkspaceView {
         let content = self.tabs.get(self.active.unwrap_or(0)).map(|tab| match &tab.kind {
             TabKind::Terminal(view) => div().size_full().child(view.clone()),
             TabKind::Sftp(view) => div().size_full().child(view.clone()),
-            TabKind::File(view) => div().size_full().child(view.clone()),
         });
 
         let mut root = v_flex()

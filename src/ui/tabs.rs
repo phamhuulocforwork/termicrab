@@ -7,23 +7,18 @@ use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::IconName;
 use uuid::Uuid;
 
-use super::editor_view::EditorView;
 use super::sftp_view::SftpView;
 use super::terminal_view::TerminalView;
 
 pub enum TabKind {
     Terminal(Entity<TerminalView>),
     Sftp(Entity<SftpView>),
-    File(Entity<EditorView>),
 }
 
 pub struct AppTab {
     pub host_id: Uuid,
     pub title: String,
     pub kind: TabKind,
-    /// Remote path for file tabs, so opening the same `(host, path)` focuses
-    /// the existing viewer instead of creating a duplicate.
-    pub file_path: Option<String>,
 }
 
 pub enum TabsEvent {
@@ -69,7 +64,6 @@ impl Render for TabStrip {
             let icon = match &tab.kind {
                 TabKind::Terminal(_) => IconName::SquareTerminal,
                 TabKind::Sftp(_) => IconName::Folder,
-                TabKind::File(_) => IconName::FileText,
             };
             let close = Button::new(("close-tab", i))
                 .icon(IconName::Close)

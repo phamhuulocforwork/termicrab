@@ -1,26 +1,30 @@
-//! Integrated SFTP file browser.
+//! Integrated SFTP file browser: a lazily expanded directory tree whose files
+//! open in a preview dialog instead of a tab.
 
-use std::sync::{
-    Arc,
-    atomic::{AtomicU64, Ordering},
+use std::{
+    collections::{HashMap, HashSet},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 use gpui_kit::gpui::prelude::*;
-use gpui_kit::gpui::{Context, Entity, EventEmitter, MouseButton, MouseDownEvent, Render, Window, div, px};
+use gpui_kit::gpui::{
+    Context, Entity, MouseButton, MouseDownEvent, Render, SharedString, Window, div, px,
+};
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::progress::Progress;
 use gpui_kit::component::WindowExt as _;
-use gpui_kit::component::{ActiveTheme, IconName, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme, Icon, IconName, h_flex, v_flex};
 use tokio_util::sync::CancellationToken;
 
+use crate::editor::LogHighlighter;
 use crate::ssh::sftp::TransferProgress;
 use crate::ssh::{FileMeta, SftpClient, join_remote};
-
-pub enum SftpEvent {
-    OpenFile(String),
-}
+use crate::ui::editor_view::EditorView;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SortKey {
@@ -59,6 +63,61 @@ fn sort_entries(entries: &mut [FileMeta], order: SortOrder) {
     });
 }
 
+/// One visible line of the tree: an entry plus how deep it sits under the root.
+#[derive(Clone)]
+struct TreeRow {
+    entry: FileMeta,
+    depth: usize,
+    expanded: bool,
+}
+
+/// Walks the cached listings depth-first, skipping the children of collapsed
+/// directories. Sorting is applied per level, so a nested directory keeps its
+/// own order instead of inheriting the parent's.
+fn flatten_tree(
+    children: &HashMap<String, Vec<FileMeta>>,
+    expanded: &HashSet<String>,
+    root: &str,
+    hidden: bool,
+    sort: SortOrder,
+) -> Vec<TreeRow> {
+    let mut rows = Vec::new();
+    push_level(root, 0, children, expanded, hidden, sort, &mut rows);
+    rows
+}
+
+fn push_level(
+    dir: &str,
+    depth: usize,
+    children: &HashMap<String, Vec<FileMeta>>,
+    expanded: &HashSet<String>,
+    hidden: bool,
+    sort: SortOrder,
+    rows: &mut Vec<TreeRow>,
+) {
+    let Some(entries) = children.get(dir) else {
+        return;
+    };
+    let mut entries: Vec<FileMeta> = entries
+        .iter()
+        .filter(|entry| hidden || !entry.name.starts_with('.'))
+        .cloned()
+        .collect();
+    sort_entries(&mut entries, sort);
+    for entry in entries {
+        let is_expanded = entry.is_dir && expanded.contains(&entry.path);
+        let path = entry.path.clone();
+        rows.push(TreeRow {
+            entry,
+            depth,
+            expanded: is_expanded,
+        });
+        if is_expanded {
+            push_level(&path, depth + 1, children, expanded, hidden, sort, rows);
+        }
+    }
+}
+
 fn parent_of(path: &str) -> String {
     match path.rfind('/') {
         Some(0) => "/".to_string(),
@@ -89,10 +148,16 @@ struct TransferState {
 
 pub struct SftpView {
     client: SftpClient,
+    /// Root of the tree, and the directory the path bar shows.
     path: String,
     path_input: Entity<InputState>,
     name_input: Entity<InputState>,
-    entries: Vec<FileMeta>,
+    /// Listing per directory; a directory is fetched the first time it opens, so
+    /// a deep tree costs one request per visited level.
+    children: HashMap<String, Vec<FileMeta>>,
+    expanded: HashSet<String>,
+    /// Directory that uploads and new folders go into; falls back to the root.
+    selected_dir: Option<String>,
     hidden: bool,
     pending_notices: Vec<Notification>,
     transfer: Option<TransferState>,
@@ -121,7 +186,9 @@ impl SftpView {
             path: start_path.clone(),
             path_input,
             name_input,
-            entries: Vec::new(),
+            children: HashMap::new(),
+            expanded: HashSet::new(),
+            selected_dir: None,
             hidden: false,
             pending_notices: Vec::new(),
             transfer: None,
@@ -178,36 +245,40 @@ impl SftpView {
                 ascending: true,
             };
         }
-        sort_entries(&mut self.entries, self.sort);
         cx.notify();
     }
 
+    /// Re-root the tree. Cached listings, open folders and the selected
+    /// directory all belong to the old root, so they are dropped.
     fn load(&mut self, path: String, window: &mut Window, cx: &mut Context<Self>) {
         self.path_input
             .update(cx, |input, cx| input.set_value(&path, window, cx));
-        self.load_task(path, cx);
+        self.path = path.clone();
+        self.children.clear();
+        self.expanded.clear();
+        self.selected_dir = None;
+        self.spawn_list(path, cx);
     }
 
-    fn load_task(&mut self, path: String, cx: &mut Context<Self>) {
+    /// Fetch one directory and cache it.
+    fn spawn_list(&mut self, path: String, cx: &mut Context<Self>) {
         let client = self.client.clone();
-        let load_path = path.clone();
+        let list_path = path.clone();
         cx.spawn(async move |this, cx| {
-            let result = tokio::spawn(async move { client.list_dir(&load_path).await }).await;
+            let result = tokio::spawn(async move { client.list_dir(&list_path).await }).await;
             let _ = this.update(cx, |this, cx| {
                 match result {
                     Ok(Ok(entries)) => {
                         log::debug!("sftp view {path:?}: {} entries loaded", entries.len());
-                        this.path = path;
-                        this.entries = entries;
-                        sort_entries(&mut this.entries, this.sort);
+                        this.children.insert(path, entries);
                     }
                     Ok(Err(err)) => {
                         log::debug!("sftp view {path:?}: list failed: {err}");
-                        this.notify_error(err.to_string(), cx)
+                        this.notify_error(err.to_string(), cx);
                     }
                     Err(err) => {
                         log::debug!("sftp view {path:?}: list task failed: {err}");
-                        this.notify_error(err.to_string(), cx)
+                        this.notify_error(err.to_string(), cx);
                     }
                 }
                 cx.notify();
@@ -216,12 +287,62 @@ impl SftpView {
         .detach();
     }
 
+    /// Re-fetch the root and every open directory, keeping the tree's shape.
+    fn reload(&mut self, cx: &mut Context<Self>) {
+        let mut paths = vec![self.path.clone()];
+        paths.extend(self.expanded.iter().cloned());
+        self.children.clear();
+        for path in paths {
+            self.spawn_list(path, cx);
+        }
+        cx.notify();
+    }
+
+    fn toggle_dir(&mut self, path: String, cx: &mut Context<Self>) {
+        if !self.expanded.remove(&path) {
+            self.expanded.insert(path.clone());
+            if !self.children.contains_key(&path) {
+                self.spawn_list(path, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    /// Where uploads and new folders land when the tree has a selection.
+    fn target_dir(&self) -> String {
+        self.selected_dir.clone().unwrap_or_else(|| self.path.clone())
+    }
+
     fn open(&mut self, entry: &FileMeta, window: &mut Window, cx: &mut Context<Self>) {
         if entry.is_dir {
-            self.load(entry.path.clone(), window, cx);
+            self.selected_dir = Some(entry.path.clone());
+            self.toggle_dir(entry.path.clone(), cx);
         } else {
-            cx.emit(SftpEvent::OpenFile(entry.path.clone()));
+            self.preview(entry, window, cx);
         }
+    }
+
+    /// Files open in a dialog, so the browser keeps its place and the tree stays
+    /// visible behind the preview.
+    fn preview(&mut self, entry: &FileMeta, window: &mut Window, cx: &mut Context<Self>) {
+        let editor = cx.new(|cx| {
+            EditorView::new(
+                self.client.clone(),
+                entry.path.clone(),
+                Arc::new(LogHighlighter::new()),
+                window,
+                cx,
+            )
+        });
+        let title = SharedString::from(entry.name.clone());
+        window.open_dialog(cx, move |dialog, _, _| {
+            let editor = editor.clone();
+            dialog
+                .title(title.clone())
+                .w(px(900.))
+                .h(px(600.))
+                .content(move |content, _, _| content.child(editor.clone()))
+        });
     }
 
     fn watch_progress(&self, cx: &mut Context<Self>) {
@@ -281,8 +402,6 @@ impl SftpView {
                 if let Err(err) = result {
                     this.notify_error(err.to_string(), cx);
                 }
-                let path = this.path.clone();
-                this.load_task(path, cx);
                 cx.notify();
             });
         })
@@ -291,7 +410,7 @@ impl SftpView {
 
     fn upload(&mut self, cx: &mut Context<Self>) {
         let client = self.client.clone();
-        let dir = self.path.clone();
+        let dir = self.target_dir();
         cx.spawn(async move |this, cx| {
             let picked = rfd::AsyncFileDialog::new().pick_file().await;
             let Some(local) = picked else { return };
@@ -314,9 +433,7 @@ impl SftpView {
                 if let Err(err) = result {
                     this.notify_error(err.to_string(), cx);
                 }
-                let path = this.path.clone();
-                this.load_task(path, cx);
-                cx.notify();
+                this.reload(cx);
             });
         })
         .detach();
@@ -330,9 +447,7 @@ impl SftpView {
                 if let Err(err) = result {
                     this.notify_error(err.to_string(), cx);
                 }
-                let path = this.path.clone();
-                this.load_task(path, cx);
-                cx.notify();
+                this.reload(cx);
             });
         })
         .detach();
@@ -355,8 +470,6 @@ impl FileOp {
     }
 }
 
-impl EventEmitter<SftpEvent> for SftpView {}
-
 impl Render for SftpView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl gpui_kit::gpui::IntoElement {
         if !self.pending_notices.is_empty() {
@@ -368,16 +481,15 @@ impl Render for SftpView {
             });
         }
         let transfer = self.transfer.clone();
-        let this = cx.entity();
-        let entries: Vec<FileMeta> = self
-            .entries
-            .iter()
-            .filter(|e| self.hidden || !e.name.starts_with('.'))
-            .cloned()
-            .collect();
+        let entity = cx.entity();
+        let rows = flatten_tree(&self.children, &self.expanded, &self.path, self.hidden, self.sort);
         let hidden = self.hidden;
-        let only_hidden = entries.is_empty() && !self.entries.is_empty();
-        let empty_note = entries.is_empty().then(|| {
+        let only_hidden = rows.is_empty()
+            && self
+                .children
+                .get(&self.path)
+                .is_some_and(|entries| !entries.is_empty());
+        let empty_note = rows.is_empty().then(|| {
             div()
                 .w_full()
                 .py(px(16.))
@@ -391,6 +503,7 @@ impl Render for SftpView {
                 })
         });
 
+        let selected_dir = self.selected_dir.clone();
         let list = v_flex()
             .id("sftp-list")
             .debug_selector(|| "#sftp-list".to_string())
@@ -398,118 +511,176 @@ impl Render for SftpView {
             .overflow_hidden()
             .children(empty_note)
             .child(
-            gpui_kit::gpui::uniform_list("sftp-entries", entries.len(), move |range, window, app| {
-                let muted = app.theme().muted_foreground;
-                let accent = app.theme().accent;
-                let border = app.theme().border;
-                let list_hover = app.theme().list_hover;
-                range
-                    .map(|ix| {
-                        let entry = entries[ix].clone();
-                        let row = h_flex()
-                            .id(("sftp-entry", ix))
-                            .debug_selector(move || format!("#sftp-entry-{ix}"))
-                            .items_center()
-                            .gap(px(8.))
-                            .py(px(4.))
-                            .border_b_1()
-                            .border_color(border)
-                            .hover(|style| style.bg(list_hover))
-                            .cursor_pointer()
-                            .on_mouse_down(MouseButton::Left, window.listener_for(&this, {
-                                let entry = entry.clone();
-                                move |this: &mut SftpView, event: &MouseDownEvent, window, cx| {
-                                    if event.click_count >= 2 {
-                                        let entry = entry.clone();
-                                        this.open(&entry, window, cx);
+                gpui_kit::gpui::uniform_list("sftp-entries", rows.len(), move |range, window, app| {
+                    let muted = app.theme().muted_foreground;
+                    let accent = app.theme().accent;
+                    let border = app.theme().border;
+                    let list_hover = app.theme().list_hover;
+                    let list_active = app.theme().list_active;
+                    range
+                        .map(|ix| {
+                            let TreeRow { entry, depth, expanded } = rows[ix].clone();
+                            let is_selected = entry.is_dir
+                                && selected_dir.as_deref() == Some(entry.path.as_str());
+                            h_flex()
+                                .id(("sftp-entry", ix))
+                                .debug_selector(move || format!("#sftp-entry-{ix}"))
+                                .w_full()
+                                .items_center()
+                                .gap(px(8.))
+                                .py(px(4.))
+                                .border_b_1()
+                                .border_color(border)
+                                .when(is_selected, |this| this.bg(list_active))
+                                .hover(|style| style.bg(list_hover))
+                                .cursor_pointer()
+                                .on_mouse_down(MouseButton::Left, window.listener_for(&entity, {
+                                    let entry = entry.clone();
+                                    move |this: &mut SftpView, event: &MouseDownEvent, window, cx| {
+                                        if event.click_count >= 2 {
+                                            let entry = entry.clone();
+                                            this.open(&entry, window, cx);
+                                        } else if entry.is_dir {
+                                            this.selected_dir = Some(entry.path.clone());
+                                            cx.notify();
+                                        }
                                     }
-                                }
-                            }))
-                            .child(
-                                div()
-                                    .w(px(32.))
-                                    .text_xs()
-                                    .text_color(if entry.is_dir { accent } else { muted })
-                                    .child(if entry.is_dir { "DIR" } else { "·" }),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .text_sm()
-                                    .child(entry.name.clone()),
-                            )
-                            .child(
-                                div()
-                                    .w(px(88.))
-                                    .text_right()
-                                    .text_xs()
-                                    .text_color(muted)
-                                    .child(format_size(entry.len)),
-                            )
-                            .child(
-                                h_flex()
-                                    .w(px(120.))
-                                    .gap(px(4.))
-                                    .child(
-                                        Button::new(("sftp-download", ix))
-                                            .icon(gpui_kit::assets::IconName::Download)
-                                            .tooltip("Tải xuống")
-                                            .ghost().cursor_pointer()
-                                            .compact()
-                                            .on_click(window.listener_for(&this, {
-                                                let entry = entry.clone();
-                                                move |this: &mut SftpView, _, _window, cx| {
-                                                    this.download(entry.clone(), cx);
-                                                }
-                                            })),
-                                    )
-                                    .when(!entry.is_dir, |actions| {
-                                        actions
-                                            .child(
-                                                Button::new(("sftp-rename", ix))
-                                                    .icon(gpui_kit::assets::IconName::SquarePen)
-                                                    .tooltip("Đổi tên")
-                                                    .ghost().cursor_pointer()
-                                                    .compact()
-                                                    .on_click(window.listener_for(&this, {
-                                                        let entry = entry.clone();
+                                }))
+                                .child(
+                                    div()
+                                        .w(px(32.))
+                                        .text_xs()
+                                        .text_color(if entry.is_dir { accent } else { muted })
+                                        .child(if entry.is_dir { "DIR" } else { "·" }),
+                                )
+                                .child(
+                                    h_flex()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .items_center()
+                                        .gap(px(4.))
+                                        .child(div().w(px(16. * depth as f32)))
+                                        .when(entry.is_dir, |this| {
+                                            this.child(
+                                                div()
+                                                    .id(("sftp-toggle", ix))
+                                                    .debug_selector(move || format!("#sftp-toggle-{ix}"))
+                                                    .flex()
+                                                    .items_center()
+                                                    .text_color(muted)
+                                                    .cursor_pointer()
+                                                    .child(Icon::new(if expanded {
+                                                        IconName::ChevronDown
+                                                    } else {
+                                                        IconName::ChevronRight
+                                                    }))
+                                                    .on_click(window.listener_for(&entity, {
+                                                        let path = entry.path.clone();
                                                         move |this: &mut SftpView, _, _, cx| {
-                                                            let name = this.name_input.read(cx).value().trim().to_string();
-                                                            if name.is_empty() {
-                                                                this.notify_error("Nhập tên mới", cx);
-                                                                return;
+                                                            cx.stop_propagation();
+                                                            this.toggle_dir(path.clone(), cx);
+                                                        }
+                                                    })),
+                                            )
+                                        })
+                                        .when(!entry.is_dir, |this| this.child(div().w(px(16.))))
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .truncate()
+                                                .text_sm()
+                                                .child(entry.name.clone()),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .id(("sftp-size", ix))
+                                        .debug_selector(move || format!("#sftp-size-{ix}"))
+                                        .w(px(88.))
+                                        .text_right()
+                                        .text_xs()
+                                        .text_color(muted)
+                                        .child(format_size(entry.len)),
+                                )
+                                .child(
+                                    h_flex()
+                                        .w(px(152.))
+                                        .gap(px(4.))
+                                        .child(
+                                            Button::new(("sftp-download", ix))
+                                                .icon(gpui_kit::assets::IconName::Download)
+                                                .tooltip("Tải xuống")
+                                                .ghost().cursor_pointer()
+                                                .compact()
+                                                .on_click(window.listener_for(&entity, {
+                                                    let entry = entry.clone();
+                                                    move |this: &mut SftpView, _, _window, cx| {
+                                                        this.download(entry.clone(), cx);
+                                                    }
+                                                })),
+                                        )
+                                        .when(!entry.is_dir, |actions| {
+                                            actions
+                                                .child(
+                                                    div()
+                                                        .debug_selector(move || format!("#sftp-preview-{ix}"))
+                                                        .child(
+                                                            Button::new(("sftp-preview", ix))
+                                                                .icon(IconName::Eye)
+                                                                .tooltip("Xem nội dung")
+                                                                .ghost().cursor_pointer()
+                                                                .compact()
+                                                                .on_click(window.listener_for(&entity, {
+                                                                    let entry = entry.clone();
+                                                                    move |this: &mut SftpView, _, window, cx| {
+                                                                        this.preview(&entry, window, cx);
+                                                                    }
+                                                                })),
+                                                        ),
+                                                )
+                                                .child(
+                                                    Button::new(("sftp-rename", ix))
+                                                        .icon(gpui_kit::assets::IconName::SquarePen)
+                                                        .tooltip("Đổi tên")
+                                                        .ghost().cursor_pointer()
+                                                        .compact()
+                                                        .on_click(window.listener_for(&entity, {
+                                                            let entry = entry.clone();
+                                                            move |this: &mut SftpView, _, _, cx| {
+                                                                let name = this.name_input.read(cx).value().trim().to_string();
+                                                                if name.is_empty() {
+                                                                    this.notify_error("Nhập tên mới", cx);
+                                                                    return;
+                                                                }
+                                                                let from = entry.path.clone();
+                                                                let to = join_remote(&parent_of(&from), &name);
+                                                                this.mutate(FileOp::Rename { from, to }, cx);
                                                             }
-                                                            let from = entry.path.clone();
-                                                            let to = join_remote(&parent_of(&from), &name);
-                                                            this.mutate(FileOp::Rename { from, to }, cx);
-                                                        }
-                                                    })),
-                                            )
-                                            .child(
-                                                Button::new(("sftp-delete", ix))
-                                                    .icon(gpui_kit::assets::IconName::Trash)
-                                                    .tooltip("Xoá")
-                                                    .ghost().cursor_pointer()
-                                                    .compact()
-                                                    .on_click(window.listener_for(&this, {
-                                                        let entry = entry.clone();
-                                                        move |this: &mut SftpView, _, window, cx| {
-                                                            this.confirm_delete_entry(entry.clone(), window, cx);
-                                                        }
-                                                    })),
-                                            )
-                                    }),
-                            );
-                        row
-                    })
-                    .collect::<Vec<_>>()
-            })
-            .track_scroll(&self.scroll)
-            .flex_grow_1()
-            .size_full()
-            .with_horizontal_sizing_behavior(gpui_kit::gpui::ListHorizontalSizingBehavior::Unconstrained),
-        );
+                                                        })),
+                                                )
+                                                .child(
+                                                    Button::new(("sftp-delete", ix))
+                                                        .icon(gpui_kit::assets::IconName::Trash)
+                                                        .tooltip("Xoá")
+                                                        .ghost().cursor_pointer()
+                                                        .compact()
+                                                        .on_click(window.listener_for(&entity, {
+                                                            let entry = entry.clone();
+                                                            move |this: &mut SftpView, _, window, cx| {
+                                                                this.confirm_delete_entry(entry.clone(), window, cx);
+                                                            }
+                                                        })),
+                                                )
+                                        }),
+                                )
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .track_scroll(&self.scroll)
+                .flex_grow_1()
+                .size_full(),
+            );
 
         let sort = self.sort;
         let header_hover = cx.theme().list_hover;
@@ -542,6 +713,7 @@ impl Render for SftpView {
             .child(
                 div()
                     .id("sftp-sort-size")
+                    .debug_selector(|| "#sftp-header-size".to_string())
                     .w(px(88.))
                     .text_right()
                     .cursor_pointer()
@@ -549,8 +721,9 @@ impl Render for SftpView {
                     .child(format!("Kích thước{}", sort_arrow(SortKey::Size)))
                     .on_click(cx.listener(|this, _, _, cx| this.toggle_sort(SortKey::Size, cx))),
             )
-            .child(div().w(px(120.)));
+            .child(div().w(px(152.)));
 
+        let target = self.target_dir();
         let mut root = v_flex()
             .id("sftp-view")
             .debug_selector(|| "#sftp-view".to_string())
@@ -613,7 +786,7 @@ impl Render for SftpView {
                     .child(
                         Button::new("sftp-upload")
                             .icon(IconName::ArrowUp)
-                            .tooltip("Tải lên")
+                            .tooltip(format!("Tải lên vào {target}"))
                             .ghost().cursor_pointer()
                             .compact()
                             .on_click(cx.listener(|this, _, _, cx| this.upload(cx))),
@@ -621,7 +794,7 @@ impl Render for SftpView {
                     .child(
                         Button::new("sftp-mkdir")
                             .icon(IconName::Folder)
-                            .tooltip("Tạo thư mục")
+                            .tooltip(format!("Tạo thư mục trong {target}"))
                             .ghost().cursor_pointer()
                             .compact()
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -630,7 +803,7 @@ impl Render for SftpView {
                                     this.notify_error("Nhập tên thư mục", cx);
                                     return;
                                 }
-                                let path = this.path.clone();
+                                let path = this.target_dir();
                                 let target = join_remote(&path, &name);
                                 this.mutate(FileOp::Mkdir(target), cx);
                             })),
@@ -792,5 +965,133 @@ mod tests {
         assert_eq!(parent_of("/a/b"), "/a");
         assert_eq!(parent_of("/"), "/");
         assert_eq!(parent_of("logs"), ".");
+    }
+
+    fn file(name: &str, path: &str, len: u64) -> FileMeta {
+        FileMeta {
+            name: name.into(),
+            path: path.into(),
+            is_dir: false,
+            len,
+            modified: None,
+        }
+    }
+
+    fn dir(name: &str, path: &str) -> FileMeta {
+        FileMeta {
+            name: name.into(),
+            path: path.into(),
+            is_dir: true,
+            len: 0,
+            modified: None,
+        }
+    }
+
+    fn listing(dir: &str, entries: Vec<FileMeta>) -> (String, Vec<FileMeta>) {
+        (dir.to_string(), entries)
+    }
+
+    fn rows_as_strings(rows: &[TreeRow]) -> Vec<String> {
+        rows.iter()
+            .map(|row| format!("{}{}", "  ".repeat(row.depth), row.entry.name))
+            .collect()
+    }
+
+    #[test]
+    fn flatten_tree_lists_a_directory_before_its_children() {
+        let children: HashMap<String, Vec<FileMeta>> = [
+            listing(
+                "/",
+                vec![file("a.txt", "/a.txt", 1), dir("nested", "/nested")],
+            ),
+            listing("/nested", vec![file("inner.txt", "/nested/inner.txt", 2)]),
+        ]
+        .into_iter()
+        .collect();
+        let expanded: HashSet<String> = ["/nested".to_string()].into_iter().collect();
+
+        let rows = flatten_tree(&children, &expanded, "/", false, SortOrder::default());
+
+        assert_eq!(rows_as_strings(&rows), ["nested", "  inner.txt", "a.txt"]);
+        assert!(rows[0].expanded);
+        assert_eq!(rows[1].depth, 1);
+    }
+
+    #[test]
+    fn flatten_tree_skips_collapsed_directories() {
+        let children: HashMap<String, Vec<FileMeta>> = [
+            listing("/", vec![dir("nested", "/nested")]),
+            listing("/nested", vec![file("inner.txt", "/nested/inner.txt", 2)]),
+        ]
+        .into_iter()
+        .collect();
+
+        let rows = flatten_tree(&children, &HashSet::new(), "/", false, SortOrder::default());
+
+        assert_eq!(rows_as_strings(&rows), ["nested"]);
+        assert!(!rows[0].expanded);
+    }
+
+    #[test]
+    fn flatten_tree_hides_dotfiles_at_every_level() {
+        let children: HashMap<String, Vec<FileMeta>> = [
+            listing(
+                "/",
+                vec![dir("nested", "/nested"), file(".bashrc", "/.bashrc", 10)],
+            ),
+            listing("/nested", vec![file(".hidden", "/nested/.hidden", 3)]),
+        ]
+        .into_iter()
+        .collect();
+        let expanded: HashSet<String> = ["/nested".to_string()].into_iter().collect();
+
+        let hidden_rows = flatten_tree(&children, &expanded, "/", true, SortOrder::default());
+        assert_eq!(
+            rows_as_strings(&hidden_rows),
+            ["nested", "  .hidden", ".bashrc"]
+        );
+
+        let shown_rows = flatten_tree(&children, &expanded, "/", false, SortOrder::default());
+        assert_eq!(rows_as_strings(&shown_rows), ["nested"]);
+    }
+
+    #[test]
+    fn flatten_tree_sorts_each_level_on_its_own() {
+        let children: HashMap<String, Vec<FileMeta>> = [
+            listing(
+                "/",
+                vec![
+                    file("small.txt", "/small.txt", 1),
+                    dir("nested", "/nested"),
+                    file("big.txt", "/big.txt", 9),
+                ],
+            ),
+            listing(
+                "/nested",
+                vec![
+                    file("b.txt", "/nested/b.txt", 1),
+                    file("c.txt", "/nested/c.txt", 9),
+                ],
+            ),
+        ]
+        .into_iter()
+        .collect();
+        let expanded: HashSet<String> = ["/nested".to_string()].into_iter().collect();
+
+        let rows = flatten_tree(
+            &children,
+            &expanded,
+            "/",
+            false,
+            SortOrder {
+                key: SortKey::Size,
+                ascending: false,
+            },
+        );
+
+        assert_eq!(
+            rows_as_strings(&rows),
+            ["nested", "  c.txt", "  b.txt", "big.txt", "small.txt"]
+        );
     }
 }

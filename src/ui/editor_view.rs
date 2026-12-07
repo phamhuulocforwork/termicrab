@@ -446,6 +446,7 @@ impl Render for EditorView {
 
         let mut root = v_flex()
             .id("editor-view")
+            .debug_selector(|| "#editor-view".to_string())
             .size_full()
             .gap_2()
             .p(px(16.))
@@ -477,6 +478,7 @@ impl Render for EditorView {
             .child(
                 v_flex()
                     .id("editor-list")
+                    .debug_selector(|| "#editor-list".to_string())
                     .flex_1()
                     .overflow_hidden()
                     .child(
