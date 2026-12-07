@@ -330,8 +330,26 @@ impl Render for SftpView {
             .cloned()
             .collect();
         let hidden = self.hidden;
+        let only_hidden = entries.is_empty() && !self.entries.is_empty();
+        let empty_note = entries.is_empty().then(|| {
+            div()
+                .w_full()
+                .py(px(16.))
+                .text_sm()
+                .text_color(cx.theme().muted_foreground)
+                .child(if only_hidden {
+                    "Thư mục chỉ có file ẩn — bấm nút con mắt để hiện."
+                } else {
+                    "Thư mục trống."
+                })
+        });
 
-        let list = v_flex().id("sftp-list").flex_1().overflow_hidden().child(
+        let list = v_flex()
+            .id("sftp-list")
+            .flex_1()
+            .overflow_hidden()
+            .children(empty_note)
+            .child(
             gpui_kit::gpui::uniform_list("sftp-entries", entries.len(), move |range, window, app| {
                 let muted = app.theme().muted_foreground;
                 let accent = app.theme().accent;
