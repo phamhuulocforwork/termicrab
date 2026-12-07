@@ -9,6 +9,8 @@ use gpui_kit::gpui::{
 };
 use gpui_kit::component::button::Button;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::notification::Notification;
+use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::{ActiveTheme, IconName, h_flex, v_flex};
 use tokio_util::sync::CancellationToken;
 
@@ -83,7 +85,9 @@ pub struct EditorView {
     matches: Vec<SearchMatch>,
     current_match: Option<usize>,
     search_generation: u64,
-    error: Option<String>,
+    /// Errors are queued here (async bodies have no `Window`) and flushed as
+    /// toasts at the top of `render`.
+    pending_notices: Vec<Notification>,
     progress: Option<TransferProgress>,
     load_cancel: Option<CancellationToken>,
     load_generation: u64,
@@ -117,7 +121,7 @@ impl EditorView {
             matches: Vec::new(),
             current_match: None,
             search_generation: 0,
-            error: None,
+            pending_notices: Vec::new(),
             progress: None,
             load_cancel: None,
             load_generation: 0,
@@ -149,6 +153,17 @@ impl EditorView {
             .scroll_to_item(count.saturating_sub(1), ScrollStrategy::Bottom);
     }
 
+    /// Queue an error toast. The id is fixed, so a failing tail poll replaces
+    /// the previous message instead of stacking one toast per second.
+    fn notify_error(&mut self, message: impl Into<String>, cx: &mut Context<Self>) {
+        self.pending_notices.push(
+            Notification::error(message.into())
+                .title("Lỗi editor")
+                .id1::<EditorView>("editor-error"),
+        );
+        cx.notify();
+    }
+
     fn load(&mut self, path: String, cx: &mut Context<Self>) {
         if let Some(token) = self.load_cancel.take() {
             token.cancel();
@@ -159,7 +174,6 @@ impl EditorView {
         self.load_cancel = Some(cancel.clone());
         self.progress = Some(TransferProgress { done: 0, total: 0 });
         self.loaded = false;
-        self.error = None;
 
         let client = self.client.clone();
         let (progress_tx, mut progress_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -201,12 +215,11 @@ impl EditorView {
                         let mut document = document;
                         document.follow = this.follow;
                         this.document = Arc::new(document);
-                        this.error = None;
                         this.context = HighlightContext::default();
                         this.loaded = true;
                     }
-                    Ok(Err(error)) => this.error = Some(error.to_string()),
-                    Err(error) => this.error = Some(error.to_string()),
+                    Ok(Err(error)) => this.notify_error(error.to_string(), cx),
+                    Err(error) => this.notify_error(error.to_string(), cx),
                 }
                 cx.notify();
             });
@@ -282,12 +295,10 @@ impl EditorView {
                             cx.notify();
                         }
                         Ok(Err(error)) => {
-                            this.error = Some(error.to_string());
-                            cx.notify();
+                            this.notify_error(error.to_string(), cx);
                         }
                         Err(error) => {
-                            this.error = Some(error.to_string());
-                            cx.notify();
+                            this.notify_error(error.to_string(), cx);
                         }
                     }
                 });
@@ -305,7 +316,6 @@ impl EditorView {
         if query.trim().is_empty() {
             self.matches.clear();
             self.current_match = None;
-            self.error = None;
             cx.notify();
             return;
         }
@@ -327,17 +337,16 @@ impl EditorView {
                             this.scroll.scroll_to_item(hit.line, ScrollStrategy::Center);
                         }
                         this.matches = matches;
-                        this.error = None;
                     }
                     Ok(Err(error)) => {
                         this.matches.clear();
                         this.current_match = None;
-                        this.error = Some(error);
+                        this.notify_error(error, cx);
                     }
                     Err(error) => {
                         this.matches.clear();
                         this.current_match = None;
-                        this.error = Some(error.to_string());
+                        this.notify_error(error.to_string(), cx);
                     }
                 }
                 cx.notify();
@@ -376,6 +385,14 @@ impl EventEmitter<()> for EditorView {}
 
 impl Render for EditorView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl gpui_kit::gpui::IntoElement {
+        if !self.pending_notices.is_empty() {
+            let notices = std::mem::take(&mut self.pending_notices);
+            cx.defer_in(window, move |_, window, cx| {
+                for notice in notices {
+                    window.push_notification(notice, cx);
+                }
+            });
+        }
         let rows = (f32::from(window.viewport_size().height) / f32::from(window.line_height()))
             .max(1.) as usize
             + 2;
@@ -410,7 +427,6 @@ impl Render for EditorView {
             lines.push(self.highlight_line(ix, &match_spans));
         }
 
-        let error = self.error.clone();
         let progress = self.progress;
         let cancel = self.load_cancel.clone();
         let path = self.document.path.clone();
@@ -510,16 +526,6 @@ impl Render for EditorView {
                     ),
             );
 
-        if let Some(error) = error {
-            root = root.child(
-                div()
-                    .px(px(12.))
-                    .py(px(8.))
-                    .bg(cx.theme().danger)
-                    .text_color(cx.theme().danger_foreground)
-                    .child(error),
-            );
-        }
         if let Some(progress) = progress {
             let mut row = h_flex()
                 .gap_2()

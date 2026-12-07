@@ -7,7 +7,8 @@ use std::{
 
 use gpui_kit::gpui::prelude::*;
 use gpui_kit::gpui::{Context, Entity, Render, Window, div, px};
-use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants};
+use gpui_kit::component::notification::Notification;
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::{ActiveTheme, IconName, Theme, ThemeMode, h_flex, v_flex};
 use tokio::sync::{Mutex, mpsc};
@@ -67,10 +68,10 @@ pub struct WorkspaceView {
     next_prompt_id: u64,
     pending_sftp: Vec<PendingSftp>,
     pending_file: Vec<PendingFile>,
-    error: Option<String>,
     disconnected: Vec<Uuid>,
-    /// A host deletion waits for a second, explicit confirmation click.
-    confirm_delete: Option<Uuid>,
+    /// Notices raised where no `Window` is available (async tasks). They are
+    /// flushed as toasts at the top of `render`.
+    pending_notices: Vec<Notification>,
 }
 
 impl WorkspaceView {
@@ -104,24 +105,17 @@ impl WorkspaceView {
             next_prompt_id: 0,
             pending_sftp: Vec::new(),
             pending_file: Vec::new(),
-            error: None,
             disconnected: Vec::new(),
-            confirm_delete: None,
+            pending_notices: Vec::new(),
         };
         this.refresh_hosts(cx);
         this.watch_connections(cx);
 
         cx.subscribe_in(&this.sidebar, window, |this, _, event, window, cx| {
-            // Any new sidebar action retires a pending deletion confirmation.
-            this.confirm_delete = None;
-            this.error = None;
             match event {
                 SidebarEvent::Add => this.open_add_dialog(window, cx),
                 SidebarEvent::Edit(host) => this.open_edit_dialog(host.clone(), window, cx),
-                SidebarEvent::Delete(host) => {
-                    this.confirm_delete = Some(host.id);
-                    cx.notify();
-                }
+                SidebarEvent::Delete(host) => this.confirm_delete_host(host.clone(), window, cx),
                 SidebarEvent::OpenTerminal(host) => this.open_host_terminal(host.clone(), cx),
                 SidebarEvent::OpenSftp(host) => this.open_host_sftp(host.clone(), cx),
             }
@@ -159,8 +153,38 @@ impl WorkspaceView {
         self.sidebar.update(cx, |sidebar, cx| sidebar.set_hosts(hosts, cx));
     }
 
-    /// Poll the live sessions so a dropped SSH connection actually surfaces the
-    /// banner + Reconnect button instead of going unnoticed.
+    /// Queue an error toast. Async task bodies have no `Window`, so the notice
+    /// is held until `render` can flush it.
+    fn notify_error(&mut self, message: impl Into<String>, cx: &mut Context<Self>) {
+        self.pending_notices
+            .push(Notification::error(message.into()).title("Lỗi"));
+        cx.notify();
+    }
+
+    /// Deleting a host is destructive and irreversible, so it goes through a
+    /// modal confirmation instead of a one-click action.
+    fn confirm_delete_host(&mut self, host: Host, window: &mut Window, cx: &mut Context<Self>) {
+        let host_id = host.id;
+        let name = host.name.clone();
+        let this = cx.entity().downgrade();
+        window.open_alert_dialog(cx, move |alert, _, _| {
+            let this = this.clone();
+            alert
+                .title("Xoá host?")
+                .description(format!("{name}: toàn bộ cấu hình sẽ mất."))
+                .ok_text("Xoá")
+                .ok_variant(ButtonVariant::Danger)
+                .cancel_text("Huỷ")
+                .on_ok(move |_, _, cx| {
+                    this.update(cx, |this, cx| this.delete_host(host_id, cx))
+                        .ok();
+                    true
+                })
+        });
+    }
+
+    /// Poll the live sessions so a dropped SSH connection actually surfaces a
+    /// toast with a reconnect action instead of going unnoticed.
     fn watch_connections(&self, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| loop {
             tokio::time::sleep(std::time::Duration::from_secs(2)).await;
@@ -172,6 +196,38 @@ impl WorkspaceView {
                     }
                 }
                 if !newly_closed.is_empty() {
+                    for host_id in &newly_closed {
+                        let name = this
+                            .vault
+                            .hosts()
+                            .iter()
+                            .find(|host| host.id == *host_id)
+                            .map(|host| host.name.clone())
+                            .unwrap_or_else(|| host_id.to_string());
+                        let id = *host_id;
+                        let this_handle = cx.entity().downgrade();
+                        this.pending_notices.push(
+                            Notification::warning(format!("{name}: kết nối mất"))
+                                .title("Mất kết nối")
+                                // One toast per host: re-connecting and losing
+                                // the link again replaces it instead of
+                                // stacking duplicates.
+                                .id1::<WorkspaceView>(format!("disconnect-{id}"))
+                                .action(move |_, _, _| {
+                                    let this_handle = this_handle.clone();
+                                    Button::new(format!("reconnect-{id}"))
+                                        .label("Kết nối lại")
+                                        .warning().cursor_pointer()
+                                        .on_click(move |_, _, cx| {
+                                            this_handle
+                                                .update(cx, |this, cx| {
+                                                    this.reconnect_host(id, cx)
+                                                })
+                                                .ok();
+                                        })
+                                }),
+                        );
+                    }
                     this.disconnected.extend(newly_closed);
                     cx.notify();
                 }
@@ -189,17 +245,16 @@ impl WorkspaceView {
         }
     }
 
-    /// Only the explicit confirmation button removes a host. The sidebar's
-    /// "Xoá" click merely arms the confirmation banner.
+    /// Only the dialog's confirm button removes a host.
     fn delete_host(&mut self, host_id: Uuid, cx: &mut Context<Self>) {
         if let Err(err) = self.vault.remove_host(host_id) {
-            self.error = Some(format!(
-                "Không xoá được host: {err}. Kiểm tra quyền ghi vào vault rồi thử lại."
-            ));
+            self.notify_error(
+                format!("Không xoá được host: {err}. Kiểm tra quyền ghi vào vault rồi thử lại."),
+                cx,
+            );
         }
         self.sessions.remove(&host_id);
         self.disconnected.retain(|id| *id != host_id);
-        self.confirm_delete = None;
         self.refresh_hosts(cx);
         cx.notify();
     }
@@ -242,8 +297,6 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.error = None;
-        self.confirm_delete = None;
         let dialog_handle = dialog.clone();
         cx.subscribe_in(&dialog, window, move |this, _, event, window, cx| match event {
             HostDialogEvent::Save(host) => {
@@ -284,7 +337,6 @@ impl WorkspaceView {
     }
 
     pub fn open_host_terminal(&mut self, host: Host, cx: &mut Context<Self>) {
-        self.error = None;
         let sessions = self.sessions.clone();
         let notice = self.notice_tx.clone();
         if let Some(session) = self.session_for(&host) {
@@ -297,8 +349,7 @@ impl WorkspaceView {
                 Err(err) => {
                     let _ = this.update(cx, |this, cx| {
                         this.mark_disconnected(host.id);
-                        this.error = Some(format!("{}: {}", host.name, err));
-                        cx.notify();
+                        this.notify_error(format!("{}: {}", host.name, err), cx);
                     });
                     return;
                 }
@@ -308,8 +359,7 @@ impl WorkspaceView {
                 Err(err) => {
                     let _ = this.update(cx, |this, cx| {
                         this.mark_disconnected(host.id);
-                        this.error = Some(format!("{}: {}", host.name, err));
-                        cx.notify();
+                        this.notify_error(format!("{}: {}", host.name, err), cx);
                     });
                     return;
                 }
@@ -354,8 +404,7 @@ impl WorkspaceView {
                 Err(err) => {
                     let _ = this.update(cx, |this, cx| {
                         this.mark_disconnected(id);
-                        this.error = Some(format!("{name}: {err}"));
-                        cx.notify();
+                        this.notify_error(format!("{name}: {err}"), cx);
                     });
                     return;
                 }
@@ -382,7 +431,6 @@ impl WorkspaceView {
     }
 
     pub fn reconnect_host(&mut self, host_id: Uuid, cx: &mut Context<Self>) {
-        self.error = None;
         let Some(host) = self.vault.hosts().iter().find(|h| h.id == host_id).cloned() else {
             return;
         };
@@ -424,7 +472,6 @@ impl WorkspaceView {
     }
 
     fn open_host_sftp_at(&mut self, host: Host, path: String, cx: &mut Context<Self>) {
-        self.error = None;
         let name = host.name.clone();
         let host_id = host.id;
         let sessions = self.sessions.clone();
@@ -435,8 +482,7 @@ impl WorkspaceView {
                 Err(err) => {
                     let _ = this.update(cx, |this, cx| {
                         this.mark_disconnected(host_id);
-                        this.error = Some(format!("{name}: {err}"));
-                        cx.notify();
+                        this.notify_error(format!("{name}: {err}"), cx);
                     });
                     return;
                 }
@@ -446,8 +492,7 @@ impl WorkspaceView {
                 Err(err) => {
                     let _ = this.update(cx, |this, cx| {
                         this.mark_disconnected(host_id);
-                        this.error = Some(format!("{name}: {err}"));
-                        cx.notify();
+                        this.notify_error(format!("{name}: {err}"), cx);
                     });
                     return;
                 }
@@ -493,7 +538,6 @@ impl WorkspaceView {
     }
 
     fn open_file_at(&mut self, host_id: Uuid, path: String, cx: &mut Context<Self>) {
-        self.error = None;
         // Opening the same remote file twice should focus the existing tab.
         if let Some(index) = self.focus_file_tab(host_id, &path) {
             self.active = Some(index);
@@ -513,8 +557,7 @@ impl WorkspaceView {
                 Err(err) => {
                     let _ = this.update(cx, |this, cx| {
                         this.mark_disconnected(host_id);
-                        this.error = Some(format!("{name}: {err}"));
-                        cx.notify();
+                        this.notify_error(format!("{name}: {err}"), cx);
                     });
                     return;
                 }
@@ -524,8 +567,7 @@ impl WorkspaceView {
                 Err(err) => {
                     let _ = this.update(cx, |this, cx| {
                         this.mark_disconnected(host_id);
-                        this.error = Some(format!("{name}: {err}"));
-                        cx.notify();
+                        this.notify_error(format!("{name}: {err}"), cx);
                     });
                     return;
                 }
@@ -635,6 +677,14 @@ impl Render for WorkspaceView {
                 }
             });
         }
+        if !self.pending_notices.is_empty() {
+            let notices = std::mem::take(&mut self.pending_notices);
+            cx.defer_in(window, move |_, window, cx| {
+                for notice in notices {
+                    window.push_notification(notice, cx);
+                }
+            });
+        }
         let content = self.tabs.get(self.active.unwrap_or(0)).map(|tab| match &tab.kind {
             TabKind::Terminal(view) => div().size_full().child(view.clone()),
             TabKind::Sftp(view) => div().size_full().child(view.clone()),
@@ -646,121 +696,6 @@ impl Render for WorkspaceView {
             .p(px(12.))
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground);
-
-        if let Some(error) = &self.error {
-            root = root.child(
-                h_flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .px(px(12.))
-                    .py(px(8.))
-                    .border_b_1()
-                    .border_color(cx.theme().danger)
-                    .bg(cx.theme().danger)
-                    .text_color(cx.theme().danger_foreground)
-                    .child(
-                        div()
-                            .flex_1()
-                            .text_sm()
-                            .child(format!("{error} — kiểm tra cấu hình/kết nối rồi thử lại.")),
-                    )
-                    .child(
-                        div()
-                            .debug_selector(|| "#dismiss-error".to_string())
-                            .child(
-                                Button::new("dismiss-error")
-                                    .icon(IconName::Close)
-                                    .tooltip("Đóng thông báo")
-                                    .ghost().cursor_pointer()
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.error = None;
-                                        cx.notify();
-                                    })),
-                            ),
-                    ),
-            );
-        }
-        if let Some(host_id) = self.confirm_delete {
-            let name = self
-                .vault
-                .hosts()
-                .iter()
-                .find(|host| host.id == host_id)
-                .map(|host| host.name.clone())
-                .unwrap_or_else(|| host_id.to_string());
-            root = root.child(
-                h_flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .px(px(12.))
-                    .py(px(8.))
-                    .bg(cx.theme().colors.list)
-                    .border_b_1()
-                    .border_color(cx.theme().danger)
-                    .text_color(cx.theme().danger)
-                    .child(
-                        div()
-                            .flex_1()
-                            .text_sm()
-                            .child(format!("Xoá host {name}? Mất toàn bộ cấu hình.")),
-                    )
-                    .child(
-                        Button::new("cancel-delete-host")
-                            .label("Huỷ").cursor_pointer()
-                            .ghost().cursor_pointer()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.confirm_delete = None;
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        div()
-                            .debug_selector(|| "#confirm-delete-host".to_string())
-                            .child(
-                                Button::new("confirm-delete-host")
-                                    .label("Xoá")
-                                    .danger().cursor_pointer()
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.delete_host(host_id, cx)
-                                    })),
-                            ),
-                    ),
-            );
-        }
-        if let Some(id) = self.disconnected.first().copied() {
-            let name = self
-                .vault
-                .hosts()
-                .iter()
-                .find(|h| h.id == id)
-                .map(|h| h.name.clone())
-                .unwrap_or_else(|| id.to_string());
-            root = root.child(
-                h_flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .px(px(12.))
-                    .py(px(8.))
-                    .bg(cx.theme().warning)
-                    .border_b_1()
-                    .border_color(cx.theme().border)
-                    .child(
-                        div()
-                            .flex_1()
-                            .text_sm()
-                            .text_color(cx.theme().warning_foreground)
-                            .child(format!("{name}: kết nối mất")),
-                    )
-                    .child(
-                        Button::new("reconnect")
-                            .label("Reconnect")
-                            .warning().cursor_pointer()
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.reconnect_host(id, cx);
-                            })),
-                    ),
-            );
-        }
 
         let active_host = self
             .active
@@ -779,10 +714,13 @@ impl Render for WorkspaceView {
                 let mut settings = Settings::load();
                 settings.theme = next;
                 if let Err(error) = settings.save() {
-                    this.error = Some(format!(
-                        "Không lưu được lựa chọn giao diện ({error}). \
-                         Kiểm tra quyền ghi thư mục cấu hình."
-                    ));
+                    this.notify_error(
+                        format!(
+                            "Không lưu được lựa chọn giao diện ({error}). \
+                             Kiểm tra quyền ghi thư mục cấu hình."
+                        ),
+                        cx,
+                    );
                 }
                 cx.notify();
             }));
@@ -910,7 +848,7 @@ mod tests {
     use super::*;
     use crate::host::AuthMethod;
     use crate::vault::Vault;
-    use gpui_kit::gpui::{Modifiers, TestAppContext, VisualTestContext};
+    use gpui_kit::gpui::{TestAppContext, VisualTestContext};
 
     /// Termicrab windows are mounted under gpui-base's `Root` (that is what
     /// `gpui_kit::open_window` does), and that root is what registers the
@@ -983,7 +921,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn delete_host_requires_a_second_click() {
+    async fn deleting_a_host_asks_for_confirmation_first() {
         let _guard = tokio::runtime::Handle::current().enter();
         let mut cx = TestAppContext::single();
         cx.update(gpui_kit::component::init);
@@ -1009,23 +947,27 @@ mod tests {
 
         assert!(
             view.read_with(cx, |this, _| this.vault.hosts().iter().any(|h| h.id == host_id)),
-            "a single click must not delete the host"
+            "the sidebar click must not delete the host on its own"
         );
-        let confirm = cx
-            .debug_bounds("#confirm-delete-host")
-            .expect("confirmation banner must be rendered");
-        cx.simulate_click(confirm.center(), Modifiers::default());
+        assert!(
+            cx.update(|window, cx| window.has_active_dialog(cx)),
+            "deleting a host must open a confirmation dialog"
+        );
+
+        view.update_in(cx, |this, _, cx| this.delete_host(host_id, cx));
         cx.run_until_parked();
 
         assert!(
             view.read_with(cx, |this, _| this.vault.hosts().iter().all(|h| h.id != host_id)),
-            "the second click must delete the host"
+            "confirming the dialog must delete the host"
         );
         std::fs::remove_dir_all(dir).ok();
     }
 
     #[tokio::test]
-    async fn error_banner_can_be_dismissed() {
+    async fn errors_surface_as_toasts() {
+        use gpui_kit::component::WindowExt as _;
+
         let _guard = tokio::runtime::Handle::current().enter();
         let mut cx = TestAppContext::single();
         cx.update(gpui_kit::component::init);
@@ -1035,19 +977,12 @@ mod tests {
         let (view, cx) = open_workspace(&mut cx, vault);
 
         view.update_in(cx, |this, _, cx| {
-            this.error = Some("Không kết nối được".into());
-            cx.notify();
+            this.notify_error("Không kết nối được", cx);
         });
         cx.run_until_parked();
 
-        let dismiss = cx.debug_bounds("#dismiss-error").expect("dismiss button must be rendered");
-        cx.simulate_click(dismiss.center(), Modifiers::default());
-        cx.run_until_parked();
-
-        assert!(
-            view.read_with(cx, |this, _| this.error.is_none()),
-            "dismiss must clear the error banner"
-        );
+        let count = cx.update(|window, cx| window.notifications(cx).len());
+        assert_eq!(count, 1, "an error must surface as a notification, got {count}");
         std::fs::remove_dir_all(dir).ok();
     }
 

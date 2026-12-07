@@ -7,9 +7,11 @@ use std::sync::{
 
 use gpui_kit::gpui::prelude::*;
 use gpui_kit::gpui::{Context, Entity, EventEmitter, MouseButton, MouseDownEvent, Render, Window, div, px};
-use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::notification::Notification;
 use gpui_kit::component::progress::Progress;
+use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::{ActiveTheme, IconName, h_flex, v_flex};
 use tokio_util::sync::CancellationToken;
 
@@ -92,9 +94,8 @@ pub struct SftpView {
     name_input: Entity<InputState>,
     entries: Vec<FileMeta>,
     hidden: bool,
-    error: Option<String>,
+    pending_notices: Vec<Notification>,
     transfer: Option<TransferState>,
-    confirm_delete: Option<String>,
     sort: SortOrder,
     scroll: gpui_kit::gpui::UniformListScrollHandle,
 }
@@ -122,9 +123,8 @@ impl SftpView {
             name_input,
             entries: Vec::new(),
             hidden: false,
-            error: None,
+            pending_notices: Vec::new(),
             transfer: None,
-            confirm_delete: None,
             sort: SortOrder::default(),
             scroll: gpui_kit::gpui::UniformListScrollHandle::new(),
         };
@@ -134,6 +134,39 @@ impl SftpView {
 
     pub fn current_path(&self) -> String {
         self.path.clone()
+    }
+
+    /// Queue an error toast. The id is fixed, so a second failure replaces the
+    /// first instead of stacking duplicates.
+    fn notify_error(&mut self, message: impl Into<String>, cx: &mut Context<Self>) {
+        self.pending_notices.push(
+            Notification::error(message.into())
+                .title("Lỗi SFTP")
+                .id1::<SftpView>("sftp-error"),
+        );
+        cx.notify();
+    }
+
+    /// Deleting is destructive and irreversible over SFTP, so ask first. The
+    /// dialog callback only gets `&mut App`, hence the weak handle back here.
+    fn confirm_delete_entry(&mut self, entry: FileMeta, window: &mut Window, cx: &mut Context<Self>) {
+        let this = cx.entity().downgrade();
+        let path = entry.path.clone();
+        window.open_alert_dialog(cx, move |alert, _window, _cx| {
+            let this = this.clone();
+            let path = path.clone();
+            alert
+                .title("Xoá mục này?")
+                .description(format!("{} sẽ bị xoá vĩnh viễn.", path))
+                .ok_text("Xoá")
+                .ok_variant(ButtonVariant::Danger)
+                .cancel_text("Huỷ")
+                .on_ok(move |_, _, cx| {
+                    let target = path.clone();
+                    let _ = this.update(cx, |this, cx| this.mutate(FileOp::Delete(target), cx));
+                    true
+                })
+        });
     }
 
     fn toggle_sort(&mut self, key: SortKey, cx: &mut Context<Self>) {
@@ -164,12 +197,15 @@ impl SftpView {
                 match result {
                     Ok(Ok(entries)) => {
                         this.path = path;
-                        this.error = None;
                         this.entries = entries;
                         sort_entries(&mut this.entries, this.sort);
                     }
-                    Ok(Err(err)) => this.error = Some(err.to_string()),
-                    Err(err) => this.error = Some(err.to_string()),
+                    Ok(Err(err)) => {
+                        this.notify_error(err.to_string(), cx)
+                    }
+                    Err(err) => {
+                        this.notify_error(err.to_string(), cx)
+                    }
                 }
                 cx.notify();
             });
@@ -240,7 +276,7 @@ impl SftpView {
             let _ = this.update(cx, |this, cx| {
                 this.transfer = None;
                 if let Err(err) = result {
-                    this.error = Some(err.to_string());
+                    this.notify_error(err.to_string(), cx);
                 }
                 let path = this.path.clone();
                 this.load_task(path, cx);
@@ -273,7 +309,7 @@ impl SftpView {
             let _ = this.update(cx, |this, cx| {
                 this.transfer = None;
                 if let Err(err) = result {
-                    this.error = Some(err.to_string());
+                    this.notify_error(err.to_string(), cx);
                 }
                 let path = this.path.clone();
                 this.load_task(path, cx);
@@ -289,7 +325,7 @@ impl SftpView {
             let result = tokio::spawn(async move { op.run(&client).await }).await;
             let _ = this.update(cx, |this, cx| {
                 if let Err(err) = result {
-                    this.error = Some(err.to_string());
+                    this.notify_error(err.to_string(), cx);
                 }
                 let path = this.path.clone();
                 this.load_task(path, cx);
@@ -319,8 +355,15 @@ impl FileOp {
 impl EventEmitter<SftpEvent> for SftpView {}
 
 impl Render for SftpView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl gpui_kit::gpui::IntoElement {
-        let error = self.error.clone();
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl gpui_kit::gpui::IntoElement {
+        if !self.pending_notices.is_empty() {
+            let notices = std::mem::take(&mut self.pending_notices);
+            cx.defer_in(window, move |_, window, cx| {
+                for notice in notices {
+                    window.push_notification(notice, cx);
+                }
+            });
+        }
         let transfer = self.transfer.clone();
         let this = cx.entity();
         let entries: Vec<FileMeta> = self
@@ -428,8 +471,7 @@ impl Render for SftpView {
                                                         move |this: &mut SftpView, _, _, cx| {
                                                             let name = this.name_input.read(cx).value().trim().to_string();
                                                             if name.is_empty() {
-                                                                this.error = Some("Nhập tên mới".to_string());
-                                                                cx.notify();
+                                                                this.notify_error("Nhập tên mới", cx);
                                                                 return;
                                                             }
                                                             let from = entry.path.clone();
@@ -446,15 +488,8 @@ impl Render for SftpView {
                                                     .compact()
                                                     .on_click(window.listener_for(&this, {
                                                         let entry = entry.clone();
-                                                        move |this: &mut SftpView, _, _, cx| {
-                                                            if this.confirm_delete.as_deref() == Some(entry.path.as_str()) {
-                                                                let path = entry.path.clone();
-                                                                this.confirm_delete = None;
-                                                                this.mutate(FileOp::Delete(path), cx);
-                                                            } else {
-                                                                this.confirm_delete = Some(entry.path.clone());
-                                                                cx.notify();
-                                                            }
+                                                        move |this: &mut SftpView, _, window, cx| {
+                                                            this.confirm_delete_entry(entry.clone(), window, cx);
                                                         }
                                                     })),
                                             )
@@ -583,8 +618,7 @@ impl Render for SftpView {
                             .on_click(cx.listener(|this, _, _, cx| {
                                 let name = this.name_input.read(cx).value().trim().to_string();
                                 if name.is_empty() {
-                                    this.error = Some("Nhập tên thư mục".to_string());
-                                    cx.notify();
+                                    this.notify_error("Nhập tên thư mục", cx);
                                     return;
                                 }
                                 let path = this.path.clone();
@@ -596,24 +630,6 @@ impl Render for SftpView {
             .child(sort_header)
             .child(list);
 
-        if let Some(path) = &self.confirm_delete {
-            root = root.child(
-                div()
-                    .px(px(12.))
-                    .text_xs()
-                    .text_color(cx.theme().warning)
-                    .child(format!("Bấm Delete lần nữa để xoá {}", path)),
-            );
-        }
-        if let Some(error) = error {
-            root = root.child(
-                div()
-                    .px(px(12.))
-                    .text_xs()
-                    .text_color(cx.theme().danger)
-                    .child(error),
-            );
-        }
         if let Some(state) = transfer {
             let done = state.done.load(Ordering::Relaxed);
             let percent = if state.total == 0 {
