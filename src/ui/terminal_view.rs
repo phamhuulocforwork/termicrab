@@ -261,6 +261,11 @@ impl Render for TerminalView {
                 this.reset_blink();
                 if let Some(bytes) = keys::encode_key(&event.keystroke, this.engine.mode()) {
                     this.send(bytes, cx);
+                    // Root binds Tab for focus traversal; while the terminal
+                    // has focus, Tab belongs to the shell (completion).
+                    if event.keystroke.key == "tab" {
+                        cx.stop_propagation();
+                    }
                 }
             }))
             .on_mouse_down(

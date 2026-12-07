@@ -114,7 +114,7 @@ impl Render for SidebarView {
                                         Button::new(("term", i))
                                             .icon(gpui_kit::assets::IconName::SquareTerminal)
                                             .tooltip("Mở terminal")
-                                            .ghost()
+                                            .ghost().cursor_pointer()
                                             .compact()
                                             .on_click(cx.listener({
                                                 let host = host.clone();
@@ -134,7 +134,7 @@ impl Render for SidebarView {
                                         Button::new(("sftp", i))
                                             .icon(gpui_kit::assets::IconName::FolderOpen)
                                             .tooltip("Duyệt SFTP")
-                                            .ghost()
+                                            .ghost().cursor_pointer()
                                             .compact()
                                             .on_click(cx.listener({
                                                 let host = host.clone();
@@ -154,7 +154,7 @@ impl Render for SidebarView {
                                         Button::new(("edit", i))
                                             .icon(gpui_kit::assets::IconName::SquarePen)
                                             .tooltip("Sửa host")
-                                            .ghost()
+                                            .ghost().cursor_pointer()
                                             .compact()
                                             .on_click(cx.listener({
                                                 let host = host.clone();
@@ -174,7 +174,7 @@ impl Render for SidebarView {
                                         Button::new(("del", i))
                                             .icon(gpui_kit::assets::IconName::Trash)
                                             .tooltip("Xoá host")
-                                            .danger()
+                                            .danger().cursor_pointer()
                                             .compact()
                                             .on_click(cx.listener({
                                                 let host = host.clone();
@@ -210,7 +210,7 @@ impl Render for SidebarView {
         v_flex()
             .w(px(280.))
             .h_full()
-            .p(px(12.))
+            .p(px(16.))
             .gap(px(12.))
             .border_r_1()
             .border_color(cx.theme().border)
@@ -223,7 +223,7 @@ impl Render for SidebarView {
                         Button::new("add-host")
                             .label("Thêm host")
                             .icon(IconName::Plus)
-                            .primary()
+                            .primary().cursor_pointer()
                             .compact()
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.emit_host(SidebarEvent::Add, cx)

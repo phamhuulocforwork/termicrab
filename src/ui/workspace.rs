@@ -643,6 +643,7 @@ impl Render for WorkspaceView {
 
         let mut root = v_flex()
             .size_full()
+            .p(px(12.))
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground);
 
@@ -670,7 +671,7 @@ impl Render for WorkspaceView {
                                 Button::new("dismiss-error")
                                     .icon(IconName::Close)
                                     .tooltip("Đóng thông báo")
-                                    .ghost()
+                                    .ghost().cursor_pointer()
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.error = None;
                                         cx.notify();
@@ -705,8 +706,8 @@ impl Render for WorkspaceView {
                     )
                     .child(
                         Button::new("cancel-delete-host")
-                            .label("Huỷ")
-                            .ghost()
+                            .label("Huỷ").cursor_pointer()
+                            .ghost().cursor_pointer()
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.confirm_delete = None;
                                 cx.notify();
@@ -718,7 +719,7 @@ impl Render for WorkspaceView {
                             .child(
                                 Button::new("confirm-delete-host")
                                     .label("Xoá")
-                                    .danger()
+                                    .danger().cursor_pointer()
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.delete_host(host_id, cx)
                                     })),
@@ -753,7 +754,7 @@ impl Render for WorkspaceView {
                     .child(
                         Button::new("reconnect")
                             .label("Reconnect")
-                            .warning()
+                            .warning().cursor_pointer()
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.reconnect_host(id, cx);
                             })),
@@ -769,7 +770,7 @@ impl Render for WorkspaceView {
         let dark = cx.theme().is_dark();
         let theme_button = Button::new("toggle-theme")
             .icon(if dark { IconName::Sun } else { IconName::Moon })
-            .ghost()
+            .ghost().cursor_pointer()
             .compact()
             .tooltip("Chuyển giao diện sáng/tối")
             .on_click(cx.listener(move |this, _, window, cx| {
@@ -792,7 +793,7 @@ impl Render for WorkspaceView {
         if let Some(host_id) = active_host {
             controls = controls.child(
                 Button::new("disconnect-host")
-                    .label("Disconnect")
+                    .label("Disconnect").cursor_pointer()
                     .icon(IconName::CircleX)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.disconnect_host(host_id, cx)
@@ -804,7 +805,7 @@ impl Render for WorkspaceView {
             .items_center()
             .justify_between()
             .min_h(px(36.))
-            .px(px(12.))
+            .px(px(16.))
             .border_b_1()
             .border_color(cx.theme().border)
             .child(div().flex_1().min_w_0().child(self.tab_strip.clone()))
@@ -873,14 +874,14 @@ impl Render for WorkspaceView {
                                 .child(
                                     Button::new(("key-accept", id))
                                         .label("Chấp nhận")
-                                        .primary()
+                                        .primary().cursor_pointer()
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.answer_prompt(id, true, cx)
                                         })),
                                 )
                                 .child(
                                     Button::new(("key-reject", id))
-                                        .label("Từ chối")
+                                        .label("Từ chối").cursor_pointer()
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.answer_prompt(id, false, cx)
                                         })),
@@ -1076,8 +1077,8 @@ mod tests {
             "content column collapsed instead of filling the window: {column:?}"
         );
         assert!(
-            column.origin.y <= px(2.),
-            "content column must start at the window top, got {column:?}"
+            column.origin.y <= px(12.),
+            "content column must start inside the window padding, got {column:?}"
         );
         let _ = view;
         std::fs::remove_dir_all(dir).ok();

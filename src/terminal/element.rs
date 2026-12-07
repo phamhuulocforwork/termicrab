@@ -8,6 +8,7 @@ use alacritty_terminal::{
     term::{Term, cell::Flags},
     vte::ansi::{CursorShape, NamedColor},
 };
+use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::gpui::{
     App, Bounds, Element, Entity, FocusHandle, GlobalElementId, Hsla, InspectorElementId,
     LayoutId, Pixels, SharedString, ShapedLine, StrikethroughStyle, Style, TextRun, UnderlineStyle,
@@ -207,7 +208,20 @@ impl<V: 'static + gpui_kit::gpui::EntityInputHandler> Element for TerminalElemen
         let cols = ((f32::from(bounds.size.width) / cell_w).max(1.0)) as usize;
         let rows = ((f32::from(bounds.size.height) / line_h).max(1.0)) as usize;
 
-        let default_bg = palette::resolve(alacritty_terminal::vte::ansi::Color::Named(NamedColor::Background), content.colors);
+        // Follow the app theme for the colours programs leave at their
+        // defaults; the ANSI palette itself stays as configured.
+        let (dark, theme_bg, theme_fg) = {
+            let theme = cx.theme();
+            (theme.is_dark(), theme.background, theme.foreground)
+        };
+        let default_bg = if dark {
+            palette::resolve(
+                alacritty_terminal::vte::ansi::Color::Named(NamedColor::Background),
+                content.colors,
+            )
+        } else {
+            theme_bg.into()
+        };
         let selection_color = palette::resolve(alacritty_terminal::vte::ansi::Color::Named(NamedColor::Blue), content.colors);
         let cursor_color = palette::resolve(alacritty_terminal::vte::ansi::Color::Named(NamedColor::Cursor), content.colors);
 
@@ -230,8 +244,26 @@ impl<V: 'static + gpui_kit::gpui::EntityInputHandler> Element for TerminalElemen
                 continue;
             }
             let (mut fg, mut bg) = (
-                palette::resolve(indexed.cell.fg, content.colors),
-                palette::resolve(indexed.cell.bg, content.colors),
+                if !dark
+                    && matches!(
+                        indexed.cell.fg,
+                        alacritty_terminal::vte::ansi::Color::Named(NamedColor::Foreground)
+                    )
+                {
+                    theme_fg.into()
+                } else {
+                    palette::resolve(indexed.cell.fg, content.colors)
+                },
+                if !dark
+                    && matches!(
+                        indexed.cell.bg,
+                        alacritty_terminal::vte::ansi::Color::Named(NamedColor::Background)
+                    )
+                {
+                    theme_bg.into()
+                } else {
+                    palette::resolve(indexed.cell.bg, content.colors)
+                },
             );
             if flags.contains(Flags::INVERSE) {
                 std::mem::swap(&mut fg, &mut bg);

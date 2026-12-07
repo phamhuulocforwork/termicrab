@@ -388,7 +388,7 @@ impl Render for SftpView {
                                         Button::new(("sftp-download", ix))
                                             .icon(gpui_kit::assets::IconName::Download)
                                             .tooltip("Tải xuống")
-                                            .ghost()
+                                            .ghost().cursor_pointer()
                                             .compact()
                                             .on_click(window.listener_for(&this, {
                                                 let entry = entry.clone();
@@ -403,7 +403,7 @@ impl Render for SftpView {
                                                 Button::new(("sftp-rename", ix))
                                                     .icon(gpui_kit::assets::IconName::SquarePen)
                                                     .tooltip("Đổi tên")
-                                                    .ghost()
+                                                    .ghost().cursor_pointer()
                                                     .compact()
                                                     .on_click(window.listener_for(&this, {
                                                         let entry = entry.clone();
@@ -424,7 +424,7 @@ impl Render for SftpView {
                                                 Button::new(("sftp-delete", ix))
                                                     .icon(gpui_kit::assets::IconName::Trash)
                                                     .tooltip("Xoá")
-                                                    .ghost()
+                                                    .ghost().cursor_pointer()
                                                     .compact()
                                                     .on_click(window.listener_for(&this, {
                                                         let entry = entry.clone();
@@ -494,7 +494,7 @@ impl Render for SftpView {
             .id("sftp-view")
             .size_full()
             .gap_2()
-            .p_3()
+            .p(px(16.))
             .child(
                 h_flex()
                     .items_center()
@@ -503,7 +503,7 @@ impl Render for SftpView {
                         Button::new("sftp-up")
                             .icon(IconName::ChevronUp)
                             .tooltip("Lên thư mục cha")
-                            .ghost()
+                            .ghost().cursor_pointer()
                             .compact()
                             .on_click(cx.listener(|this, _, window, cx| {
                                 let parent = parent_of(&this.path);
@@ -514,7 +514,7 @@ impl Render for SftpView {
                     .child(
                         Button::new("sftp-refresh")
                             .label("Refresh")
-                            .ghost()
+                            .ghost().cursor_pointer()
                             .compact()
                             .on_click(cx.listener(|this, _, window, cx| {
                                 let path = this.path.clone();
@@ -529,7 +529,7 @@ impl Render for SftpView {
                             } else {
                                 "Đang ẩn file ẩn"
                             })
-                            .ghost()
+                            .ghost().cursor_pointer()
                             .compact()
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.hidden = !this.hidden;
@@ -552,7 +552,7 @@ impl Render for SftpView {
                         Button::new("sftp-upload")
                             .icon(IconName::ArrowUp)
                             .tooltip("Tải lên")
-                            .ghost()
+                            .ghost().cursor_pointer()
                             .compact()
                             .on_click(cx.listener(|this, _, _, cx| this.upload(cx))),
                     )
@@ -560,7 +560,7 @@ impl Render for SftpView {
                         Button::new("sftp-mkdir")
                             .icon(IconName::Folder)
                             .tooltip("Tạo thư mục")
-                            .ghost()
+                            .ghost().cursor_pointer()
                             .compact()
                             .on_click(cx.listener(|this, _, _, cx| {
                                 let name = this.name_input.read(cx).value().trim().to_string();

@@ -432,7 +432,7 @@ impl Render for EditorView {
             .id("editor-view")
             .size_full()
             .gap_2()
-            .p_3()
+            .p(px(16.))
             .child(
                 h_flex()
                     .gap_2()
@@ -527,7 +527,7 @@ impl Render for EditorView {
             if let Some(token) = cancel {
                 row = row.child(
                     Button::new("editor-cancel")
-                        .label("Huỷ")
+                        .label("Huỷ").cursor_pointer()
                         .on_click(cx.listener(move |_, _, _, _| token.cancel())),
                 );
             }

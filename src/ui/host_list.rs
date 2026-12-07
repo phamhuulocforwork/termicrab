@@ -475,7 +475,7 @@ impl HostListView {
                                 Button::new(SharedString::from(format!("connect-{}", host.id)))
                                     .label("Open SFTP")
                                     .compact()
-                                    .primary()
+                                    .primary().cursor_pointer()
                                     .disabled(locked)
                                     .on_click(cx.listener(move |this, _event, _window, cx| {
                                         this.connect_sftp(host_for_click.clone(), cx);

@@ -225,8 +225,8 @@ impl gpui_kit::gpui::Render for HostDialog {
                     .justify_end()
                     .child(
                         Button::new("cancel-host")
-                            .label("Huỷ")
-                            .ghost()
+                            .label("Huỷ").cursor_pointer()
+                            .ghost().cursor_pointer()
                             .on_click(cx.listener(|_, _, _, cx| cx.emit(HostDialogEvent::Cancel))),
                     )
                     .child(
@@ -235,7 +235,7 @@ impl gpui_kit::gpui::Render for HostDialog {
                             .child(
                                 Button::new("save-host")
                                     .label("Lưu")
-                                    .primary()
+                                    .primary().cursor_pointer()
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.save(window, cx)
                                     })),

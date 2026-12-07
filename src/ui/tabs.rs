@@ -74,7 +74,7 @@ impl Render for TabStrip {
             let close = Button::new(("close-tab", i))
                 .icon(IconName::Close)
                 .tooltip("Đóng tab")
-                .ghost()
+                .ghost().cursor_pointer()
                 .compact()
                 .on_click(cx.listener(move |_this, _, _, cx| {
                     // The close button lives inside the Tab, whose own click

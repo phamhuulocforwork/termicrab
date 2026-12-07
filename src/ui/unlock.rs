@@ -117,7 +117,7 @@ impl Render for UnlockView {
                     .child(
                         Button::new("unlock-btn")
                             .label(label)
-                            .primary()
+                            .primary().cursor_pointer()
                             .w_full()
                             .on_click(cx.listener(|this, _event, _window, cx| {
                                 this.submit(cx);
