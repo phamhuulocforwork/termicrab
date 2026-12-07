@@ -178,3 +178,100 @@ async fn cancelled_download_leaves_no_local_partial() -> Result<()> {
     .exists());
     Ok(())
 }
+
+/// The UI opens the browser on the relative path `"."`, which the server
+/// resolves to the login directory. The absolute-path test above would not
+/// catch it if only `"."` were broken.
+#[tokio::test]
+#[ignore]
+async fn lists_the_login_directory_by_relative_path() -> Result<()> {
+    let Some(lab) = Lab::acquire().await else {
+        return Ok(());
+    };
+    let client = sftp(&lab, "sftpuser").await?;
+    let names: Vec<String> = client
+        .list_dir(".")
+        .await?
+        .into_iter()
+        .map(|entry| entry.name)
+        .collect();
+    assert!(
+        names.len() >= 8,
+        "expected the seeded login directory, got {names:?}"
+    );
+    assert!(names.iter().any(|name| name == "hello.txt"));
+    assert!(names.iter().any(|name| name == "nested"));
+    Ok(())
+}
+
+/// Renders the real browser against the lab. This distinguishes "the listing
+/// never arrived" from "the listing arrived but no row was painted" -- the two
+/// look identical in a blank pane.
+#[tokio::test]
+#[ignore]
+async fn sftp_view_paints_the_login_directory() -> Result<()> {
+    use gpui_kit::gpui::{
+        AppContext as _, Bounds, TestAppContext, VisualTestContext, WindowBounds, WindowOptions,
+        point, px, size,
+    };
+    use std::time::Duration;
+    use termicrab::ui::sftp_view::SftpView;
+
+    let Some(lab) = Lab::acquire().await else {
+        return Ok(());
+    };
+    let client = sftp(&lab, "sftpuser").await?;
+
+    let _ = env_logger::builder()
+        .is_test(true)
+        .filter_level(log::LevelFilter::Debug)
+        .try_init();
+    let cx = TestAppContext::single();
+    cx.update(gpui_kit::component::init);
+    let (window, _view) = cx.update(|cx| {
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                point(px(0.), px(0.)),
+                size(px(900.), px(600.)),
+            ))),
+            ..Default::default()
+        };
+        gpui_kit::open_window(options, cx, move |window, cx| {
+            cx.new(|cx| SftpView::new(client, ".".to_string(), window, cx))
+        })
+        .expect("open test window")
+    });
+    let cx = VisualTestContext::from_window(window, &cx).into_mut();
+
+    let mut first_row = None;
+    for _ in 0..100 {
+        cx.run_until_parked();
+        first_row = cx.debug_bounds("#sftp-entry-0");
+        if first_row.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let view = cx.debug_bounds("#sftp-view").expect("view bounds");
+    let list = cx.debug_bounds("#sftp-list").expect("list container bounds");
+    let empty_note = cx.debug_bounds("#sftp-empty-note");
+    println!(
+        "view={:?} list={:?} empty_note={:?} first_row={:?}",
+        view.size,
+        list.size,
+        empty_note.map(|bounds| bounds.size),
+        first_row.map(|bounds| bounds.size)
+    );
+
+    let first_row = first_row.expect("the first entry must be painted");
+    assert!(
+        f32::from(first_row.size.height) > 0.,
+        "the first entry was painted with no height"
+    );
+    let last_row = cx
+        .debug_bounds("#sftp-entry-7")
+        .expect("all eight entries must be painted");
+    assert!(f32::from(last_row.size.height) > 0.);
+    Ok(())
+}

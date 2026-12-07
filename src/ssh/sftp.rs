@@ -126,6 +126,7 @@ impl SftpClient {
             (false, true) => std::cmp::Ordering::Greater,
             _ => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
         });
+        log::debug!("sftp list_dir {path:?}: {} entries", out.len());
         Ok(out)
     }
 

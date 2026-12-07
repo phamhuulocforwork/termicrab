@@ -196,14 +196,17 @@ impl SftpView {
             let _ = this.update(cx, |this, cx| {
                 match result {
                     Ok(Ok(entries)) => {
+                        log::debug!("sftp view {path:?}: {} entries loaded", entries.len());
                         this.path = path;
                         this.entries = entries;
                         sort_entries(&mut this.entries, this.sort);
                     }
                     Ok(Err(err)) => {
+                        log::debug!("sftp view {path:?}: list failed: {err}");
                         this.notify_error(err.to_string(), cx)
                     }
                     Err(err) => {
+                        log::debug!("sftp view {path:?}: list task failed: {err}");
                         this.notify_error(err.to_string(), cx)
                     }
                 }
@@ -378,6 +381,7 @@ impl Render for SftpView {
             div()
                 .w_full()
                 .py(px(16.))
+                .debug_selector(|| "#sftp-empty-note".to_string())
                 .text_sm()
                 .text_color(cx.theme().muted_foreground)
                 .child(if only_hidden {
@@ -389,6 +393,7 @@ impl Render for SftpView {
 
         let list = v_flex()
             .id("sftp-list")
+            .debug_selector(|| "#sftp-list".to_string())
             .flex_1()
             .overflow_hidden()
             .children(empty_note)
@@ -403,6 +408,7 @@ impl Render for SftpView {
                         let entry = entries[ix].clone();
                         let row = h_flex()
                             .id(("sftp-entry", ix))
+                            .debug_selector(move || format!("#sftp-entry-{ix}"))
                             .items_center()
                             .gap(px(8.))
                             .py(px(4.))
@@ -500,6 +506,8 @@ impl Render for SftpView {
                     .collect::<Vec<_>>()
             })
             .track_scroll(&self.scroll)
+            .flex_grow_1()
+            .size_full()
             .with_horizontal_sizing_behavior(gpui_kit::gpui::ListHorizontalSizingBehavior::Unconstrained),
         );
 
@@ -545,6 +553,7 @@ impl Render for SftpView {
 
         let mut root = v_flex()
             .id("sftp-view")
+            .debug_selector(|| "#sftp-view".to_string())
             .size_full()
             .gap_2()
             .p(px(16.))
