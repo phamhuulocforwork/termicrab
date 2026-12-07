@@ -6,6 +6,8 @@ use std::sync::{Arc, Mutex};
 
 use alacritty_terminal::event::{Event, EventListener};
 use alacritty_terminal::grid::{Dimensions, Scroll};
+use alacritty_terminal::index::{Column, Line, Point, Side};
+use alacritty_terminal::selection::{Selection, SelectionType};
 use alacritty_terminal::sync::FairMutex;
 use alacritty_terminal::term::{Config, Term, TermMode};
 use alacritty_terminal::vte::ansi::Processor;
@@ -92,6 +94,41 @@ impl TerminalEngine {
     pub fn mode(&self) -> TermMode {
         *self.term.lock().mode()
     }
+
+    /// Start a cell-granular selection at a viewport cell. `side` decides which
+    /// edge of the cell the anchor sits on, so a drag that ends mid-cell copies
+    /// exactly the cells the pointer swept.
+    pub fn start_selection(&self, col: usize, row: usize, side: Side) {
+        let mut term = self.term.lock();
+        let point = viewport_point(&term, col, row);
+        term.selection = Some(Selection::new(SelectionType::Simple, point, side));
+    }
+
+    /// Move the free end of the active selection to a viewport cell.
+    pub fn update_selection(&self, col: usize, row: usize, side: Side) {
+        let mut term = self.term.lock();
+        let point = viewport_point(&term, col, row);
+        if let Some(selection) = term.selection.as_mut() {
+            selection.update(point, side);
+        }
+    }
+
+    pub fn clear_selection(&self) {
+        self.term.lock().selection = None;
+    }
+
+    /// The selected cells as text, `None` when nothing is selected.
+    pub fn selected_text(&self) -> Option<String> {
+        self.term.lock().selection_to_string()
+    }
+}
+
+/// Convert a viewport cell into the buffer point alacritty stores selections in.
+/// Scrolling moves the viewport, so the same row maps to a different buffer line
+/// once the user has scrolled back through history.
+fn viewport_point(term: &Term<EventProxy>, col: usize, row: usize) -> Point {
+    let offset = term.grid().display_offset();
+    Point::new(Line(row as i32 - offset as i32), Column(col))
 }
 
 /// Test seam and the single place where PTY bytes enter the emulator.
@@ -165,5 +202,40 @@ mod tests {
         let term = engine.term.lock();
         assert!(term.grid().cursor.point.column.0 < 10);
         assert!(term.grid().cursor.point.line.0 < 4);
+    }
+
+    #[test]
+    fn selecting_cells_copies_their_text() {
+        let mut engine = TerminalEngine::new(20, 4);
+        pump_chunk(&mut engine, b"hello world");
+
+        engine.start_selection(0, 0, Side::Left);
+        engine.update_selection(4, 0, Side::Right);
+
+        assert_eq!(engine.selected_text().as_deref(), Some("hello"));
+    }
+
+    #[test]
+    fn dragging_backwards_selects_the_same_cells() {
+        let mut engine = TerminalEngine::new(20, 4);
+        pump_chunk(&mut engine, b"hello world");
+
+        engine.start_selection(10, 0, Side::Right);
+        engine.update_selection(6, 0, Side::Left);
+
+        assert_eq!(engine.selected_text().as_deref(), Some("world"));
+    }
+
+    #[test]
+    fn clearing_the_selection_leaves_nothing_to_copy() {
+        let mut engine = TerminalEngine::new(20, 4);
+        pump_chunk(&mut engine, b"hello");
+        engine.start_selection(0, 0, Side::Left);
+        engine.update_selection(4, 0, Side::Right);
+        assert!(engine.selected_text().is_some());
+
+        engine.clear_selection();
+
+        assert_eq!(engine.selected_text(), None);
     }
 }

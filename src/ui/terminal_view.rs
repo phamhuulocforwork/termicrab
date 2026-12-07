@@ -1,14 +1,18 @@
 //! An interactive terminal tab: GPUI view around an alacritty grid and a PTY channel.
 
+use std::cell::Cell;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use alacritty_terminal::index::Side;
 use alacritty_terminal::{event::Event, term::TermMode};
 use gpui_kit::component::ActiveTheme;
 use gpui_kit::gpui::{
-    Bounds, Context, EntityInputHandler, FocusHandle, InteractiveElement, KeyDownEvent, MouseButton,
-    MouseDownEvent, ParentElement, Pixels, Render, ScrollDelta, ScrollEvent, Styled,
-    UTF16Selection, Window, div, px,
+    AppContext, Bounds, ClipboardItem, Context, DragMoveEvent, EntityInputHandler, FocusHandle,
+    InteractiveElement, KeyDownEvent, MouseButton, MouseDownEvent, ParentElement, Pixels, Point,
+    Render, ScrollDelta, ScrollEvent, StatefulInteractiveElement, Styled, UTF16Selection, Window,
+    div, px,
 };
 use crate::{
     ssh::Pty,
@@ -35,8 +39,30 @@ pub struct TerminalView {
     title: String,
     cols: usize,
     rows: usize,
+    /// Top-left corner of the painted grid in window coordinates. Written from
+    /// prepaint through a `Cell` so painting never marks the view as changed.
+    grid_origin: Rc<Cell<Point<Pixels>>>,
     /// When the cursor blink cycle last restarted (on input or output).
     blink_epoch: Instant,
+}
+
+/// Payload that tells gpui a drag started in the terminal. The value is never
+/// read; it only makes `on_drag_move` fire for pointer moves outside the view.
+#[derive(Clone)]
+struct SelectionDrag;
+
+/// Empty element drawn under the cursor while dragging out a selection. The
+/// selection itself is painted by the terminal element.
+struct SelectionGhost;
+
+impl Render for SelectionGhost {
+    fn render(
+        &mut self,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> impl gpui_kit::gpui::IntoElement {
+        div()
+    }
 }
 
 impl TerminalView {
@@ -49,6 +75,7 @@ impl TerminalView {
             title: "terminal".to_string(),
             cols: 80,
             rows: 24,
+            grid_origin: Rc::new(Cell::new(Point::default())),
             blink_epoch: Instant::now(),
         }
     }
@@ -91,6 +118,56 @@ impl TerminalView {
             })
             .detach();
         }
+    }
+
+    /// Map a window-space pointer position onto a grid cell and the half of that
+    /// cell it is over. The grid starts at the painted child, not at the window
+    /// origin, so padding and the tab chrome are accounted for here.
+    fn cell_at(
+        &self,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut gpui_kit::gpui::App,
+    ) -> (usize, usize, Side) {
+        let origin = self.grid_origin.get();
+        let (cell_width, line_height) = cell_size(window, cx);
+        let x = f32::from(position.x - origin.x).max(0.);
+        let y = f32::from(position.y - origin.y).max(0.);
+        let col = ((x / f32::from(cell_width)) as usize).min(self.cols.saturating_sub(1));
+        let row = ((y / f32::from(line_height)) as usize).min(self.rows.saturating_sub(1));
+        let inside = x - col as f32 * f32::from(cell_width);
+        let side = if inside < f32::from(cell_width) / 2. {
+            Side::Left
+        } else {
+            Side::Right
+        };
+        (col, row, side)
+    }
+
+    /// Ctrl+Shift+C: copy the selected cells. Nothing selected means nothing to
+    /// copy, and the keystroke must not reach the shell as 0x03.
+    fn copy_selection(&self, cx: &mut Context<Self>) {
+        let Some(text) = self.engine.selected_text().filter(|text| !text.is_empty()) else {
+            return;
+        };
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+    }
+
+    /// Ctrl+Shift+V: paste, wrapped in bracketed-paste markers when the shell
+    /// asked for them so multi-line text is not executed line by line.
+    fn paste_clipboard(&mut self, cx: &mut Context<Self>) {
+        let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
+            return;
+        };
+        let bytes = if self.engine.mode().contains(TermMode::BRACKETED_PASTE) {
+            let mut bytes = b"\x1b[200~".to_vec();
+            bytes.extend_from_slice(text.as_bytes());
+            bytes.extend_from_slice(b"\x1b[201~");
+            bytes
+        } else {
+            text.into_bytes()
+        };
+        self.send(bytes, cx);
     }
 
     fn resize_to(&mut self, cols: usize, rows: usize, cx: &mut Context<Self>) {
@@ -225,12 +302,15 @@ impl Render for TerminalView {
         let focused = self.focus.is_focused(window);
         let border = cx.theme().border;
         let accent = cx.theme().accent;
-        div()
+        let mouse_mode = self.engine.mode().intersects(TermMode::MOUSE_MODE);
+        let grid_origin = self.grid_origin.clone();
+        let terminal = div()
             // The terminal occupies this element, not the whole window. Derive the
             // grid size from the painted child's bounds so the PTY matches what the
             // element actually renders. A one-frame lag is fine.
             .on_children_prepainted(move |bounds: Vec<Bounds<Pixels>>, window, cx| {
                 let Some(bounds) = bounds.first() else { return };
+                grid_origin.set(bounds.origin);
                 let (cell_width, line_height) = cell_size(window, cx);
                 let cols =
                     (f32::from(bounds.size.width) / f32::from(cell_width)).max(1.) as usize;
@@ -259,6 +339,24 @@ impl Render for TerminalView {
             .key_context("Terminal")
             .on_key_down(cx.listener(|this: &mut Self, event: &KeyDownEvent, _window, cx| {
                 this.reset_blink();
+                let stroke = &event.keystroke;
+                // Copy/paste must run before `encode_key`, which would turn
+                // Ctrl+Shift+C into a plain Ctrl+C (0x03) and kill the shell.
+                if stroke.modifiers.control && stroke.modifiers.shift {
+                    match stroke.key.to_ascii_lowercase().as_str() {
+                        "c" => {
+                            this.copy_selection(cx);
+                            cx.stop_propagation();
+                            return;
+                        }
+                        "v" => {
+                            this.paste_clipboard(cx);
+                            cx.stop_propagation();
+                            return;
+                        }
+                        _ => {}
+                    }
+                }
                 if let Some(bytes) = keys::encode_key(&event.keystroke, this.engine.mode()) {
                     this.send(bytes, cx);
                     // Root binds Tab for focus traversal; while the terminal
@@ -273,9 +371,7 @@ impl Render for TerminalView {
                 cx.listener(|this: &mut Self, event: &MouseDownEvent, window, cx| {
                     this.focus.focus(window, cx);
                     this.reset_blink();
-                    let (cell_width, line_height) = cell_size(window, cx);
-                    let col = (f32::from(event.position.x) / f32::from(cell_width)).max(0.) as usize;
-                    let row = (f32::from(event.position.y) / f32::from(line_height)).max(0.) as usize;
+                    let (col, row, side) = this.cell_at(event.position, window, cx);
                     let mode = this.engine.mode();
                     if mode.intersects(TermMode::MOUSE_MODE) {
                         let button = match event.button {
@@ -287,6 +383,9 @@ impl Render for TerminalView {
                         if let Some(bytes) = keys::encode_mouse_press(col, row, button, true, mode) {
                             this.send(bytes, cx);
                         }
+                    } else {
+                        // Anchor a selection here; the drag below extends it.
+                        this.engine.start_selection(col, row, side);
                     }
                     cx.notify();
                 }),
@@ -309,19 +408,39 @@ impl Render for TerminalView {
                     this.engine.scroll(-lines as i32);
                     cx.notify();
                 }
-            }))
-            .child(TerminalElement {
-                term: self.engine.term.clone(),
-                focus,
-                view: cx.entity(),
-                cursor_visible: cursor_visible(self.blink_epoch.elapsed()),
-            })
+            }));
+        // Dragging is gpui's own gesture: it only starts after the pointer moves
+        // past a few pixels and keeps delivering moves outside the element. Apps
+        // that capture the mouse must keep getting clicks instead of a selection.
+        let terminal = if mouse_mode {
+            terminal
+        } else {
+            terminal
+                .on_drag(SelectionDrag, |_, _, _, cx| cx.new(|_| SelectionGhost))
+                .on_drag_move::<SelectionDrag>(cx.listener(
+                    |this: &mut Self, event: &DragMoveEvent<SelectionDrag>, window, cx| {
+                        let (col, row, side) = this.cell_at(event.event.position, window, cx);
+                        this.engine.update_selection(col, row, side);
+                        cx.notify();
+                    },
+                ))
+        };
+        terminal.child(TerminalElement {
+            term: self.engine.term.clone(),
+            focus,
+            view: cx.entity(),
+            cursor_visible: cursor_visible(self.blink_epoch.elapsed()),
+        })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gpui_kit::gpui::{
+        Bounds, Entity, Modifiers, TestAppContext, VisualTestContext, WindowBounds, WindowOptions,
+        point, size,
+    };
     use std::time::Duration;
 
     #[test]
@@ -331,5 +450,100 @@ mod tests {
         assert!(!cursor_visible(Duration::from_millis(530)));
         assert!(!cursor_visible(Duration::from_millis(1059)));
         assert!(cursor_visible(Duration::from_millis(1060)));
+    }
+
+    fn open_terminal(
+        cx: &mut TestAppContext,
+    ) -> (Entity<TerminalView>, &'static mut VisualTestContext) {
+        let (window, view) = cx.update(|cx| {
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                    point(px(0.), px(0.)),
+                    size(px(800.), px(600.)),
+                ))),
+                ..Default::default()
+            };
+            gpui_kit::open_window(options, cx, |_window, cx| {
+                cx.new(|cx| TerminalView::new(TerminalEngine::new(80, 24), cx))
+            })
+            .expect("open test window")
+        });
+        let cx = VisualTestContext::from_window(window, cx).into_mut();
+        cx.run_until_parked();
+        (view, cx)
+    }
+
+    /// Cell rect origin and size, read after the first paint so
+    /// `grid_origin` is populated.
+    fn grid_geometry(
+        cx: &mut VisualTestContext,
+        view: &Entity<TerminalView>,
+    ) -> (Point<Pixels>, (Pixels, Pixels)) {
+        cx.update(|window, cx| (view.read(cx).grid_origin.get(), cell_size(window, cx)))
+    }
+
+    #[tokio::test]
+    async fn dragging_selects_the_cells_under_the_pointer() {
+        let _guard = tokio::runtime::Handle::current().enter();
+        let mut cx = TestAppContext::single();
+        cx.update(gpui_kit::component::init);
+        let (view, cx) = open_terminal(&mut cx);
+
+        view.update(cx, |this, cx| {
+            this.engine.advance(b"hello world");
+            cx.notify();
+        });
+        cx.run_until_parked();
+
+        let (origin, (cell_width, line_height)) = grid_geometry(cx, &view);
+        let y = origin.y + line_height * 0.5;
+        let start = Point::new(origin.x + cell_width * 0.25, y);
+        let middle = Point::new(origin.x + cell_width * 1.5, y);
+        let end = Point::new(origin.x + cell_width * 3.75, y);
+
+        // The first move only crosses the drag threshold; the selection
+        // follows the pointer from the second move on.
+        cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::default());
+        cx.simulate_mouse_move(middle, Some(MouseButton::Left), Modifiers::default());
+        cx.simulate_mouse_move(end, Some(MouseButton::Left), Modifiers::default());
+        cx.simulate_mouse_up(end, MouseButton::Left, Modifiers::default());
+
+        let text = cx.update(|_, cx| view.read(cx).engine.selected_text());
+        assert_eq!(
+            text.as_deref(),
+            Some("hell"),
+            "cells 0..=3 under the drag must be selected"
+        );
+    }
+
+    #[tokio::test]
+    async fn ctrl_shift_c_copies_the_selection() {
+        let _guard = tokio::runtime::Handle::current().enter();
+        let mut cx = TestAppContext::single();
+        cx.update(gpui_kit::component::init);
+        let (view, cx) = open_terminal(&mut cx);
+
+        view.update(cx, |this, cx| {
+            this.engine.advance(b"hello world");
+            cx.notify();
+        });
+        cx.run_until_parked();
+
+        let (origin, (cell_width, line_height)) = grid_geometry(cx, &view);
+        let y = origin.y + line_height * 0.5;
+        let start = Point::new(origin.x + cell_width * 0.25, y);
+        let middle = Point::new(origin.x + cell_width * 1.5, y);
+        let end = Point::new(origin.x + cell_width * 3.75, y);
+        cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::default());
+        cx.simulate_mouse_move(middle, Some(MouseButton::Left), Modifiers::default());
+        cx.simulate_mouse_move(end, Some(MouseButton::Left), Modifiers::default());
+        cx.simulate_mouse_up(end, MouseButton::Left, Modifiers::default());
+        let selected = cx.update(|_, cx| view.read(cx).engine.selected_text());
+        assert_eq!(selected.as_deref(), Some("hell"));
+
+        cx.simulate_keystrokes("ctrl-shift-c");
+
+        let copied = cx.update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text()));
+        assert_eq!(copied.as_deref(), Some("hell"));
     }
 }
