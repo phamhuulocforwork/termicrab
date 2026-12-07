@@ -46,6 +46,7 @@ impl SidebarView {
 impl Render for SidebarView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let query = self.query.read(cx).value().to_lowercase();
+        let has_hosts = !self.hosts.is_empty();
         let hosts: Vec<&Host> = self
             .hosts
             .iter()
@@ -59,7 +60,6 @@ impl Render for SidebarView {
         let muted = cx.theme().muted_foreground;
         let foreground = cx.theme().foreground;
         let border = cx.theme().border;
-        let list_hover = cx.theme().list_hover;
 
         let items = hosts
             .into_iter()
@@ -77,69 +77,147 @@ impl Render for SidebarView {
                 };
                 v_flex()
                     .gap(px(8.))
-                    .px(px(8.))
                     .py(px(8.))
                     .border_b_1()
                     .border_color(border)
-                    .hover(move |style| style.bg(list_hover))
                     .child(
                         v_flex()
                             .gap(px(4.))
                             .child(
                                 div()
+                                    .min_w_0()
+                                    .truncate()
                                     .text_sm()
                                     .text_color(foreground)
                                     .child(host.name.clone()),
                             )
                             .child(
                                 div()
+                                    .min_w_0()
+                                    .truncate()
                                     .text_xs()
                                     .text_color(muted)
-                                    .child(format!("{}@{}:{}", host.username, host.address, host.port)),
+                                    .child(format!(
+                                        "{}@{}:{}",
+                                        host.username, host.address, host.port
+                                    )),
                             )
                             .when_some(tags, |this, tags| this.child(tags)),
                     )
                     .child(
                         h_flex()
-                            .gap(px(6.))
-                            .child(Button::new(("term", i)).label("Terminal").icon(IconName::SquareTerminal).compact().on_click(cx.listener({
-                                let host = host.clone();
-                                move |this, _, _, cx| this.emit_host(SidebarEvent::OpenTerminal(host.clone()), cx)
-                            })))
-                            .child(Button::new(("sftp", i)).label("SFTP").icon(IconName::FolderOpen).compact().on_click(cx.listener({
-                                let host = host.clone();
-                                move |this, _, _, cx| this.emit_host(SidebarEvent::OpenSftp(host.clone()), cx)
-                            }))),
-                    )
-                    .child(
-                        h_flex()
-                            .gap(px(6.))
-                            .child(Button::new(("edit", i)).label("Sửa").icon(IconName::Settings2).ghost().compact().on_click(cx.listener({
-                                let host = host.clone();
-                                move |this, _, _, cx| this.emit_host(SidebarEvent::Edit(host.clone()), cx)
-                            })))
-                            .child(Button::new(("del", i)).label("Xoá").icon(IconName::Delete).danger().compact().on_click(cx.listener({
-                                let host = host.clone();
-                                move |this, _, _, cx| this.emit_host(SidebarEvent::Delete(host.clone()), cx)
-                            }))),
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .debug_selector(move || format!("#host-action-terminal-{i}"))
+                                    .child(
+                                        Button::new(("term", i))
+                                            .icon(gpui_kit::assets::IconName::SquareTerminal)
+                                            .tooltip("Mở terminal")
+                                            .ghost()
+                                            .compact()
+                                            .on_click(cx.listener({
+                                                let host = host.clone();
+                                                move |this, _, _, cx| {
+                                                    this.emit_host(
+                                                        SidebarEvent::OpenTerminal(host.clone()),
+                                                        cx,
+                                                    )
+                                                }
+                                            })),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .debug_selector(move || format!("#host-action-sftp-{i}"))
+                                    .child(
+                                        Button::new(("sftp", i))
+                                            .icon(gpui_kit::assets::IconName::FolderOpen)
+                                            .tooltip("Duyệt SFTP")
+                                            .ghost()
+                                            .compact()
+                                            .on_click(cx.listener({
+                                                let host = host.clone();
+                                                move |this, _, _, cx| {
+                                                    this.emit_host(
+                                                        SidebarEvent::OpenSftp(host.clone()),
+                                                        cx,
+                                                    )
+                                                }
+                                            })),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .debug_selector(move || format!("#host-action-edit-{i}"))
+                                    .child(
+                                        Button::new(("edit", i))
+                                            .icon(gpui_kit::assets::IconName::SquarePen)
+                                            .tooltip("Sửa host")
+                                            .ghost()
+                                            .compact()
+                                            .on_click(cx.listener({
+                                                let host = host.clone();
+                                                move |this, _, _, cx| {
+                                                    this.emit_host(
+                                                        SidebarEvent::Edit(host.clone()),
+                                                        cx,
+                                                    )
+                                                }
+                                            })),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .debug_selector(move || format!("#host-action-delete-{i}"))
+                                    .child(
+                                        Button::new(("del", i))
+                                            .icon(gpui_kit::assets::IconName::Trash)
+                                            .tooltip("Xoá host")
+                                            .danger()
+                                            .compact()
+                                            .on_click(cx.listener({
+                                                let host = host.clone();
+                                                move |this, _, _, cx| {
+                                                    this.emit_host(
+                                                        SidebarEvent::Delete(host.clone()),
+                                                        cx,
+                                                    )
+                                                }
+                                            })),
+                                    ),
+                            ),
                     )
                     .into_any()
             })
             .collect::<Vec<_>>();
 
+        let list = if items.is_empty() {
+            let message = if has_hosts {
+                "Không tìm thấy host."
+            } else {
+                "Chưa có host nào."
+            };
+            div()
+                .py(px(16.))
+                .text_sm()
+                .text_color(muted)
+                .child(message)
+        } else {
+            div().children(items)
+        };
+
         v_flex()
             .w(px(280.))
             .h_full()
             .p(px(12.))
-            .gap(px(8.))
+            .gap(px(12.))
             .border_r_1()
             .border_color(cx.theme().border)
             .bg(cx.theme().sidebar)
             .child(
                 h_flex()
-                    .items_center()
                     .justify_between()
-                    .gap(px(8.))
                     .child(div().text_xs().text_color(muted).child("Hosts"))
                     .child(
                         Button::new("add-host")
@@ -147,10 +225,19 @@ impl Render for SidebarView {
                             .icon(IconName::Plus)
                             .primary()
                             .compact()
-                            .on_click(cx.listener(|this, _, _, cx| this.emit_host(SidebarEvent::Add, cx))),
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.emit_host(SidebarEvent::Add, cx)
+                            })),
                     ),
             )
             .child(Input::new(&self.query).prefix(Icon::new(IconName::Search)))
-            .child(div().id("sidebar-scroll").flex_1().min_h_0().overflow_y_scroll().children(items))
+            .child(
+                div()
+                    .id("sidebar-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .child(list),
+            )
     }
 }

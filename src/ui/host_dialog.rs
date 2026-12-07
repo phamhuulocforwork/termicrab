@@ -198,8 +198,8 @@ impl gpui_kit::gpui::Render for HostDialog {
             .child(
                 h_flex()
                     .gap(px(12.))
-                    .child(field("Port", &self.port))
-                    .child(field("Tên người dùng", &self.username)),
+                    .child(div().flex_1().child(field("Port", &self.port)))
+                    .child(div().flex_1().child(field("Tên người dùng", &self.username))),
             )
             .child(field("Mật khẩu", &self.password))
             .child(field("Đường dẫn key", &self.key_path))
@@ -213,7 +213,7 @@ impl gpui_kit::gpui::Render for HostDialog {
                     .debug_selector(|| "#dialog-error".to_string())
                     .items_start()
                     .gap(px(8.))
-                    .text_xs()
+                    .text_sm()
                     .text_color(danger)
                     .child(Icon::new(IconName::TriangleAlert))
                     .child(format!("{error}. Kiểm tra lại thông tin rồi thử lại."))

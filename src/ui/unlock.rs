@@ -98,6 +98,11 @@ impl Render for UnlockView {
                 v_flex()
                     .w(px(360.))
                     .gap_3()
+                    .p(px(16.))
+                    .bg(cx.theme().popover)
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .rounded(cx.theme().radius_lg)
                     .child(div().text_xl().child(title))
                     .child(
                         div()
@@ -113,6 +118,7 @@ impl Render for UnlockView {
                         Button::new("unlock-btn")
                             .label(label)
                             .primary()
+                            .w_full()
                             .on_click(cx.listener(|this, _event, _window, cx| {
                                 this.submit(cx);
                             })),

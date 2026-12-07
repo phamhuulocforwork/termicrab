@@ -251,6 +251,7 @@ impl Render for TerminalView {
             .font_family(TERMINAL_FONT_FAMILY)
             .text_size(px(TERMINAL_FONT_SIZE))
             .p(px(12.))
+            .cursor_text()
             .border_1()
             .border_color(if focused { accent } else { border })
             .overflow_hidden()

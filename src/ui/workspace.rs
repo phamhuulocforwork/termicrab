@@ -650,9 +650,11 @@ impl Render for WorkspaceView {
             root = root.child(
                 h_flex()
                     .items_center()
-                    .gap(px(12.))
+                    .gap(px(8.))
                     .px(px(12.))
-                    .py(px(6.))
+                    .py(px(8.))
+                    .border_b_1()
+                    .border_color(cx.theme().danger)
                     .bg(cx.theme().danger)
                     .text_color(cx.theme().danger_foreground)
                     .child(
@@ -688,9 +690,9 @@ impl Render for WorkspaceView {
             root = root.child(
                 h_flex()
                     .items_center()
-                    .gap(px(12.))
+                    .gap(px(8.))
                     .px(px(12.))
-                    .py(px(6.))
+                    .py(px(8.))
                     .bg(cx.theme().colors.list)
                     .border_b_1()
                     .border_color(cx.theme().danger)
@@ -735,9 +737,9 @@ impl Render for WorkspaceView {
             root = root.child(
                 h_flex()
                     .items_center()
-                    .gap(px(12.))
+                    .gap(px(8.))
                     .px(px(12.))
-                    .py(px(6.))
+                    .py(px(8.))
                     .bg(cx.theme().warning)
                     .border_b_1()
                     .border_color(cx.theme().border)
@@ -751,6 +753,7 @@ impl Render for WorkspaceView {
                     .child(
                         Button::new("reconnect")
                             .label("Reconnect")
+                            .warning()
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.reconnect_host(id, cx);
                             })),
@@ -800,8 +803,7 @@ impl Render for WorkspaceView {
             .debug_selector(|| "#tab-strip".to_string())
             .items_center()
             .justify_between()
-            .gap(px(8.))
-            .h(px(36.))
+            .min_h(px(36.))
             .px(px(12.))
             .border_b_1()
             .border_color(cx.theme().border)
@@ -824,7 +826,7 @@ impl Render for WorkspaceView {
                                 .size_full()
                                 .items_center()
                                 .justify_center()
-                                .gap(px(8.))
+                                .gap(px(12.))
                                 .child(
                                     div()
                                         .text_xl()
@@ -852,11 +854,12 @@ impl Render for WorkspaceView {
                 dialogs.push(
                     v_flex()
                         .gap(px(12.))
-                        .p(px(20.))
-                        .bg(cx.theme().background)
+                        .p(px(16.))
+                        .max_w(px(520.))
+                        .bg(cx.theme().popover)
                         .border_1()
                         .border_color(cx.theme().border)
-                        .rounded(px(8.))
+                        .rounded(cx.theme().radius_lg)
                         .child(div().text_sm().child(format!("Host key mới cho {host}")))
                         .child(
                             div()

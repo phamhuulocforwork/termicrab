@@ -14,14 +14,14 @@ pub use unlock::UnlockView;
 
 #[cfg(test)]
 mod tests {
+    use gpui_kit::assets::{AllAssets, IconName};
     use gpui_kit::gpui::AssetSource;
-    use gpui_kit::component::{IconName, IconNamed};
 
     /// Every icon the UI names must exist in the bundled asset source,
     /// otherwise GPUI silently paints nothing.
     #[test]
     fn bundled_icons_resolve() {
-        let assets = gpui_kit::assets::Assets;
+        let assets = AllAssets;
         for icon in [
             IconName::ArrowDown,
             IconName::ArrowUp,
@@ -30,6 +30,7 @@ mod tests {
             IconName::CircleX,
             IconName::Close,
             IconName::Delete,
+            IconName::Download,
             IconName::Eye,
             IconName::EyeOff,
             IconName::Folder,
@@ -39,9 +40,12 @@ mod tests {
             IconName::Replace,
             IconName::Search,
             IconName::Settings2,
+            IconName::SquarePen,
             IconName::SquareTerminal,
             IconName::Sun,
+            IconName::Trash,
             IconName::TriangleAlert,
+            IconName::Upload,
         ] {
             let path = icon.path();
             assert!(

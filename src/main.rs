@@ -23,7 +23,7 @@ fn main() {
     let settings = Settings::load();
 
     gpui_kit::application()
-        .with_assets(gpui_kit::assets::Assets)
+        .with_assets(gpui_kit::assets::AllAssets)
         .run(move |cx: &mut App| {
             // gpui-kit must be initialised before anything else touches a
             // window: it installs the component globals and the Root view.

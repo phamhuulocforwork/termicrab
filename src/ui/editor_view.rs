@@ -427,7 +427,6 @@ impl Render for EditorView {
         };
         let muted = cx.theme().muted_foreground;
         let border = cx.theme().border;
-        let list_hover = cx.theme().list_hover;
 
         let mut root = v_flex()
             .id("editor-view")
@@ -473,7 +472,6 @@ impl Render for EditorView {
                                         .gap(px(12.))
                                         .px(px(12.))
                                         .items_center()
-                                        .hover(|style| style.bg(list_hover))
                                         .child(
                                             div()
                                                 .w(px(48.))
@@ -513,7 +511,14 @@ impl Render for EditorView {
             );
 
         if let Some(error) = error {
-            root = root.child(div().text_color(cx.theme().danger).child(error));
+            root = root.child(
+                div()
+                    .px(px(12.))
+                    .py(px(8.))
+                    .bg(cx.theme().danger)
+                    .text_color(cx.theme().danger_foreground)
+                    .child(error),
+            );
         }
         if let Some(progress) = progress {
             let mut row = h_flex()

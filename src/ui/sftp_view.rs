@@ -344,11 +344,11 @@ impl Render for SftpView {
                             .id(("sftp-entry", ix))
                             .items_center()
                             .gap(px(8.))
-                            .px(px(12.))
-                            .py(px(6.))
+                            .py(px(4.))
                             .border_b_1()
                             .border_color(border)
                             .hover(|style| style.bg(list_hover))
+                            .cursor_pointer()
                             .on_mouse_down(MouseButton::Left, window.listener_for(&this, {
                                 let entry = entry.clone();
                                 move |this: &mut SftpView, event: &MouseDownEvent, window, cx| {
@@ -386,7 +386,7 @@ impl Render for SftpView {
                                     .gap(px(4.))
                                     .child(
                                         Button::new(("sftp-download", ix))
-                                            .icon(IconName::ArrowDown)
+                                            .icon(gpui_kit::assets::IconName::Download)
                                             .tooltip("Tải xuống")
                                             .ghost()
                                             .compact()
@@ -401,7 +401,7 @@ impl Render for SftpView {
                                         actions
                                             .child(
                                                 Button::new(("sftp-rename", ix))
-                                                    .icon(IconName::Replace)
+                                                    .icon(gpui_kit::assets::IconName::SquarePen)
                                                     .tooltip("Đổi tên")
                                                     .ghost()
                                                     .compact()
@@ -422,7 +422,7 @@ impl Render for SftpView {
                                             )
                                             .child(
                                                 Button::new(("sftp-delete", ix))
-                                                    .icon(IconName::Delete)
+                                                    .icon(gpui_kit::assets::IconName::Trash)
                                                     .tooltip("Xoá")
                                                     .ghost()
                                                     .compact()
@@ -451,6 +451,7 @@ impl Render for SftpView {
         );
 
         let sort = self.sort;
+        let header_hover = cx.theme().list_hover;
         let sort_arrow = |key: SortKey| {
             if sort.key == key {
                 if sort.ascending { " ▲" } else { " ▼" }
@@ -461,7 +462,6 @@ impl Render for SftpView {
         let sort_header = h_flex()
             .items_center()
             .gap(px(8.))
-            .px(px(12.))
             .py(px(4.))
             .border_b_1()
             .border_color(cx.theme().border)
@@ -474,6 +474,7 @@ impl Render for SftpView {
                     .flex_1()
                     .min_w_0()
                     .cursor_pointer()
+                    .hover(|style| style.bg(header_hover))
                     .child(format!("Tên{}", sort_arrow(SortKey::Name)))
                     .on_click(cx.listener(|this, _, _, cx| this.toggle_sort(SortKey::Name, cx))),
             )
@@ -483,6 +484,7 @@ impl Render for SftpView {
                     .w(px(88.))
                     .text_right()
                     .cursor_pointer()
+                    .hover(|style| style.bg(header_hover))
                     .child(format!("Kích thước{}", sort_arrow(SortKey::Size)))
                     .on_click(cx.listener(|this, _, _, cx| this.toggle_sort(SortKey::Size, cx))),
             )
