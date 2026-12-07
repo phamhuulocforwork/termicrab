@@ -6,6 +6,12 @@ use gpui_kit::gpui::*;
 use ui::root::RootView;
 
 fn main() {
+    // Opt-in logging for development: `RUST_LOG=warn cargo run`. Without
+    // RUST_LOG the logger stays off, so release runs are unaffected.
+    if std::env::var_os("RUST_LOG").is_some() {
+        env_logger::init();
+    }
+
     // russh and the file dialogs need a Tokio reactor. GPUI polls its own
     // tasks on the main thread, so SSH work is `tokio::spawn`ed from those
     // tasks. Entering the runtime here makes `tokio::spawn` available.

@@ -33,6 +33,23 @@ Lần đầu chương trình hỏi master password để tạo vault. Dữ liệ
 
 Phím tắt clipboard trong terminal (`Ctrl+Shift+C`/`Ctrl+Shift+V`) chưa được triển khai. Mở file: bấm đúp vào file trong trình duyệt SFTP.
 
+## Dev
+
+Vòng lặp phát triển không phải gõ lại `cargo run`:
+
+```sh
+make dev        # rebuild + restart mỗi khi file nguồn thay đổi
+make dev-lint   # chạy clippy liên tục
+```
+
+`make dev` cần `cargo-watch` (`cargo install cargo-watch`). Mỗi lần restart app mất state: phải nhập lại master password, tab và phiên SSH đều đóng.
+
+- `RUST_LOG=warn make dev` bật log (mặc định logger tắt, nên cảnh báo font monospace cũng bị nuốt).
+- `F12` bật/tắt GPUI inspector (chỉ có ở bản debug).
+- `GPUI_VIEW_RETENTION=0` tắt retained mode để so sánh hành vi khi nghi ngờ lỗi hiển thị.
+
+Đừng chạy `make dev` cùng lúc với bản cài `~/.local/bin/termicrab`: cả hai đều mang `app_id` `termicrab`, dễ nhầm cửa sổ.
+
 ## Kiến trúc
 
 ```
