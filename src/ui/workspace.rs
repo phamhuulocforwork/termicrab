@@ -236,7 +236,7 @@ impl WorkspaceView {
     /// is held until `render` can flush it.
     fn notify_error(&mut self, message: impl Into<String>, cx: &mut Context<Self>) {
         self.pending_notices
-            .push(Notification::error(message.into()).title("Lỗi"));
+            .push(Notification::error(message.into()).title("Error"));
         cx.notify();
     }
 
@@ -271,11 +271,11 @@ impl WorkspaceView {
         window.open_alert_dialog(cx, move |alert, _, _| {
             let this = this.clone();
             alert
-                .title("Xoá host?")
-                .description(format!("{name}: toàn bộ cấu hình sẽ mất."))
-                .ok_text("Xoá")
+                .title("Delete host?")
+                .description(format!("{name}: all configuration will be lost."))
+                .ok_text("Delete")
                 .ok_variant(ButtonVariant::Danger)
-                .cancel_text("Huỷ")
+                .cancel_text("Cancel")
                 .on_ok(move |_, _, cx| {
                     this.update(cx, |this, cx| this.delete_host(host_id, cx))
                         .ok();
@@ -308,8 +308,8 @@ impl WorkspaceView {
                         let id = *host_id;
                         let this_handle = cx.entity().downgrade();
                         this.pending_notices.push(
-                            Notification::warning(format!("{name}: kết nối mất"))
-                                .title("Mất kết nối")
+                            Notification::warning(format!("{name}: connection lost"))
+                                .title("Disconnected")
                                 // One toast per host: re-connecting and losing
                                 // the link again replaces it instead of
                                 // stacking duplicates.
@@ -317,7 +317,7 @@ impl WorkspaceView {
                                 .action(move |_, _, _| {
                                     let this_handle = this_handle.clone();
                                     Button::new(format!("reconnect-{id}"))
-                                        .label("Kết nối lại")
+                                        .label("Reconnect")
                                         .warning().cursor_pointer()
                                         .on_click(move |_, _, cx| {
                                             this_handle
@@ -350,7 +350,7 @@ impl WorkspaceView {
     fn delete_host(&mut self, host_id: Uuid, cx: &mut Context<Self>) {
         if let Err(err) = self.vault.remove_host(host_id) {
             self.notify_error(
-                format!("Không xoá được host: {err}. Kiểm tra quyền ghi vào vault rồi thử lại."),
+                format!("Could not delete host: {err}. Check vault write permissions and try again."),
                 cx,
             );
         }
@@ -381,13 +381,13 @@ impl WorkspaceView {
 
     fn open_add_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let dialog = cx.new(|cx| HostDialog::new(HostDialogMode::Add, window, cx));
-        self.watch_dialog(dialog, "Thêm host", window, cx);
+        self.watch_dialog(dialog, "Add host", window, cx);
     }
 
     fn open_edit_dialog(&mut self, host: Host, window: &mut Window, cx: &mut Context<Self>) {
         let dialog = cx.new(|cx| HostDialog::new(HostDialogMode::Edit(host.id), window, cx));
         dialog.update(cx, |dialog, cx| dialog.with_host(&host, window, cx));
-        self.watch_dialog(dialog, "Sửa host", window, cx);
+        self.watch_dialog(dialog, "Edit host", window, cx);
     }
 
     fn watch_dialog(
@@ -716,7 +716,7 @@ impl Render for WorkspaceView {
             .icon(if dark { IconName::Sun } else { IconName::Moon })
             .ghost().cursor_pointer()
             .compact()
-            .tooltip("Chuyển giao diện sáng/tối")
+            .tooltip("Toggle light/dark theme")
             .on_click(cx.listener(move |this, _, window, cx| {
                 let next = if dark { ThemeMode::Light } else { ThemeMode::Dark };
                 Theme::change(next, Some(window), cx);
@@ -725,8 +725,8 @@ impl Render for WorkspaceView {
                 if let Err(error) = settings.save() {
                     this.notify_error(
                         format!(
-                            "Không lưu được lựa chọn giao diện ({error}). \
-                             Kiểm tra quyền ghi thư mục cấu hình."
+                            "Could not save theme preference ({error}). \
+                             Check config directory write permissions."
                         ),
                         cx,
                     );
@@ -779,13 +779,13 @@ impl Render for WorkspaceView {
                                     div()
                                         .text_xl()
                                         .text_color(cx.theme().foreground)
-                                        .child("Chọn một host để bắt đầu"),
+                                        .child("Select a host to get started"),
                                 )
                                 .child(
                                     div()
                                         .text_sm()
                                         .text_color(cx.theme().muted_foreground)
-                                        .child("Bấm + Thêm host để bắt đầu"),
+                                        .child("Click + Add host to get started"),
                                 )
                         })),
                 ),
@@ -809,7 +809,7 @@ impl Render for WorkspaceView {
                         .border_1()
                         .border_color(cx.theme().border)
                         .rounded(cx.theme().radius_lg)
-                        .child(div().text_sm().child(format!("Host key mới cho {host}")))
+                        .child(div().text_sm().child(format!("New host key for {host}")))
                         .child(
                             div()
                                 .text_xs()
@@ -821,7 +821,7 @@ impl Render for WorkspaceView {
                                 .gap(px(8.))
                                 .child(
                                     Button::new(("key-accept", id))
-                                        .label("Chấp nhận")
+                                        .label("Accept")
                                         .primary().cursor_pointer()
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.answer_prompt(id, true, cx)
@@ -829,7 +829,7 @@ impl Render for WorkspaceView {
                                 )
                                 .child(
                                     Button::new(("key-reject", id))
-                                        .label("Từ chối").cursor_pointer()
+                                        .label("Reject").cursor_pointer()
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.answer_prompt(id, false, cx)
                                         })),
@@ -854,7 +854,7 @@ impl Render for WorkspaceView {
                             div()
                                 .text_sm()
                                 .text_color(cx.theme().danger)
-                                .child("Host key đã thay đổi"),
+                                .child("Host key has changed"),
                         )
                         .child(
                             div()
@@ -864,7 +864,7 @@ impl Render for WorkspaceView {
                         )
                         .child(
                             Button::new(("key-warning-dismiss", id))
-                                .label("Đóng")
+                                .label("Close")
                                 .cursor_pointer()
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.dismiss_warning(id, cx)
@@ -1031,7 +1031,7 @@ mod tests {
         let (view, cx) = open_workspace(&mut cx, vault);
 
         view.update_in(cx, |this, _, cx| {
-            this.notify_error("Không kết nối được", cx);
+            this.notify_error("Could not connect", cx);
         });
         cx.run_until_parked();
 

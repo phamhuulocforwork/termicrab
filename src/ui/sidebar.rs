@@ -27,7 +27,7 @@ pub struct SidebarView {
 impl SidebarView {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         Self {
-            query: cx.new(|cx| InputState::new(window, cx).placeholder("Tìm host...")),
+            query: cx.new(|cx| InputState::new(window, cx).placeholder("Search hosts...")),
             hosts: Vec::new(),
             _focus: cx.focus_handle(),
         }
@@ -113,7 +113,7 @@ impl Render for SidebarView {
                                     .child(
                                         Button::new(("term", i))
                                             .icon(gpui_kit::assets::IconName::SquareTerminal)
-                                            .tooltip("Mở terminal")
+                                            .tooltip("Open terminal")
                                             .ghost().cursor_pointer()
                                             .compact()
                                             .on_click(cx.listener({
@@ -133,7 +133,7 @@ impl Render for SidebarView {
                                     .child(
                                         Button::new(("sftp", i))
                                             .icon(gpui_kit::assets::IconName::FolderOpen)
-                                            .tooltip("Duyệt SFTP")
+                                            .tooltip("Browse SFTP")
                                             .ghost().cursor_pointer()
                                             .compact()
                                             .on_click(cx.listener({
@@ -153,7 +153,7 @@ impl Render for SidebarView {
                                     .child(
                                         Button::new(("edit", i))
                                             .icon(gpui_kit::assets::IconName::SquarePen)
-                                            .tooltip("Sửa host")
+                                            .tooltip("Edit host")
                                             .ghost().cursor_pointer()
                                             .compact()
                                             .on_click(cx.listener({
@@ -173,7 +173,7 @@ impl Render for SidebarView {
                                     .child(
                                         Button::new(("del", i))
                                             .icon(gpui_kit::assets::IconName::Trash)
-                                            .tooltip("Xoá host")
+                                            .tooltip("Delete host")
                                             .danger().cursor_pointer()
                                             .compact()
                                             .on_click(cx.listener({
@@ -194,9 +194,9 @@ impl Render for SidebarView {
 
         let list = if items.is_empty() {
             let message = if has_hosts {
-                "Không tìm thấy host."
+                "No hosts match your search."
             } else {
-                "Chưa có host nào."
+                "No hosts yet."
             };
             div()
                 .py(px(16.))
@@ -221,7 +221,7 @@ impl Render for SidebarView {
                     .child(div().text_xs().text_color(muted).child("Hosts"))
                     .child(
                         Button::new("add-host")
-                            .label("Thêm host")
+                            .label("Add host")
                             .icon(IconName::Plus)
                             .primary().cursor_pointer()
                             .compact()

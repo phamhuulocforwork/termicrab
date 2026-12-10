@@ -93,8 +93,8 @@ impl UnlockView {
         };
         if let Err(err) = result {
             window.push_notification(
-                Notification::warning(format!("Không lưu được mật khẩu: {err}"))
-                    .title("Ghi nhớ mật khẩu"),
+                Notification::warning(format!("Could not save password: {err}"))
+                    .title("Remember password"),
                 cx,
             );
         }
@@ -146,7 +146,7 @@ impl Render for UnlockView {
                     .child(Input::new(&self.password_input))
                     .child(
                         Checkbox::new("remember-password")
-                            .label("Ghi nhớ mật khẩu")
+                            .label("Remember password")
                             .checked(self.remember)
                             .on_change(cx.listener(
                                 |this: &mut Self, checked: &bool, _window, cx| {

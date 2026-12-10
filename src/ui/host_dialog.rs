@@ -12,16 +12,16 @@ use crate::secret::SecretString;
 
 pub fn validate(name: &str, address: &str, port: u16, username: &str) -> Result<(), String> {
     if name.trim().is_empty() {
-        return Err("Tên host không được trống".into());
+        return Err("Host name is required".into());
     }
     if address.trim().is_empty() {
-        return Err("Địa chỉ không được trống".into());
+        return Err("Address is required".into());
     }
     if username.trim().is_empty() {
-        return Err("Tên người dùng không được trống".into());
+        return Err("Username is required".into());
     }
     if port == 0 {
-        return Err("Port không hợp lệ".into());
+        return Err("Invalid port".into());
     }
     Ok(())
 }
@@ -33,7 +33,7 @@ pub fn parse_port(raw: &str) -> Result<u16, String> {
         .parse::<u16>()
         .ok()
         .filter(|port| *port != 0)
-        .ok_or_else(|| "Port không hợp lệ".into())
+        .ok_or_else(|| "Invalid port".into())
 }
 
 /// Keep an existing key passphrase when the (masked) field was left blank
@@ -198,18 +198,18 @@ impl gpui_kit::gpui::Render for HostDialog {
             .id("host-dialog")
             .debug_selector(|| "#host-dialog".to_string())
             .gap(px(12.))
-            .child(field("Tên host", &self.name))
-            .child(field("Địa chỉ", &self.address))
+            .child(field("Host name", &self.name))
+            .child(field("Address", &self.address))
             .child(
                 h_flex()
                     .gap(px(12.))
                     .child(div().flex_1().child(field("Port", &self.port)))
-                    .child(div().flex_1().child(field("Tên người dùng", &self.username))),
+                    .child(div().flex_1().child(field("Username", &self.username))),
             )
-            .child(field("Mật khẩu", &self.password))
-            .child(field("Đường dẫn key", &self.key_path))
-            .child(field("Mật khẩu key", &self.key_passphrase))
-            .child(field("Tags (phân cách bằng dấu phẩy)", &self.tags))
+            .child(field("Password", &self.password))
+            .child(field("Key path", &self.key_path))
+            .child(field("Key passphrase", &self.key_passphrase))
+            .child(field("Tags (comma-separated)", &self.tags))
             .child(if error.is_empty() {
                 div().into_any()
             } else {
@@ -221,7 +221,7 @@ impl gpui_kit::gpui::Render for HostDialog {
                     .text_sm()
                     .text_color(danger)
                     .child(Icon::new(IconName::TriangleAlert))
-                    .child(format!("{error}. Kiểm tra lại thông tin rồi thử lại."))
+                    .child(format!("{error}. Check the fields and try again."))
                     .into_any()
             })
             .child(
@@ -230,7 +230,7 @@ impl gpui_kit::gpui::Render for HostDialog {
                     .justify_end()
                     .child(
                         Button::new("cancel-host")
-                            .label("Huỷ").cursor_pointer()
+                            .label("Cancel").cursor_pointer()
                             .ghost().cursor_pointer()
                             .on_click(cx.listener(|_, _, _, cx| cx.emit(HostDialogEvent::Cancel))),
                     )
@@ -239,7 +239,7 @@ impl gpui_kit::gpui::Render for HostDialog {
                             .debug_selector(|| "#save-host".to_string())
                             .child(
                                 Button::new("save-host")
-                                    .label("Lưu")
+                                    .label("Save")
                                     .primary().cursor_pointer()
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.save(window, cx)
@@ -325,7 +325,7 @@ mod tests {
                 .update(cx, |i, cx| i.set_value("example.com", window, cx));
             this.username
                 .update(cx, |i, cx| i.set_value("root", window, cx));
-            this.show_error("Vault đang bị khoá", cx);
+            this.show_error("Vault is locked", cx);
         });
         cx.run_until_parked();
         assert!(

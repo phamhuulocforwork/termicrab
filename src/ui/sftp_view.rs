@@ -233,9 +233,9 @@ impl SftpView {
         let path_input = cx.new(|cx| InputState::new(window, cx).default_value(&start_path));
         let name_input = cx.new(|cx| InputState::new(window, cx).placeholder("Name"));
         let search_name_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Tìm tên file/thư mục…"));
+            cx.new(|cx| InputState::new(window, cx).placeholder("Search file or folder names…"));
         let search_ext_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Đuôi (rs, md)"));
+            cx.new(|cx| InputState::new(window, cx).placeholder("Extension (rs, md)"));
         cx.subscribe_in(&path_input, window, |this, _, event: &InputEvent, window, cx| {
             if matches!(event, InputEvent::PressEnter { .. }) {
                 let path = this.path_input.read(cx).value().trim().to_string();
@@ -301,7 +301,7 @@ impl SftpView {
     fn notify_error(&mut self, message: impl Into<String>, cx: &mut Context<Self>) {
         self.pending_notices.push(
             Notification::error(message.into())
-                .title("Lỗi SFTP")
+                .title("SFTP error")
                 .id1::<SftpView>("sftp-error"),
         );
         cx.notify();
@@ -316,11 +316,11 @@ impl SftpView {
             let this = this.clone();
             let path = path.clone();
             alert
-                .title("Xoá mục này?")
-                .description(format!("{} sẽ bị xoá vĩnh viễn.", path))
-                .ok_text("Xoá")
+                .title("Delete this item?")
+                .description(format!("{} will be permanently deleted.", path))
+                .ok_text("Delete")
                 .ok_variant(ButtonVariant::Danger)
-                .cancel_text("Huỷ")
+                .cancel_text("Cancel")
                 .on_ok(move |_, _, cx| {
                     let target = path.clone();
                     let _ = this.update(cx, |this, cx| this.mutate(FileOp::Delete(target), cx));
@@ -496,12 +496,12 @@ impl SftpView {
             return;
         }
         if !is_text_previewable(&entry.name, entry.len) {
-            self.notify_error("Không xem được file này dạng tab", cx);
+            self.notify_error("Can't open this file as a tab", cx);
             return;
         }
         let body = popup_body_for(entry.clone(), self.client.clone(), window, cx);
         let PopupBody::Text(editor) = body else {
-            self.notify_error("Không xem được file này dạng tab", cx);
+            self.notify_error("Can't open this file as a tab", cx);
             return;
         };
         cx.emit(SftpEvent::OpenFileInTab {
@@ -866,9 +866,9 @@ impl Render for SftpView {
                 .text_sm()
                 .text_color(cx.theme().muted_foreground)
                 .child(if only_hidden {
-                    "Thư mục chỉ có file ẩn — bấm nút con mắt để hiện."
+                    "Directory only has hidden files — click the eye button to show them."
                 } else {
-                    "Thư mục trống."
+                    "Directory is empty."
                 })
         });
 
@@ -993,7 +993,7 @@ impl Render for SftpView {
                                         .child(
                                             Button::new(("sftp-download", ix))
                                                 .icon(gpui_kit::assets::IconName::Download)
-                                                .tooltip("Tải xuống")
+                                                .tooltip("Download")
                                                 .ghost().cursor_pointer()
                                                 .compact()
                                                 .on_click(window.listener_for(&entity, {
@@ -1011,7 +1011,7 @@ impl Render for SftpView {
                                                         .child(
                                                             Button::new(("sftp-preview", ix))
                                                                 .icon(IconName::Eye)
-                                                                .tooltip("Xem nội dung")
+                                                                .tooltip("View contents")
                                                                 .ghost().cursor_pointer()
                                                                 .compact()
                                                                 .on_click(window.listener_for(&entity, {
@@ -1027,7 +1027,7 @@ impl Render for SftpView {
                                                         .child(
                                                             Button::new(("sftp-rename", ix))
                                                                 .icon(gpui_kit::assets::IconName::SquarePen)
-                                                                .tooltip("Đổi tên")
+                                                                .tooltip("Rename")
                                                                 .ghost().cursor_pointer()
                                                                 .compact()
                                                                 .on_click(window.listener_for(&entity, {
@@ -1035,7 +1035,7 @@ impl Render for SftpView {
                                                                     move |this: &mut SftpView, _, _, cx| {
                                                                         let name = this.name_input.read(cx).value().trim().to_string();
                                                                         if name.is_empty() {
-                                                                            this.notify_error("Nhập tên mới", cx);
+                                                                            this.notify_error("Enter a new name", cx);
                                                                             return;
                                                                         }
                                                                         let from = entry.path.clone();
@@ -1047,7 +1047,7 @@ impl Render for SftpView {
                                                         .child(
                                                             Button::new(("sftp-delete", ix))
                                                                 .icon(gpui_kit::assets::IconName::Trash)
-                                                                .tooltip("Xoá")
+                                                                .tooltip("Delete")
                                                                 .ghost().cursor_pointer()
                                                                 .compact()
                                                                 .on_click(window.listener_for(&entity, {
@@ -1117,7 +1117,7 @@ impl Render for SftpView {
             .border_color(cx.theme().border)
             .text_xs()
             .text_color(cx.theme().muted_foreground)
-            // Empty column so "Tên" lines up with the icons in the rows.
+            // Empty column so "Name" lines up with the icons in the rows.
             .child(div().w(px(32.)))
             .child(
                 div()
@@ -1126,7 +1126,7 @@ impl Render for SftpView {
                     .min_w_0()
                     .cursor_pointer()
                     .hover(|style| style.bg(header_hover))
-                    .child(format!("Tên{}", sort_arrow(SortKey::Name)))
+                    .child(format!("Name{}", sort_arrow(SortKey::Name)))
                     .on_click(cx.listener(|this, _, _, cx| this.toggle_sort(SortKey::Name, cx))),
             )
             .child(
@@ -1137,7 +1137,7 @@ impl Render for SftpView {
                     .text_right()
                     .cursor_pointer()
                     .hover(|style| style.bg(header_hover))
-                    .child(format!("Kích thước{}", sort_arrow(SortKey::Size)))
+                    .child(format!("Size{}", sort_arrow(SortKey::Size)))
                     .on_click(cx.listener(|this, _, _, cx| this.toggle_sort(SortKey::Size, cx))),
             )
             .child(div().w(px(152.)));
@@ -1165,7 +1165,7 @@ impl Render for SftpView {
                     .child(
                         Button::new("sftp-up")
                             .icon(IconName::ChevronUp)
-                            .tooltip("Lên thư mục cha")
+                            .tooltip("Go to parent directory")
                             .ghost().cursor_pointer()
                             .compact()
                             .on_click(cx.listener(|this, _, window, cx| {
@@ -1187,9 +1187,9 @@ impl Render for SftpView {
                         Button::new("sftp-hidden")
                             .icon(if hidden { IconName::Eye } else { IconName::EyeOff })
                             .tooltip(if hidden {
-                                "Đang hiện file ẩn"
+                                "Showing hidden files"
                             } else {
-                                "Đang ẩn file ẩn"
+                                "Hiding hidden files"
                             })
                             .ghost().cursor_pointer()
                             .compact()
@@ -1211,9 +1211,9 @@ impl Render for SftpView {
                                 Button::new("sftp-search-regex")
                                     .icon(IconName::Replace)
                                     .tooltip(if self.search_regex {
-                                        "Regex bật — bấm để tìm chuỗi thường"
+                                        "Regex on — click to search as plain text"
                                     } else {
-                                        "Regex tắt — bấm để tìm theo biểu thức"
+                                        "Regex off — click to search with an expression"
                                     })
                                     .when(!self.search_regex, |button| button.ghost())
                                     .cursor_pointer()
@@ -1243,7 +1243,7 @@ impl Render for SftpView {
                             div()
                                 .text_xs()
                                 .text_color(cx.theme().muted_foreground)
-                                .child("Đang tìm…"),
+                                .child("Searching…"),
                         )
                     })
                     .when(searching && self.search_truncated, |this| {
@@ -1252,7 +1252,7 @@ impl Render for SftpView {
                                 .text_xs()
                                 .text_color(cx.theme().muted_foreground)
                                 .child(format!(
-                                    "Hơn {SEARCH_LIMIT} kết quả — thu hẹp từ khóa."
+                                    "More than {SEARCH_LIMIT} results — narrow your search."
                                 )),
                         )
                     }),
@@ -1266,13 +1266,13 @@ impl Render for SftpView {
                             div()
                                 .text_xs()
                                 .text_color(cx.theme().muted_foreground)
-                                .child("Tên:"),
+                                .child("Name:"),
                         )
                         .child(div().flex_1().min_w_0().child(Input::new(&self.name_input)))
                         .child(
                             Button::new("sftp-upload")
                                 .icon(IconName::ArrowUp)
-                                .tooltip(format!("Tải lên vào {target}"))
+                                .tooltip(format!("Upload to {target}"))
                                 .ghost().cursor_pointer()
                                 .compact()
                                 .on_click(cx.listener(|this, _, _, cx| this.upload(cx))),
@@ -1280,13 +1280,13 @@ impl Render for SftpView {
                         .child(
                             Button::new("sftp-mkdir")
                                 .icon(IconName::Folder)
-                                .tooltip(format!("Tạo thư mục trong {target}"))
+                                .tooltip(format!("Create folder in {target}"))
                                 .ghost().cursor_pointer()
                                 .compact()
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     let name = this.name_input.read(cx).value().trim().to_string();
                                     if name.is_empty() {
-                                        this.notify_error("Nhập tên thư mục", cx);
+                                        this.notify_error("Enter a folder name", cx);
                                         return;
                                     }
                                     let path = this.target_dir();

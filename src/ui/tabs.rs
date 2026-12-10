@@ -89,7 +89,7 @@ impl Render for TabStrip {
                 .child(
                     Button::new(("close-tab", i))
                         .icon(IconName::Close)
-                        .tooltip("Đóng tab")
+                        .tooltip("Close tab")
                         .ghost()
                         .cursor_pointer()
                         .compact()

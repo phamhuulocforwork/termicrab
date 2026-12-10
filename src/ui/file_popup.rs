@@ -174,7 +174,7 @@ impl FilePopup {
             actions = actions.child(
                 Button::new("file-popup-to-tab")
                     .icon(IconName::ExternalLink)
-                    .tooltip("Mở trong tab")
+                    .tooltip("Open in tab")
                     .ghost()
                     .cursor_pointer()
                     .compact()
@@ -197,7 +197,7 @@ impl FilePopup {
                     } else {
                         IconName::Maximize2
                     })
-                    .tooltip(if maximized { "Thu nhỏ" } else { "Phóng to" })
+                    .tooltip(if maximized { "Restore" } else { "Maximize" })
                     .ghost()
                     .cursor_pointer()
                     .compact()
@@ -206,7 +206,7 @@ impl FilePopup {
             .child(
                 Button::new("file-popup-close")
                     .icon(IconName::Close)
-                    .tooltip("Đóng")
+                    .tooltip("Close")
                     .ghost()
                     .cursor_pointer()
                     .compact()
@@ -385,7 +385,7 @@ impl Render for FilePopup {
                             .size(px(40.))
                             .text_color(tint),
                     )
-                    .child(div().text_sm().child("Không xem trước được tệp này"))
+                    .child(div().text_sm().child("Can't preview this file"))
                     .child(
                         div()
                             .text_xs()
@@ -394,7 +394,7 @@ impl Render for FilePopup {
                     )
                     .child(
                         Button::new("file-popup-download")
-                            .label("Tải xuống")
+                            .label("Download")
                             .icon(IconName::Download)
                             .small()
                             .on_click(move |_, _, cx| {

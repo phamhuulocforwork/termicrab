@@ -61,7 +61,7 @@ pub async fn key_is_allowed(
 /// the sentence must not offer to accept the new key.
 pub fn host_key_changed_message(host: &str, fingerprint: &str, known_hosts: &str) -> String {
     format!(
-        "Host key của {host} đã thay đổi ({fingerprint}). Kết nối bị từ chối vì không khớp bản đã lưu. Nếu bạn vừa xoay key trên server, xoá dòng của host này trong {known_hosts}."
+        "Host key for {host} has changed ({fingerprint}). The connection was refused because it does not match the saved key. If you rotated the key on the server, delete this host's line in {known_hosts}."
     )
 }
 
@@ -148,7 +148,7 @@ mod tests {
         let lower = message.to_lowercase();
         assert!(message.contains("SHA256:abc"));
         assert!(message.contains("/tmp/known_hosts"));
-        assert!(lower.contains("từ chối"));
-        assert!(!lower.contains("chấp nhận"));
+        assert!(lower.contains("refused"));
+        assert!(!lower.contains("accept"));
     }
 }

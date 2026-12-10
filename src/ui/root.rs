@@ -104,7 +104,7 @@ impl RootView {
                 }
                 Err(err) => {
                     window.push_notification(
-                        Notification::error(format!("Không tạo được vault dev: {err}"))
+                        Notification::error(format!("Could not create dev vault: {err}"))
                             .title("TERMICRAB_SKIP_UNLOCK"),
                         cx,
                     );
@@ -118,8 +118,8 @@ impl RootView {
                     // retry it, and say why the lock screen appeared.
                     let _ = keystore::clear();
                     window.push_notification(
-                        Notification::warning("Nhập lại mật khẩu để mở khoá.")
-                            .title("Mật khẩu đã lưu không còn đúng")
+                        Notification::warning("Enter your password again to unlock.")
+                            .title("Saved password is no longer valid")
                             .id1::<RootView>("stale-remembered-password"),
                         cx,
                     );

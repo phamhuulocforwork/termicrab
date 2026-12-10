@@ -128,7 +128,7 @@ impl EditorView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let search_input = cx.new(|cx| InputState::new(window, cx).placeholder("Tìm kiếm (regex)"));
+        let search_input = cx.new(|cx| InputState::new(window, cx).placeholder("Search (regex)"));
         cx.subscribe_in(&search_input, window, |this, _, event: &InputEvent, window, cx| {
             if matches!(event, InputEvent::PressEnter { .. }) {
                 let query = this.search_input.read(cx).value().to_string();
@@ -181,7 +181,7 @@ impl EditorView {
     fn notify_error(&mut self, message: impl Into<String>, cx: &mut Context<Self>) {
         self.pending_notices.push(
             Notification::error(message.into())
-                .title("Lỗi editor")
+                .title("Editor error")
                 .id1::<EditorView>("editor-error"),
         );
         cx.notify();
@@ -430,10 +430,10 @@ impl Render for EditorView {
         let path = self.document.path.clone();
         let total_len = self.document.total_len;
         let match_label = if self.matches.is_empty() {
-            "Không có kết quả tìm kiếm".to_string()
+            "No search results".to_string()
         } else {
             format!(
-                "Kết quả {}/{}",
+                "Match {}/{}",
                 self.current_match.map(|index| index + 1).unwrap_or(0),
                 self.matches.len()
             )
@@ -454,13 +454,13 @@ impl Render for EditorView {
                     .child(
                         Button::new("editor-prev")
                             .icon(IconName::ChevronUp)
-                            .tooltip("Kết quả trước")
+                            .tooltip("Previous match")
                             .on_click(cx.listener(|this, _, _, cx| this.step_match(-1, cx))),
                     )
                     .child(
                         Button::new("editor-next")
                             .icon(IconName::ChevronDown)
-                            .tooltip("Kết quả sau")
+                            .tooltip("Next match")
                             .on_click(cx.listener(|this, _, _, cx| this.step_match(1, cx))),
                     )
                     .child(
@@ -524,7 +524,7 @@ impl Render for EditorView {
             if let Some(token) = cancel {
                 row = row.child(
                     Button::new("editor-cancel")
-                        .label("Huỷ").cursor_pointer()
+                        .label("Cancel").cursor_pointer()
                         .on_click(cx.listener(move |_, _, _, _| token.cancel())),
                 );
             }
@@ -550,7 +550,7 @@ impl Render for EditorView {
                     div()
                         .text_xs()
                         .text_color(muted)
-                        .child(format!("{line_count} dòng · {total_len} bytes")),
+                        .child(format!("{line_count} lines · {total_len} bytes")),
                 )
                 .child(div().text_xs().text_color(cx.theme().foreground).child(match_label)),
         );
