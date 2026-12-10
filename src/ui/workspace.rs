@@ -17,14 +17,17 @@ use uuid::Uuid;
 use crate::{
     host::Host,
     settings::Settings,
-    ssh::{KeyPrompt, Pty, SftpClient, SshSession},
+    ssh::{
+        known_hosts::{host_key_changed_message, known_hosts_path},
+        HostKeyChanged, KeyPrompt, Pty, SftpClient, SshSession,
+    },
     terminal::TerminalEngine,
     vault::Vault,
 };
 
 use super::{
     host_dialog::{HostDialog, HostDialogEvent, HostDialogMode},
-    sftp_view::SftpView,
+    sftp_view::{SftpEvent, SftpView},
     sidebar::{SidebarEvent, SidebarView},
     tabs::{AppTab, TabKind, TabStrip, TabsEvent},
     terminal_view::TerminalView,
@@ -41,6 +44,9 @@ struct PendingSftp {
 enum TabRequest {
     Terminal,
     Sftp(String),
+    /// A preview tab; it keeps `requests` aligned with `tabs` but is not
+    /// reopened after a reconnect (it is just a file view).
+    File,
 }
 
 pub struct WorkspaceView {
@@ -55,6 +61,8 @@ pub struct WorkspaceView {
     /// Host-key prompts are queued so a second request cannot overwrite an
     /// unanswered first one. The id addresses one entry from its buttons.
     pending_prompt: Vec<(u64, KeyPrompt)>,
+    /// Changed-key warnings. Same overlay as prompts, but only a dismiss button.
+    pending_warnings: Vec<(u64, String)>,
     next_prompt_id: u64,
     pending_sftp: Vec<PendingSftp>,
     disconnected: Vec<Uuid>,
@@ -91,6 +99,7 @@ impl WorkspaceView {
             tab_strip,
             notice_tx,
             pending_prompt: Vec::new(),
+            pending_warnings: Vec::new(),
             next_prompt_id: 0,
             pending_sftp: Vec::new(),
             disconnected: Vec::new(),
@@ -147,6 +156,28 @@ impl WorkspaceView {
         self.pending_notices
             .push(Notification::error(message.into()).title("Lỗi"));
         cx.notify();
+    }
+
+    /// A changed host key is a warning, not a generic connection toast.
+    fn report_connect_failure(
+        &mut self,
+        host_id: Uuid,
+        host_name: &str,
+        err: anyhow::Error,
+        cx: &mut Context<Self>,
+    ) {
+        self.mark_disconnected(host_id);
+        if let Some(changed) = err.downcast_ref::<HostKeyChanged>() {
+            let path = known_hosts_path()
+                .map(|path| path.display().to_string())
+                .unwrap_or_else(|_| "known_hosts".to_string());
+            let body = host_key_changed_message(host_name, &changed.fingerprint, &path);
+            self.next_prompt_id = self.next_prompt_id.wrapping_add(1);
+            self.pending_warnings.push((self.next_prompt_id, body));
+            cx.notify();
+        } else {
+            self.notify_error(format!("{host_name}: {err}"), cx);
+        }
     }
 
     /// Deleting a host is destructive and irreversible, so it goes through a
@@ -257,6 +288,7 @@ impl WorkspaceView {
                 kind: match &tab.kind {
                     TabKind::Terminal(view) => TabKind::Terminal(view.clone()),
                     TabKind::Sftp(view) => TabKind::Sftp(view.clone()),
+                    TabKind::File(view) => TabKind::File(view.clone()),
                 },
             })
             .collect();
@@ -334,8 +366,7 @@ impl WorkspaceView {
                 Ok(session) => session,
                 Err(err) => {
                     let _ = this.update(cx, |this, cx| {
-                        this.mark_disconnected(host.id);
-                        this.notify_error(format!("{}: {}", host.name, err), cx);
+                        this.report_connect_failure(host.id, &host.name, err, cx);
                     });
                     return;
                 }
@@ -448,6 +479,7 @@ impl WorkspaceView {
             match spec {
                 TabRequest::Terminal => self.open_host_terminal(host.clone(), cx),
                 TabRequest::Sftp(path) => self.open_host_sftp_at(host.clone(), path, cx),
+                TabRequest::File => {}
             }
         }
         self.sync_tabs(cx);
@@ -463,8 +495,7 @@ impl WorkspaceView {
                 Ok(session) => session,
                 Err(err) => {
                     let _ = this.update(cx, |this, cx| {
-                        this.mark_disconnected(host_id);
-                        this.notify_error(format!("{name}: {err}"), cx);
+                        this.report_connect_failure(host_id, &name, err, cx);
                     });
                     return;
                 }
@@ -502,6 +533,23 @@ impl WorkspaceView {
     ) {
         let PendingSftp { host_id, host_name, client, path } = pending;
         let view = cx.new(|cx| SftpView::new(client, path.clone(), window, cx));
+        // The browser cannot create tabs itself; it asks, and the tab is added
+        // here with the host it belongs to.
+        cx.subscribe_in(&view, window, move |this, _, event: &SftpEvent, _, cx| {
+            match event {
+                SftpEvent::OpenFileInTab { name, editor } => {
+                    this.tabs.push(AppTab {
+                        host_id,
+                        title: name.clone(),
+                        kind: TabKind::File(editor.clone()),
+                    });
+                    this.requests.push(TabRequest::File);
+                    this.active = Some(this.tabs.len() - 1);
+                    this.sync_tabs(cx);
+                }
+            }
+        })
+        .detach();
         self.tabs.push(AppTab {
             host_id,
             title: format!("{host_name} — SFTP"),
@@ -510,6 +558,11 @@ impl WorkspaceView {
         self.requests.push(TabRequest::Sftp(path));
         self.active = Some(self.tabs.len() - 1);
         self.sync_tabs(cx);
+    }
+
+    fn dismiss_warning(&mut self, id: u64, cx: &mut Context<Self>) {
+        self.pending_warnings.retain(|(warning_id, _)| *warning_id != id);
+        cx.notify();
     }
 
     fn answer_prompt(&mut self, id: u64, accept: bool, cx: &mut Context<Self>) {
@@ -560,6 +613,7 @@ impl Render for WorkspaceView {
         let content = self.tabs.get(self.active.unwrap_or(0)).map(|tab| match &tab.kind {
             TabKind::Terminal(view) => div().size_full().child(view.clone()),
             TabKind::Sftp(view) => div().size_full().child(view.clone()),
+            TabKind::File(view) => div().size_full().child(view.clone()),
         });
 
         let mut root = v_flex()
@@ -655,8 +709,9 @@ impl Render for WorkspaceView {
 
         // Overlays must be added *after* the main content: GPUI paints children
         // in insertion order, so adding them earlier buries the dialog under it.
-        if !self.pending_prompt.is_empty() {
-            let mut dialogs = Vec::with_capacity(self.pending_prompt.len());
+        if !self.pending_prompt.is_empty() || !self.pending_warnings.is_empty() {
+            let mut dialogs: Vec<gpui_kit::gpui::AnyElement> =
+                Vec::with_capacity(self.pending_prompt.len() + self.pending_warnings.len());
             for (id, prompt) in &self.pending_prompt {
                 let id = *id;
                 let host = prompt.host.clone();
@@ -695,7 +750,43 @@ impl Render for WorkspaceView {
                                             this.answer_prompt(id, false, cx)
                                         })),
                                 ),
-                        ),
+                        )
+                        .into_any_element(),
+                );
+            }
+            for (id, message) in &self.pending_warnings {
+                let id = *id;
+                let message = message.clone();
+                dialogs.push(
+                    v_flex()
+                        .gap(px(12.))
+                        .p(px(16.))
+                        .max_w(px(520.))
+                        .bg(cx.theme().popover)
+                        .border_1()
+                        .border_color(cx.theme().border)
+                        .rounded(cx.theme().radius_lg)
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(cx.theme().danger)
+                                .child("Host key đã thay đổi"),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(message),
+                        )
+                        .child(
+                            Button::new(("key-warning-dismiss", id))
+                                .label("Đóng")
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.dismiss_warning(id, cx)
+                                })),
+                        )
+                        .into_any_element(),
                 );
             }
             root = root.child(
@@ -804,7 +895,7 @@ mod tests {
             "example.com",
             22,
             "u",
-            AuthMethod::Password("pw".into()),
+            AuthMethod::Password(crate::secret::SecretString::new("pw")),
         );
         let host_id = host.id;
         vault.add_host(host.clone()).unwrap();

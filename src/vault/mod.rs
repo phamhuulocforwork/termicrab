@@ -5,6 +5,7 @@ use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use uuid::Uuid;
+use zeroize::Zeroizing;
 
 #[derive(Default, Clone, Serialize, Deserialize)]
 struct VaultData {
@@ -20,7 +21,7 @@ struct VaultData {
 pub struct Vault {
     path: PathBuf,
     salt: [u8; crypto::SALT_LEN],
-    key: [u8; 32],
+    key: Zeroizing<[u8; 32]>,
     data: VaultData,
 }
 
@@ -84,8 +85,8 @@ impl Vault {
             .map_err(|_| anyhow!("vault file is corrupted"))?;
 
         let key = crypto::derive_key(master_password, &salt)?;
-        let plaintext = crypto::decrypt(&key, ciphertext)?;
-        let data: VaultData = serde_json::from_slice(&plaintext)?;
+        let plaintext = Zeroizing::new(crypto::decrypt(&key, ciphertext)?);
+        let data: VaultData = serde_json::from_slice(plaintext.as_ref())?;
 
         Ok(Self {
             path,
@@ -96,8 +97,8 @@ impl Vault {
     }
 
     fn save(&self) -> Result<()> {
-        let plaintext = serde_json::to_vec(&self.data)?;
-        let ciphertext = crypto::encrypt(&self.key, &plaintext)?;
+        let plaintext = Zeroizing::new(serde_json::to_vec(&self.data)?);
+        let ciphertext = crypto::encrypt(&self.key, plaintext.as_ref())?;
         let mut out = Vec::with_capacity(crypto::SALT_LEN + ciphertext.len());
         out.extend_from_slice(&self.salt);
         out.extend_from_slice(&ciphertext);
@@ -137,6 +138,7 @@ impl Vault {
 mod tests {
     use super::*;
     use crate::host::{AuthMethod, Host};
+    use crate::secret::SecretString;
 
     struct TempVault {
         dir: PathBuf,
@@ -166,7 +168,7 @@ mod tests {
             "example.com",
             22,
             "root",
-            AuthMethod::Password("pw".into()),
+            AuthMethod::Password(SecretString::new("pw")),
         )
     }
 
@@ -188,6 +190,42 @@ mod tests {
         let tmp = TempVault::new();
         Vault::create_at(tmp.path(), "correct horse").unwrap();
         assert!(Vault::unlock_at(tmp.path(), "nope").is_err());
+    }
+
+    #[test]
+    fn legacy_vault_json_deserializes_plain_string_secrets() {
+        let json = r#"{
+            "id": "550e8400-e29b-41d4-a716-446655440000",
+            "name": "box",
+            "address": "example.com",
+            "port": 22,
+            "username": "root",
+            "auth": {
+                "PrivateKey": {
+                    "path": "/tmp/id_ed25519",
+                    "passphrase": "key-pass"
+                }
+            },
+            "tags": []
+        }"#;
+        let host: Host = serde_json::from_str(json).unwrap();
+        match &host.auth {
+            AuthMethod::PrivateKey { passphrase, .. } => {
+                assert_eq!(passphrase.as_ref().map(|p| p.as_ref()), Some("key-pass"));
+            }
+            AuthMethod::Password(_) => panic!("expected private key auth"),
+        }
+
+        let tmp = TempVault::new();
+        let mut vault = Vault::create_at(tmp.path(), "vault-pass").unwrap();
+        vault.add_host(host).unwrap();
+        let opened = Vault::unlock_at(tmp.path(), "vault-pass").unwrap();
+        match &opened.hosts()[0].auth {
+            AuthMethod::PrivateKey { passphrase, .. } => {
+                assert_eq!(passphrase.as_ref().map(|p| p.as_ref()), Some("key-pass"));
+            }
+            AuthMethod::Password(_) => panic!("expected private key auth"),
+        }
     }
 
     #[test]

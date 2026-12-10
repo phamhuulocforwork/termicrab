@@ -8,6 +8,7 @@ use gpui_kit::component::{ActiveTheme, Icon, IconName, h_flex, v_flex};
 use uuid::Uuid;
 
 use crate::host::{AuthMethod, Host};
+use crate::secret::SecretString;
 
 pub fn validate(name: &str, address: &str, port: u16, username: &str) -> Result<(), String> {
     if name.trim().is_empty() {
@@ -37,12 +38,12 @@ pub fn parse_port(raw: &str) -> Result<u16, String> {
 
 /// Keep an existing key passphrase when the (masked) field was left blank
 /// while editing a key-based host.
-pub fn resolve_passphrase(entered: &str, original: Option<&str>) -> Option<String> {
+pub fn resolve_passphrase(entered: &str, original: Option<&SecretString>) -> Option<SecretString> {
     let entered = entered.trim();
     if entered.is_empty() {
-        original.map(str::to_string)
+        original.cloned()
     } else {
-        Some(entered.to_string())
+        Some(SecretString::new(entered))
     }
 }
 
@@ -70,7 +71,7 @@ pub struct HostDialog {
     key_passphrase: Entity<InputState>,
     tags: Entity<InputState>,
     error: Option<String>,
-    original_passphrase: Option<String>,
+    original_passphrase: Option<SecretString>,
     _focus: FocusHandle,
 }
 
@@ -94,8 +95,10 @@ impl HostDialog {
 
     pub fn with_host(&mut self, host: &Host, window: &mut Window, cx: &mut Context<Self>) {
         let pass = match &host.auth {
-            AuthMethod::Password(p) => p.clone(),
-            AuthMethod::PrivateKey { passphrase, .. } => passphrase.clone().unwrap_or_default(),
+            AuthMethod::Password(p) => p.to_string(),
+            AuthMethod::PrivateKey { passphrase, .. } => {
+                passphrase.as_ref().map(|p| p.to_string()).unwrap_or_default()
+            }
         };
         let key_path = match &host.auth {
             AuthMethod::PrivateKey { path, .. } => path.clone(),
@@ -143,12 +146,14 @@ impl HostDialog {
         }
         let key_path = self.key_path.read(cx).value().trim().to_string();
         let auth = if key_path.is_empty() {
-            AuthMethod::Password(self.password.read(cx).value().to_string())
+            AuthMethod::Password(SecretString::new(
+                self.password.read(cx).value().to_string(),
+            ))
         } else {
             let pass = self.key_passphrase.read(cx).value().to_string();
             AuthMethod::PrivateKey {
                 path: key_path,
-                passphrase: resolve_passphrase(&pass, self.original_passphrase.as_deref()),
+                passphrase: resolve_passphrase(&pass, self.original_passphrase.as_ref()),
             }
         };
         let tags = self
@@ -248,6 +253,7 @@ impl gpui_kit::gpui::Render for HostDialog {
 #[cfg(test)]
 mod tests {
     use super::{parse_port, resolve_passphrase, validate};
+    use crate::secret::SecretString;
 
     #[test]
     fn validate_rejects_empty_fields() {
@@ -354,9 +360,19 @@ mod tests {
 
     #[test]
     fn blank_passphrase_keeps_original() {
-        assert_eq!(resolve_passphrase("", Some("secret")), Some("secret".to_string()));
-        assert_eq!(resolve_passphrase("   ", Some("secret")), Some("secret".to_string()));
-        assert_eq!(resolve_passphrase("new", Some("secret")), Some("new".to_string()));
+        let original = SecretString::new("secret");
+        assert_eq!(
+            resolve_passphrase("", Some(&original)),
+            Some(SecretString::new("secret"))
+        );
+        assert_eq!(
+            resolve_passphrase("   ", Some(&original)),
+            Some(SecretString::new("secret"))
+        );
+        assert_eq!(
+            resolve_passphrase("new", Some(&original)),
+            Some(SecretString::new("new"))
+        );
         assert_eq!(resolve_passphrase("", None), None);
     }
 }

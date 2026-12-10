@@ -53,6 +53,7 @@ uuid = { version = "1", features = ["v4", "serde"] }
 anyhow = "1"
 directories = "5"
 env_logger = "0.11.12"
+zeroize = { version = "1", features = ["serde"] }
 
 
 [dev-dependencies]

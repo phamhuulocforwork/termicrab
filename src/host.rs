@@ -1,3 +1,4 @@
+use crate::secret::SecretString;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -5,12 +6,12 @@ use uuid::Uuid;
 /// the encrypted vault file -- never written to disk in plaintext.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum AuthMethod {
-    Password(String),
+    Password(SecretString),
     PrivateKey {
         /// Path to the key file on disk (the key itself is NOT copied into
         /// the vault, only the path + optional passphrase).
         path: String,
-        passphrase: Option<String>,
+        passphrase: Option<SecretString>,
     },
 }
 

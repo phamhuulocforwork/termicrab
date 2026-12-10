@@ -108,7 +108,7 @@ impl Lab {
     }
 
     pub fn password_auth(&self, user: &str) -> AuthMethod {
-        AuthMethod::Password(self.password(user))
+        AuthMethod::Password(termicrab::secret::SecretString::new(self.password(user)))
     }
 
     pub fn primary_host(&self, user: &str, auth: AuthMethod) -> Host {

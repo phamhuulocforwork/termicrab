@@ -38,7 +38,10 @@ async fn wrong_password_is_rejected() -> Result<()> {
         return Ok(());
     };
     let result = lab
-        .connect("testuser", AuthMethod::Password("definitely-wrong".into()))
+        .connect(
+            "testuser",
+            AuthMethod::Password(termicrab::secret::SecretString::new("definitely-wrong")),
+        )
         .await;
     assert!(result.is_err(), "a wrong password must not authenticate");
     Ok(())

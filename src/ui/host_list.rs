@@ -91,7 +91,13 @@ impl HostListView {
         }
 
         // Fixed port 22 + password auth to keep the form short.
-        let host = Host::new(name, address, 22, username, AuthMethod::Password(password));
+        let host = Host::new(
+            name,
+            address,
+            22,
+            username,
+            AuthMethod::Password(crate::secret::SecretString::new(password)),
+        );
         match self.vault.add_host(host) {
             Ok(()) => {
                 self.status = None;
@@ -121,7 +127,8 @@ impl HostListView {
         cx.spawn(async move |this, cx| {
             let result = tokio::spawn(async move {
                 let (tx, rx) = tokio::sync::oneshot::channel();
-                tx.send(true)
+                // This view has no host-key dialog, so an unknown key is refused.
+                tx.send(false)
                     .map_err(|_| anyhow::anyhow!("host-key approval channel closed"))?;
                 let session = SshSession::connect(&host, rx).await?;
                 let conn = SftpClient::open(session.handle.clone()).await?;

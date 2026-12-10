@@ -1,4 +1,6 @@
 pub mod editor_view;
+pub mod file_icons;
+pub mod file_popup;
 pub mod host_dialog;
 pub mod host_list;
 pub mod root;
@@ -33,6 +35,17 @@ mod tests {
             IconName::Download,
             IconName::Eye,
             IconName::EyeOff,
+            IconName::File,
+            IconName::FileArchive,
+            IconName::FileBox,
+            IconName::FileBraces,
+            IconName::FileCode,
+            IconName::FileCog,
+            IconName::FileImage,
+            IconName::FileMusic,
+            IconName::FileSpreadsheet,
+            IconName::FileText,
+            IconName::FileVideoCamera,
             IconName::Folder,
             IconName::FolderOpen,
             IconName::Moon,

@@ -1,8 +1,10 @@
 //! Integrated SFTP file browser: a lazily expanded directory tree whose files
-//! open in a preview dialog instead of a tab.
+//! open in a floating preview window instead of a tab.
 
 use std::{
+    cell::Cell,
     collections::{HashMap, HashSet},
+    rc::Rc,
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -11,20 +13,35 @@ use std::{
 
 use gpui_kit::gpui::prelude::*;
 use gpui_kit::gpui::{
-    Context, Entity, MouseButton, MouseDownEvent, Render, SharedString, Window, div, px,
+    Bounds, Context, Entity, EventEmitter, MouseButton, MouseDownEvent, Pixels, Render, Window,
+    anchored, deferred, div, px,
 };
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::progress::Progress;
 use gpui_kit::component::WindowExt as _;
-use gpui_kit::component::{ActiveTheme, Icon, IconName, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme, Icon, IconName, Sizable, h_flex, v_flex};
 use tokio_util::sync::CancellationToken;
 
-use crate::editor::LogHighlighter;
 use crate::ssh::sftp::TransferProgress;
 use crate::ssh::{FileMeta, SftpClient, join_remote};
 use crate::ui::editor_view::EditorView;
+use crate::ui::file_icons::{file_kind, icon_color, icon_for};
+use crate::ui::file_popup::FilePopup;
+
+/// Requests the browser makes to its owner (the workspace), which is the only
+/// place that can create tabs.
+pub enum SftpEvent {
+    /// The preview window asked to continue as a tab, handing over the editor it
+    /// already loaded so the search box and the followed position stay put.
+    OpenFileInTab {
+        name: String,
+        editor: Entity<EditorView>,
+    },
+}
+
+impl EventEmitter<SftpEvent> for SftpView {}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SortKey {
@@ -127,7 +144,7 @@ fn parent_of(path: &str) -> String {
 }
 
 /// Human-readable size for the fixed-width size column.
-fn format_size(bytes: u64) -> String {
+pub(crate) fn format_size(bytes: u64) -> String {
     const KIB: u64 = 1024;
     if bytes < KIB {
         format!("{bytes} B")
@@ -163,6 +180,11 @@ pub struct SftpView {
     transfer: Option<TransferState>,
     sort: SortOrder,
     scroll: gpui_kit::gpui::UniformListScrollHandle,
+    /// The single floating preview window, if one is open.
+    popup: Option<Entity<FilePopup>>,
+    /// Bounds of the browser area in window coordinates, refreshed every frame
+    /// so a maximized popup fills exactly this pane.
+    content_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
 }
 
 impl SftpView {
@@ -194,6 +216,8 @@ impl SftpView {
             transfer: None,
             sort: SortOrder::default(),
             scroll: gpui_kit::gpui::UniformListScrollHandle::new(),
+            popup: None,
+            content_bounds: Rc::new(Cell::new(None)),
         };
         this.load(start_path, window, cx);
         this
@@ -322,27 +346,42 @@ impl SftpView {
         }
     }
 
-    /// Files open in a dialog, so the browser keeps its place and the tree stays
-    /// visible behind the preview.
+    /// Files open in a floating window, so the browser keeps its place and the
+    /// tree stays visible and usable behind the preview.
     fn preview(&mut self, entry: &FileMeta, window: &mut Window, cx: &mut Context<Self>) {
-        let editor = cx.new(|cx| {
-            EditorView::new(
-                self.client.clone(),
-                entry.path.clone(),
-                Arc::new(LogHighlighter::new()),
-                window,
-                cx,
-            )
+        if let Some(popup) = self.popup.clone() {
+            let entry = entry.clone();
+            let client = self.client.clone();
+            popup.update(cx, |popup, cx| popup.show(entry, client, window, cx));
+            return;
+        }
+        let owner = cx.entity();
+        let client = self.client.clone();
+        let entry = entry.clone();
+        self.popup = Some(cx.new(move |cx| FilePopup::new(owner, client, entry, window, cx)));
+        cx.notify();
+    }
+
+    /// Called by the preview window's close button.
+    pub(crate) fn close_preview(&mut self, cx: &mut Context<Self>) {
+        self.popup = None;
+        cx.notify();
+    }
+
+    /// Called by the preview window's "open in tab" button: the popup closes and
+    /// the workspace installs the already-loaded editor as a new tab.
+    pub(crate) fn open_preview_in_tab(
+        &mut self,
+        entry: FileMeta,
+        editor: Entity<EditorView>,
+        cx: &mut Context<Self>,
+    ) {
+        self.popup = None;
+        cx.emit(SftpEvent::OpenFileInTab {
+            name: entry.name,
+            editor,
         });
-        let title = SharedString::from(entry.name.clone());
-        window.open_dialog(cx, move |dialog, _, _| {
-            let editor = editor.clone();
-            dialog
-                .title(title.clone())
-                .w(px(900.))
-                .h(px(600.))
-                .content(move |content, _, _| content.child(editor.clone()))
-        });
+        cx.notify();
     }
 
     fn watch_progress(&self, cx: &mut Context<Self>) {
@@ -376,7 +415,7 @@ impl SftpView {
         (done, cancel)
     }
 
-    fn download(&mut self, entry: FileMeta, cx: &mut Context<Self>) {
+    pub(crate) fn download(&mut self, entry: FileMeta, cx: &mut Context<Self>) {
         let client = self.client.clone();
         let path = entry.path.clone();
         let (done, token) = self.start_transfer(format!("download {}", entry.name), entry.len, cx);
@@ -522,18 +561,21 @@ impl Render for SftpView {
                             let TreeRow { entry, depth, expanded } = rows[ix].clone();
                             let is_selected = entry.is_dir
                                 && selected_dir.as_deref() == Some(entry.path.as_str());
+                            let kind = file_kind(&entry.name, entry.is_dir);
+                            let tint = icon_color(kind, accent, muted);
+                            let type_icon = icon_for(kind, expanded);
                             h_flex()
                                 .id(("sftp-entry", ix))
                                 .debug_selector(move || format!("#sftp-entry-{ix}"))
+                                .group("sftp-entry")
                                 .w_full()
+                                .h(px(24.))
+                                .px(px(8.))
                                 .items_center()
                                 .gap(px(8.))
-                                .py(px(4.))
-                                .border_b_1()
-                                .border_color(border)
+                                .cursor_pointer()
                                 .when(is_selected, |this| this.bg(list_active))
                                 .hover(|style| style.bg(list_hover))
-                                .cursor_pointer()
                                 .on_mouse_down(MouseButton::Left, window.listener_for(&entity, {
                                     let entry = entry.clone();
                                     move |this: &mut SftpView, event: &MouseDownEvent, window, cx| {
@@ -548,49 +590,67 @@ impl Render for SftpView {
                                 }))
                                 .child(
                                     div()
-                                        .w(px(32.))
-                                        .text_xs()
-                                        .text_color(if entry.is_dir { accent } else { muted })
-                                        .child(if entry.is_dir { "DIR" } else { "·" }),
-                                )
-                                .child(
-                                    h_flex()
+                                        .relative()
                                         .flex_1()
                                         .min_w_0()
-                                        .items_center()
-                                        .gap(px(4.))
-                                        .child(div().w(px(16. * depth as f32)))
-                                        .when(entry.is_dir, |this| {
-                                            this.child(
-                                                div()
-                                                    .id(("sftp-toggle", ix))
-                                                    .debug_selector(move || format!("#sftp-toggle-{ix}"))
-                                                    .flex()
-                                                    .items_center()
-                                                    .text_color(muted)
-                                                    .cursor_pointer()
-                                                    .child(Icon::new(if expanded {
-                                                        IconName::ChevronDown
-                                                    } else {
-                                                        IconName::ChevronRight
-                                                    }))
-                                                    .on_click(window.listener_for(&entity, {
-                                                        let path = entry.path.clone();
-                                                        move |this: &mut SftpView, _, _, cx| {
-                                                            cx.stop_propagation();
-                                                            this.toggle_dir(path.clone(), cx);
-                                                        }
-                                                    })),
-                                            )
-                                        })
-                                        .when(!entry.is_dir, |this| this.child(div().w(px(16.))))
-                                        .child(
+                                        .h_full()
+                                        .children((0..depth).map(|level| {
                                             div()
-                                                .flex_1()
-                                                .min_w_0()
-                                                .truncate()
-                                                .text_sm()
-                                                .child(entry.name.clone()),
+                                                .absolute()
+                                                .left(px(level as f32 * 20. + 15.))
+                                                .top_0()
+                                                .bottom_0()
+                                                .w(px(1.))
+                                                .bg(border)
+                                        }))
+                                        .child(
+                                            h_flex()
+                                                .w_full()
+                                                .items_center()
+                                                .gap(px(4.))
+                                                .pl(px(depth as f32 * 20.))
+                                                .child(
+                                                    div()
+                                                        .id(("sftp-toggle", ix))
+                                                        .debug_selector(move || {
+                                                            format!("#sftp-toggle-{ix}")
+                                                        })
+                                                        .flex()
+                                                        .items_center()
+                                                        .w(px(16.))
+                                                        .text_color(muted)
+                                                        .when(entry.is_dir, |this| {
+                                                            this.cursor_pointer()
+                                                                .child(Icon::new(if expanded {
+                                                                    IconName::ChevronDown
+                                                                } else {
+                                                                    IconName::ChevronRight
+                                                                }))
+                                                                .on_click(window.listener_for(
+                                                                    &entity,
+                                                                    {
+                                                                        let path = entry.path.clone();
+                                                                        move |this: &mut SftpView, _, _, cx| {
+                                                                            cx.stop_propagation();
+                                                                            this.toggle_dir(path.clone(), cx);
+                                                                        }
+                                                                    },
+                                                                ))
+                                                        }),
+                                                )
+                                                .child(
+                                                    Icon::new(type_icon)
+                                                        .with_size(px(16.))
+                                                        .text_color(tint),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .truncate()
+                                                        .text_sm()
+                                                        .child(entry.name.clone()),
+                                                ),
                                         ),
                                 )
                                 .child(
@@ -607,6 +667,8 @@ impl Render for SftpView {
                                     h_flex()
                                         .w(px(152.))
                                         .gap(px(4.))
+                                        .opacity(0.)
+                                        .group_hover("sftp-entry", |style| style.opacity(1.))
                                         .child(
                                             Button::new(("sftp-download", ix))
                                                 .icon(gpui_kit::assets::IconName::Download)
@@ -694,12 +756,14 @@ impl Render for SftpView {
         let sort_header = h_flex()
             .items_center()
             .gap(px(8.))
+            .px(px(8.))
             .py(px(4.))
             .border_b_1()
             .border_color(cx.theme().border)
             .text_xs()
             .text_color(cx.theme().muted_foreground)
-            .child(div().w(px(32.)).child("Loại"))
+            // Empty column so "Tên" lines up with the icons in the rows.
+            .child(div().w(px(32.)))
             .child(
                 div()
                     .id("sftp-sort-name")
@@ -844,7 +908,34 @@ impl Render for SftpView {
                     .child(Progress::new("sftp-progress").value(percent)),
             );
         }
-        root
+
+        // The preview floats above the tree: `deferred` paints it after every
+        // ancestor, and `anchored` positions it in window coordinates so the
+        // browser underneath stays clickable.
+        // Hand the current pane bounds to the popup before it renders, so a
+        // maximized popup tracks window resizes without any extra plumbing.
+        let bounds = self.content_bounds.get();
+        let popup = self.popup.clone().map(|popup| {
+            popup.update(cx, |popup, _| popup.set_content_bounds(bounds));
+            let origin = popup.read(cx).origin();
+            deferred(anchored().position(origin).child(popup)).with_priority(1)
+        });
+        let content_bounds = self.content_bounds.clone();
+        let mut shell = div()
+            .on_children_prepainted(move |prepainted, _, _| {
+                if let Some(bounds) = prepainted.first() {
+                    content_bounds.set(Some(*bounds));
+                }
+            })
+            .id("sftp-view-root")
+            .debug_selector(|| "#sftp-view-root".to_string())
+            .relative()
+            .size_full()
+            .child(root);
+        if let Some(popup) = popup {
+            shell = shell.child(popup);
+        }
+        shell
     }
 }
 

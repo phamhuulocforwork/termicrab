@@ -63,7 +63,14 @@ async fn changed_key_is_refused_without_a_prompt() -> Result<()> {
     )
     .await
     .map_err(|_| anyhow!("changed-key connection hung instead of failing"))?;
-    assert!(result.is_err(), "a changed host key must be refused");
+    let err = match result {
+        Err(error) => error,
+        Ok(_) => panic!("a changed host key must be refused"),
+    };
+    assert!(
+        err.downcast_ref::<termicrab::ssh::HostKeyChanged>().is_some(),
+        "a changed host key must be reported as HostKeyChanged, got {err}"
+    );
     assert!(
         rx.try_recv().is_err(),
         "a changed host key must never produce a user prompt"

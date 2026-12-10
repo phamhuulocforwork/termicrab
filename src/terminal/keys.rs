@@ -1,6 +1,13 @@
 use alacritty_terminal::term::TermMode;
 use gpui_kit::gpui::Keystroke;
 
+/// Bytes the shell expects for Tab / Shift+Tab (backtab). Shared with the
+/// key-binding handler, because the Root view binds Tab before `on_key_down`
+/// ever runs.
+pub fn tab_bytes(shift: bool) -> &'static [u8] {
+    if shift { b"\x1b[Z" } else { b"\t" }
+}
+
 /// Encode a keystroke into the byte sequence a terminal expects.
 /// Plain printable text returns `None`: GPUI's input handler owns that path.
 pub fn encode_key(stroke: &Keystroke, mode: TermMode) -> Option<Vec<u8>> {
@@ -33,8 +40,8 @@ pub fn encode_key(stroke: &Keystroke, mode: TermMode) -> Option<Vec<u8>> {
         "enter" => b"\r".to_vec(),
         "escape" => b"\x1b".to_vec(),
         "backspace" => b"\x7f".to_vec(),
-        "tab" if stroke.modifiers.shift => b"\x1b[Z".to_vec(),
-        "tab" => b"\t".to_vec(),
+        "tab" if stroke.modifiers.shift => tab_bytes(true).to_vec(),
+        "tab" => tab_bytes(false).to_vec(),
         "f1" => b"\x1bOP".to_vec(),
         "f2" => b"\x1bOQ".to_vec(),
         "f3" => b"\x1bOR".to_vec(),
@@ -158,6 +165,28 @@ mod tests {
         assert_eq!(
             encode_key(&stroke("f5"), TermMode::NONE),
             Some(b"\x1b[15~".to_vec())
+        );
+    }
+
+    #[test]
+    fn tab_and_backtab_have_their_own_bytes() {
+        assert_eq!(tab_bytes(false), b"\t");
+        assert_eq!(tab_bytes(true), b"\x1b[Z");
+        assert_eq!(
+            encode_key(&stroke("tab"), TermMode::NONE),
+            Some(b"\t".to_vec())
+        );
+        let backtab = Keystroke {
+            key: "tab".to_string(),
+            key_char: None,
+            modifiers: Modifiers {
+                shift: true,
+                ..Default::default()
+            },
+        };
+        assert_eq!(
+            encode_key(&backtab, TermMode::NONE),
+            Some(b"\x1b[Z".to_vec())
         );
     }
 

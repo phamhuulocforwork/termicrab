@@ -6,8 +6,10 @@ use gpui_kit::gpui::prelude::*;
 use gpui_kit::gpui::{Context, Entity, Render, Window, div};
 
 use crate::keystore;
+use crate::secret::SecretString;
 use crate::vault::Vault;
 
+use super::terminal_view::{TerminalTab, TerminalTabPrev};
 use super::{unlock::UnlockEvent, workspace::WorkspaceView, UnlockView};
 
 gpui_kit::gpui::actions!(termicrab, [ToggleInspector]);
@@ -28,7 +30,7 @@ enum Startup {
     /// No vault yet and the developer asked for the lock screen to be skipped.
     CreateDevVault,
     /// A vault exists and the OS credential store remembered its password.
-    UnlockWith(String),
+    UnlockWith(SecretString),
     /// Ask for the master password.
     Locked,
 }
@@ -46,7 +48,7 @@ fn startup_plan(
         };
     }
     match remembered_password {
-        Some(password) => Startup::UnlockWith(password),
+        Some(password) => Startup::UnlockWith(SecretString::new(password)),
         None => Startup::Locked,
     }
 }
@@ -73,6 +75,14 @@ impl RootView {
             ToggleInspector,
             None,
         )]);
+
+        // Tab normally walks the focus ring (bound by gpui-base's Root), but a
+        // focused terminal needs it for shell completion. A binding in the
+        // deeper "Terminal" context wins over Root's.
+        cx.bind_keys([
+            gpui_kit::gpui::KeyBinding::new("tab", TerminalTab, Some("Terminal")),
+            gpui_kit::gpui::KeyBinding::new("shift-tab", TerminalTabPrev, Some("Terminal")),
+        ]);
 
         let vault_exists = Vault::exists();
         // A missing Secret Service daemon must not keep the app from showing
@@ -155,6 +165,7 @@ impl Render for RootView {
 #[cfg(test)]
 mod tests {
     use super::{Startup, startup_plan};
+    use crate::secret::SecretString;
 
     #[test]
     fn skip_unlock_creates_a_development_vault_when_none_exists() {
@@ -170,7 +181,7 @@ mod tests {
     fn a_remembered_password_unlocks_the_existing_vault() {
         assert_eq!(
             startup_plan(false, true, Some("hunter2".into())),
-            Startup::UnlockWith("hunter2".into())
+            Startup::UnlockWith(SecretString::new("hunter2"))
         );
     }
 

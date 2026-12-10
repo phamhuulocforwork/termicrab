@@ -26,6 +26,8 @@ use crate::{
 /// Half of the cursor blink cycle, in milliseconds.
 const BLINK_PERIOD_MS: u128 = 530;
 
+gpui_kit::gpui::actions!(terminal, [TerminalTab, TerminalTabPrev]);
+
 /// Whether the cursor is in its visible half at `elapsed` since the last
 /// input. Starts visible so a newly opened terminal shows the cursor.
 pub(crate) fn cursor_visible(elapsed: Duration) -> bool {
@@ -359,12 +361,18 @@ impl Render for TerminalView {
                 }
                 if let Some(bytes) = keys::encode_key(&event.keystroke, this.engine.mode()) {
                     this.send(bytes, cx);
-                    // Root binds Tab for focus traversal; while the terminal
-                    // has focus, Tab belongs to the shell (completion).
-                    if event.keystroke.key == "tab" {
-                        cx.stop_propagation();
-                    }
                 }
+            }))
+            // The Root view binds Tab for focus traversal, and a matched binding
+            // runs before `on_key_down`. A binding in the deeper "Terminal"
+            // context wins there, so Tab reaches the shell for completion.
+            .on_action(cx.listener(|this: &mut Self, _: &TerminalTab, _window, cx| {
+                this.reset_blink();
+                this.send(keys::tab_bytes(false).to_vec(), cx);
+            }))
+            .on_action(cx.listener(|this: &mut Self, _: &TerminalTabPrev, _window, cx| {
+                this.reset_blink();
+                this.send(keys::tab_bytes(true).to_vec(), cx);
             }))
             .on_mouse_down(
                 gpui_kit::gpui::MouseButton::Left,
@@ -438,8 +446,8 @@ impl Render for TerminalView {
 mod tests {
     use super::*;
     use gpui_kit::gpui::{
-        Bounds, Entity, Modifiers, TestAppContext, VisualTestContext, WindowBounds, WindowOptions,
-        point, size,
+        Bounds, Entity, FocusHandle, KeyBinding, Modifiers, TestAppContext, VisualTestContext,
+        WindowBounds, WindowOptions, point, size,
     };
     use std::time::Duration;
 
@@ -545,5 +553,80 @@ mod tests {
 
         let copied = cx.update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text()));
         assert_eq!(copied.as_deref(), Some("hell"));
+    }
+
+    /// Stands in for `TerminalView` in the key-binding test: same key context,
+    /// same actions, but records which one fired instead of writing to a PTY.
+    struct TabProbe {
+        focus: FocusHandle,
+        fired: Rc<Cell<Option<bool>>>,
+    }
+
+    impl Render for TabProbe {
+        fn render(
+            &mut self,
+            _window: &mut Window,
+            cx: &mut Context<Self>,
+        ) -> impl gpui_kit::gpui::IntoElement {
+            div()
+                .size_full()
+                .track_focus(&self.focus)
+                .key_context("Terminal")
+                .on_action(cx.listener(|this: &mut Self, _: &TerminalTab, _window, cx| {
+                    this.fired.set(Some(false));
+                    cx.notify();
+                }))
+                .on_action(cx.listener(|this: &mut Self, _: &TerminalTabPrev, _window, cx| {
+                    this.fired.set(Some(true));
+                    cx.notify();
+                }))
+        }
+    }
+
+    /// Root binds Tab for focus traversal, and a matched binding runs before
+    /// `on_key_down`. This proves a binding in the deeper "Terminal" context
+    /// wins, so Tab reaches the shell instead of moving focus.
+    #[tokio::test]
+    async fn tab_dispatches_to_the_terminal_context_not_focus_traversal() {
+        let _guard = tokio::runtime::Handle::current().enter();
+        let cx = TestAppContext::single();
+        cx.update(|cx| {
+            gpui_kit::component::init(cx);
+            cx.bind_keys([
+                KeyBinding::new("tab", TerminalTab, Some("Terminal")),
+                KeyBinding::new("shift-tab", TerminalTabPrev, Some("Terminal")),
+            ]);
+        });
+
+        let fired = Rc::new(Cell::new(None));
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                point(px(0.), px(0.)),
+                size(px(800.), px(600.)),
+            ))),
+            ..Default::default()
+        };
+        let (window, probe) = cx.update(|cx| {
+            let fired = fired.clone();
+            gpui_kit::open_window(options, cx, move |_window, cx| {
+                cx.new(|cx| TabProbe {
+                    focus: cx.focus_handle(),
+                    fired,
+                })
+            })
+            .expect("open test window")
+        });
+        let cx = VisualTestContext::from_window(window, &cx).into_mut();
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            probe.update(cx, |this, cx| this.focus.focus(window, cx));
+        });
+        cx.run_until_parked();
+
+        cx.simulate_keystrokes("tab");
+        assert_eq!(fired.get(), Some(false), "Tab must fire TerminalTab");
+
+        cx.simulate_keystrokes("shift-tab");
+        assert_eq!(fired.get(), Some(true), "Shift+Tab must fire TerminalTabPrev");
     }
 }

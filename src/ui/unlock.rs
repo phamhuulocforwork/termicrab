@@ -1,4 +1,5 @@
 use crate::keystore;
+use crate::secret::SecretString;
 use crate::vault::Vault;
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants};
@@ -46,7 +47,7 @@ impl UnlockView {
     }
 
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let password = self.password_input.read(cx).value().to_string();
+        let password = SecretString::new(self.password_input.read(cx).value().to_string());
 
         if password.is_empty() {
             self.error = Some("Enter a master password".into());
@@ -79,7 +80,12 @@ impl UnlockView {
     /// Applies the checkbox to the OS credential store. Failing is fine: the
     /// vault is already unlocked, so this only costs the user a password entry
     /// on the next launch -- which the toast says out loud.
-    fn remember_password(&mut self, password: &str, window: &mut Window, cx: &mut Context<Self>) {
+    fn remember_password(
+        &mut self,
+        password: &SecretString,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let result = if self.remember {
             keystore::save(password)
         } else {

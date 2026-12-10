@@ -57,6 +57,14 @@ pub async fn key_is_allowed(
     }
 }
 
+/// What the UI shows when a stored host key no longer matches. Refusal only:
+/// the sentence must not offer to accept the new key.
+pub fn host_key_changed_message(host: &str, fingerprint: &str, known_hosts: &str) -> String {
+    format!(
+        "Host key của {host} đã thay đổi ({fingerprint}). Kết nối bị từ chối vì không khớp bản đã lưu. Nếu bạn vừa xoay key trên server, xoá dòng của host này trong {known_hosts}."
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -132,5 +140,15 @@ mod tests {
             approval.is_some(),
             "a changed key must not consume the approval channel"
         );
+    }
+
+    #[test]
+    fn changed_key_message_names_the_fingerprint_and_refuses() {
+        let message = host_key_changed_message("box", "SHA256:abc", "/tmp/known_hosts");
+        let lower = message.to_lowercase();
+        assert!(message.contains("SHA256:abc"));
+        assert!(message.contains("/tmp/known_hosts"));
+        assert!(lower.contains("từ chối"));
+        assert!(!lower.contains("chấp nhận"));
     }
 }

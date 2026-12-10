@@ -1,10 +1,10 @@
 //! Read-only, virtualized log viewer tab.
 
-use std::{ops::Range, sync::Arc};
+use std::{cell::RefCell, collections::HashMap, ops::Range, rc::Rc, sync::Arc};
 
 use gpui_kit::gpui::prelude::*;
 use gpui_kit::gpui::{
-    Context, Entity, EventEmitter, HighlightStyle, Render, ScrollDelta, ScrollStrategy,
+    Context, Entity, EventEmitter, HighlightStyle, Hsla, Render, ScrollDelta, ScrollStrategy,
     ScrollEvent, StyledText, UniformListScrollHandle, Window, div, px,
 };
 use gpui_kit::component::button::Button;
@@ -28,9 +28,39 @@ const MAX_WIDTH_ITEM: usize = 20_000;
 /// Maximum number of search hits kept in memory.
 const SEARCH_CAP: usize = 10_000;
 
-fn visible_lines(line_count: usize, viewport_lines: usize, top: usize) -> Range<usize> {
-    let start = top.min(line_count);
-    start..(start + viewport_lines.max(1)).min(line_count)
+/// One painted row. Highlighting happens here, per row, because the list decides
+/// which rows are on screen: a window precomputed from the previous scroll
+/// offset can be far off and used to index past the end of its slice (a crash
+/// on large files).
+fn line_row(
+    ix: usize,
+    document: &Document,
+    highlighter: &dyn LineHighlighter,
+    context: &RefCell<HighlightContext>,
+    match_styles: &HashMap<usize, Vec<(Range<usize>, HighlightStyle)>>,
+    muted: Hsla,
+) -> impl IntoElement {
+    let text = document.line_str(ix).unwrap_or_default();
+    let mut spans = {
+        let mut context = context.borrow_mut();
+        highlighter.highlight(&text, &mut context)
+    };
+    if let Some(extra) = match_styles.get(&ix) {
+        spans.extend(extra.iter().cloned());
+    }
+    h_flex()
+        .gap(px(12.))
+        .px(px(12.))
+        .items_center()
+        .child(
+            div()
+                .w(px(48.))
+                .text_right()
+                .text_xs()
+                .text_color(muted)
+                .child(format!("{}", ix + 1)),
+        )
+        .child(StyledText::new(text).with_highlights(spans.iter().cloned()))
 }
 
 fn follow_after_scroll(follow: bool, lines: i32) -> bool {
@@ -60,11 +90,6 @@ fn search_document(
     find_matches(document, &regex, cap).map_err(|error| error.to_string())
 }
 
-struct HighlightedLine {
-    text: String,
-    spans: Vec<(Range<usize>, HighlightStyle)>,
-}
-
 /// One SFTP tail poll. Appended data is applied in place so the whole document
 /// is never cloned just to append a few kilobytes.
 enum TailPoll {
@@ -80,7 +105,6 @@ pub struct EditorView {
     client: SftpClient,
     document: Arc<Document>,
     highlighter: Arc<dyn LineHighlighter>,
-    context: HighlightContext,
     search_input: Entity<InputState>,
     matches: Vec<SearchMatch>,
     current_match: Option<usize>,
@@ -116,7 +140,6 @@ impl EditorView {
             client,
             document: Arc::new(Document::new(path.clone())),
             highlighter,
-            context: HighlightContext::default(),
             search_input,
             matches: Vec::new(),
             current_match: None,
@@ -215,7 +238,6 @@ impl EditorView {
                         let mut document = document;
                         document.follow = this.follow;
                         this.document = Arc::new(document);
-                        this.context = HighlightContext::default();
                         this.loaded = true;
                     }
                     Ok(Err(error)) => this.notify_error(error.to_string(), cx),
@@ -281,7 +303,6 @@ impl EditorView {
                             let mut document = document;
                             document.follow = this.follow;
                             this.document = Arc::new(document);
-                            this.context = HighlightContext::default();
                             this.scroll_to_last();
                             cx.notify();
                         }
@@ -367,18 +388,6 @@ impl EditorView {
         cx.notify();
     }
 
-    fn highlight_line(
-        &mut self,
-        line: usize,
-        match_spans: &[(Range<usize>, HighlightStyle)],
-    ) -> HighlightedLine {
-        let text = self.document.line_str(line).unwrap_or_default();
-        let mut spans = self.highlighter.highlight(&text, &mut self.context);
-        for (range, style) in match_spans {
-            spans.push((range.clone(), *style));
-        }
-        HighlightedLine { text, spans }
-    }
 }
 
 impl EventEmitter<()> for EditorView {}
@@ -393,44 +402,32 @@ impl Render for EditorView {
                 }
             });
         }
-        let rows = (f32::from(window.viewport_size().height) / f32::from(window.line_height()))
-            .max(1.) as usize
-            + 2;
-        let top = self.scroll.0.borrow().base_handle.logical_scroll_top().0;
-        let range = visible_lines(self.document.line_count(), rows, top);
-        let has_current = self.current_match.is_some();
-        let visible_matches = if has_current {
-            matches_in_range(&self.matches, range.clone())
-        } else {
-            Vec::new()
-        };
-        let mut lines = Vec::with_capacity(range.len());
-        for ix in range.clone() {
-            let mut match_spans = Vec::new();
-            for (match_index, hit) in &visible_matches {
-                if hit.line == ix {
-                    match_spans.push((
-                        hit.start..hit.end,
-                        HighlightStyle {
-                            background_color: Some(
-                                if Some(*match_index) == self.current_match {
-                                    cx.theme().warning
-                                } else {
-                                    cx.theme().muted_foreground
-                                },
-                            ),
-                            ..Default::default()
-                        },
-                    ));
-                }
+        let line_count = self.document.line_count();
+        // Search highlights are looked up per painted row. They show only while
+        // a match is selected, which is what the old window-wide filter did.
+        let mut match_styles: HashMap<usize, Vec<(Range<usize>, HighlightStyle)>> = HashMap::new();
+        if self.current_match.is_some() {
+            for (match_index, hit) in matches_in_range(&self.matches, 0..line_count) {
+                match_styles.entry(hit.line).or_default().push((
+                    hit.start..hit.end,
+                    HighlightStyle {
+                        background_color: Some(if Some(match_index) == self.current_match {
+                            cx.theme().warning
+                        } else {
+                            cx.theme().muted_foreground
+                        }),
+                        ..Default::default()
+                    },
+                ));
             }
-            lines.push(self.highlight_line(ix, &match_spans));
         }
+        let document = self.document.clone();
+        let highlighter = self.highlighter.clone();
+        let context = Rc::new(RefCell::new(HighlightContext::default()));
 
         let progress = self.progress;
         let cancel = self.load_cancel.clone();
         let path = self.document.path.clone();
-        let line_count = self.document.line_count();
         let total_len = self.document.total_len;
         let match_label = if self.matches.is_empty() {
             "Không có kết quả tìm kiếm".to_string()
@@ -485,26 +482,18 @@ impl Render for EditorView {
                         gpui_kit::gpui::uniform_list("editor-lines", line_count, move |visible, _window, _cx| {
                             visible
                                 .map(|ix| {
-                                    let line = &lines[ix - range.start];
-                                    h_flex()
-                                        .gap(px(12.))
-                                        .px(px(12.))
-                                        .items_center()
-                                        .child(
-                                            div()
-                                                .w(px(48.))
-                                                .text_right()
-                                                .text_xs()
-                                                .text_color(muted)
-                                                .child(format!("{}", ix + 1)),
-                                        )
-                                        .child(
-                                            StyledText::new(line.text.clone())
-                                                .with_highlights(line.spans.iter().cloned()),
-                                        )
+                                    line_row(
+                                        ix,
+                                        &document,
+                                        highlighter.as_ref(),
+                                        &context,
+                                        &match_styles,
+                                        muted,
+                                    )
                                 })
                                 .collect::<Vec<_>>()
                         })
+                        .flex_1()
                         .track_scroll(&self.scroll)
                         .with_horizontal_sizing_behavior(
                             gpui_kit::gpui::ListHorizontalSizingBehavior::Unconstrained,
@@ -574,20 +563,27 @@ mod tests {
     use super::*;
 
     #[test]
-    fn visible_lines_are_bounded() {
-        // A 100 000-line document with a 40-line viewport decodes at most 40.
-        let range = visible_lines(100_000, 40, 0);
-        assert_eq!(range, 0..40);
-        assert_eq!(range.len(), 40);
+    fn rows_render_at_any_scroll_offset() {
+        // The list asks for the rows its own offset put on screen, which can be
+        // far past a window estimated before layout. Indexing a precomputed
+        // slice crashed the app on large files.
+        let body: Vec<u8> = (0..2000)
+            .flat_map(|line| format!("line {line}\n").into_bytes())
+            .collect();
+        let document = Document::from_bytes("/tmp/big.log", &body);
+        let highlighter = crate::editor::LogHighlighter::new();
+        let context = RefCell::new(HighlightContext::default());
+        let styles = HashMap::new();
 
-        // Near the end the range is clamped instead of running past the file.
-        assert_eq!(visible_lines(100_000, 40, 99_990), 99_990..100_000);
-        assert!(visible_lines(100_000, 40, 100_000).is_empty());
-        assert!(visible_lines(0, 40, 0).is_empty());
-
-        // No scroll position ever yields more than one viewport of lines.
-        for top in [0, 1, 37, 12_345, 99_999, 100_000, 200_000] {
-            assert!(visible_lines(100_000, 40, top).len() <= 40);
+        for ix in [0, 44, 1247, 1999] {
+            drop(line_row(
+                ix,
+                &document,
+                &highlighter,
+                &context,
+                &styles,
+                gpui_kit::gpui::hsla(0., 0., 0., 1.),
+            ));
         }
     }
 

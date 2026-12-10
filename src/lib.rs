@@ -3,6 +3,7 @@
 pub mod editor;
 pub mod host;
 pub mod keystore;
+pub mod secret;
 pub mod settings;
 pub mod ssh;
 pub mod terminal;
