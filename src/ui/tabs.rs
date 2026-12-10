@@ -4,6 +4,7 @@ use gpui_kit::gpui::prelude::*;
 use gpui_kit::gpui::{Context, Entity, Render, Window, div};
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::tab::{Tab, TabBar};
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme, Icon, IconName};
 use uuid::Uuid;
 
@@ -100,11 +101,22 @@ impl Render for TabStrip {
                 );
             let strip = cx.entity();
             let drop_index = i;
-            Tab::new()
-                .label(tab.title.clone())
+            let mut tab_widget = Tab::new()
+                .label(if tab.title.is_empty() {
+                    "…".to_string()
+                } else {
+                    tab.title.clone()
+                })
                 .prefix(Icon::new(icon))
                 .suffix(close)
-                .group("app-tab")
+                .group("app-tab");
+            if let TabKind::Sftp(view) = &tab.kind {
+                let view = view.clone();
+                tab_widget = tab_widget.tooltip(move |window, cx| {
+                    Tooltip::new(view.read(cx).current_path()).build(window, cx)
+                });
+            }
+            tab_widget
                 .on_drag(TabDrag { from: drop_index }, |_, _, _, cx| {
                     cx.new(|_| TabDragGhost)
                 })

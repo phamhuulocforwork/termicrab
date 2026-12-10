@@ -1,0 +1,300 @@
+//! One virtualized log row: syntax highlights, caret, and pointer selection.
+
+use std::ops::Range;
+use std::rc::Rc;
+use std::sync::{
+    Arc, atomic::{AtomicBool, Ordering},
+};
+
+use gpui_kit::gpui::{
+    App, BorderStyle, Bounds, Corners, DispatchPhase, Edges, Element, ElementId, GlobalElementId,
+    HighlightStyle, Hitbox, HitboxBehavior, Hsla, InspectorElementId, LayoutId,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point,
+    SharedString, StyledText, Window, transparent_black,
+};
+
+/// Shared across visible rows so drag state is coherent between lines.
+#[derive(Clone, Default)]
+pub struct EditorPointerState {
+    pub dragging: Arc<AtomicBool>,
+}
+
+pub struct EditorLineText {
+    id: ElementId,
+    line_ix: usize,
+    text: SharedString,
+    highlights: Vec<(Range<usize>, HighlightStyle)>,
+    selection: Option<Range<usize>>,
+    caret_at: Option<usize>,
+    selection_color: Hsla,
+    caret_color: Hsla,
+    pointer: EditorPointerState,
+    on_press: Rc<dyn Fn(usize, usize, bool, &mut Window, &mut App)>,
+    on_drag: Rc<dyn Fn(usize, usize, &mut Window, &mut App)>,
+    on_release: Rc<dyn Fn(&mut App)>,
+}
+
+impl EditorLineText {
+    pub fn new(
+        id: impl Into<ElementId>,
+        line_ix: usize,
+        text: impl Into<SharedString>,
+        pointer: EditorPointerState,
+        on_press: impl Fn(usize, usize, bool, &mut Window, &mut App) + 'static,
+        on_drag: impl Fn(usize, usize, &mut Window, &mut App) + 'static,
+        on_release: impl Fn(&mut App) + 'static,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            line_ix,
+            text: text.into(),
+            highlights: Vec::new(),
+            selection: None,
+            caret_at: None,
+            selection_color: transparent_black(),
+            caret_color: transparent_black(),
+            pointer,
+            on_press: Rc::new(on_press),
+            on_drag: Rc::new(on_drag),
+            on_release: Rc::new(on_release),
+        }
+    }
+
+    pub fn highlights(mut self, spans: Vec<(Range<usize>, HighlightStyle)>) -> Self {
+        self.highlights = spans;
+        self
+    }
+
+    pub fn selection_range(mut self, range: Option<Range<usize>>) -> Self {
+        self.selection = range;
+        self
+    }
+
+    pub fn caret_at(mut self, offset: Option<usize>) -> Self {
+        self.caret_at = offset;
+        self
+    }
+
+    pub fn selection_color(mut self, color: Hsla) -> Self {
+        self.selection_color = color;
+        self
+    }
+
+    pub fn caret_color(mut self, color: Hsla) -> Self {
+        self.caret_color = color;
+        self
+    }
+
+    fn build_styled(&self) -> StyledText {
+        StyledText::new(self.text.clone()).with_highlights(self.highlights.clone())
+    }
+}
+
+fn selection_quad_bounds(
+    start: Point<Pixels>,
+    end: Point<Pixels>,
+    bounds: Bounds<Pixels>,
+    line_height: Pixels,
+) -> Vec<Bounds<Pixels>> {
+    if start.y == end.y {
+        return vec![Bounds::from_corners(
+            start,
+            Point::new(end.x, end.y + line_height),
+        )];
+    }
+
+    let mut quads = vec![Bounds::from_corners(
+        start,
+        Point::new(bounds.right(), start.y + line_height),
+    )];
+    if end.y > start.y + line_height {
+        quads.push(Bounds::from_corners(
+            Point::new(bounds.left(), start.y + line_height),
+            Point::new(bounds.right(), end.y),
+        ));
+    }
+    quads.push(Bounds::from_corners(
+        Point::new(bounds.left(), end.y),
+        Point::new(end.x, end.y + line_height),
+    ));
+    quads
+}
+
+fn paint_selection(
+    layout: &gpui_kit::gpui::TextLayout,
+    range: Range<usize>,
+    color: Hsla,
+    window: &mut Window,
+) {
+    let (Some(start), Some(end)) = (
+        layout.position_for_index(range.start),
+        layout.position_for_index(range.end),
+    ) else {
+        return;
+    };
+    for bounds in selection_quad_bounds(start, end, layout.bounds(), layout.line_height()) {
+        window.paint_quad(PaintQuad {
+            bounds,
+            background: color.into(),
+            corner_radii: Corners::default(),
+            border_widths: Edges::default(),
+            border_color: transparent_black(),
+            border_style: BorderStyle::default(),
+        });
+    }
+}
+
+fn paint_caret(
+    layout: &gpui_kit::gpui::TextLayout,
+    offset: usize,
+    color: Hsla,
+    window: &mut Window,
+) {
+    let Some(position) = layout.position_for_index(offset) else {
+        return;
+    };
+    let line_height = layout.line_height();
+    let bounds = Bounds::from_corners(
+        position,
+        Point::new(position.x + gpui_kit::gpui::px(1.), position.y + line_height),
+    );
+    window.paint_quad(PaintQuad {
+        bounds,
+        background: color.into(),
+        corner_radii: Corners::default(),
+        border_widths: Edges::default(),
+        border_color: transparent_black(),
+        border_style: BorderStyle::default(),
+    });
+}
+
+fn offset_at(layout: &gpui_kit::gpui::TextLayout, event_position: Point<Pixels>) -> usize {
+    layout
+        .index_for_position(event_position)
+        .unwrap_or_else(|index| index)
+}
+
+impl Element for EditorLineText {
+    /// Same `StyledText` through layout, prepaint, and paint so `with_highlights`
+    /// runs are not dropped when `request_layout` consumes them.
+    type RequestLayoutState = StyledText;
+    type PrepaintState = Hitbox;
+
+    fn id(&self) -> Option<ElementId> {
+        Some(self.id.clone())
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        global_id: Option<&GlobalElementId>,
+        inspector_id: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        let mut styled = self.build_styled();
+        let (layout_id, ()) = styled.request_layout(global_id, inspector_id, window, cx);
+        (layout_id, styled)
+    }
+
+    fn prepaint(
+        &mut self,
+        global_id: Option<&GlobalElementId>,
+        inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        styled: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self::PrepaintState {
+        styled.prepaint(global_id, inspector_id, bounds, &mut (), window, cx);
+        let layout = styled.layout().clone();
+        let layout_press = layout.clone();
+        let layout_drag = layout.clone();
+
+        let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
+        let line_ix = self.line_ix;
+        let on_press = self.on_press.clone();
+        let on_drag = self.on_drag.clone();
+        let on_release = self.on_release.clone();
+        let dragging_down = self.pointer.dragging.clone();
+        let dragging_move = self.pointer.dragging.clone();
+        let dragging_up = self.pointer.dragging.clone();
+
+        window.on_mouse_event({
+            let hitbox = hitbox.clone();
+            move |event: &MouseDownEvent, phase, window, cx| {
+                if phase != DispatchPhase::Bubble || event.button != MouseButton::Left {
+                    return;
+                }
+                if !hitbox.is_hovered(window) {
+                    return;
+                }
+                dragging_down.store(true, Ordering::Release);
+                let offset = offset_at(&layout_press, event.position);
+                on_press(line_ix, offset, event.modifiers.shift, window, cx);
+                window.refresh();
+            }
+        });
+
+        window.on_mouse_event({
+            let hitbox = hitbox.clone();
+            move |event: &MouseMoveEvent, phase, window, cx| {
+                if phase != DispatchPhase::Bubble || !dragging_move.load(Ordering::Acquire) {
+                    return;
+                }
+                if event.pressed_button != Some(MouseButton::Left) {
+                    return;
+                }
+                if !hitbox.is_hovered(window) {
+                    return;
+                }
+                let offset = offset_at(&layout_drag, event.position);
+                on_drag(line_ix, offset, window, cx);
+                window.refresh();
+            }
+        });
+
+        window.on_mouse_event(move |_: &MouseUpEvent, phase, window, cx| {
+            if phase != DispatchPhase::Bubble {
+                return;
+            }
+            if dragging_up.swap(false, Ordering::AcqRel) {
+                on_release(cx);
+                window.refresh();
+            }
+        });
+
+        hitbox
+    }
+
+    fn paint(
+        &mut self,
+        global_id: Option<&GlobalElementId>,
+        inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        styled: &mut Self::RequestLayoutState,
+        _: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        styled.paint(
+            global_id,
+            inspector_id,
+            bounds,
+            &mut (),
+            &mut (),
+            window,
+            cx,
+        );
+        let layout = styled.layout();
+        if let Some(range) = self.selection.clone() {
+            paint_selection(layout, range, self.selection_color, window);
+        }
+        if let Some(offset) = self.caret_at {
+            paint_caret(layout, offset, self.caret_color, window);
+        }
+    }
+}

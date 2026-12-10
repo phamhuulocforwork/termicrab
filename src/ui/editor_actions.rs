@@ -1,0 +1,10 @@
+gpui_kit::gpui::actions!(
+    editor,
+    [
+        EditorFocusSearch,
+        EditorClearSearch,
+        EditorPageUp,
+        EditorPageDown,
+        EditorCopySelection,
+    ]
+);

@@ -30,9 +30,38 @@ use super::{
     sftp_view::{SftpEvent, SftpView},
     sidebar::{SidebarEvent, SidebarView},
     tabs::{AppTab, TabKind, TabStrip, TabsEvent},
+    editor_view::EditorView,
     terminal_view::TerminalView,
     workspace_actions::{CloseActiveTab, NextTab, PrevTab},
 };
+
+fn file_tab_title(name: &str, editor: &Entity<EditorView>, cx: &gpui_kit::gpui::App) -> String {
+    let trimmed = name.trim();
+    if !trimmed.is_empty() {
+        return trimmed.to_string();
+    }
+    file_name_from_path(editor.read(cx).path())
+}
+
+#[cfg(test)]
+mod workspace_tab_title_tests {
+    use super::*;
+
+    #[test]
+    fn file_name_from_path_uses_last_segment() {
+        assert_eq!(file_name_from_path("/var/log/app.log"), "app.log");
+        assert_eq!(file_name_from_path("readme.md"), "readme.md");
+    }
+}
+
+fn file_name_from_path(path: &str) -> String {
+    path.trim_end_matches('/')
+        .rsplit('/')
+        .next()
+        .filter(|segment| !segment.is_empty())
+        .unwrap_or(path)
+        .to_string()
+}
 
 struct PendingSftp {
     host_id: Uuid,
@@ -216,7 +245,7 @@ impl WorkspaceView {
             match &tab.kind {
                 TabKind::Terminal(view) => view.read(cx).pane_focus(),
                 TabKind::Sftp(view) => view.read(cx).pane_focus(),
-                TabKind::File(_) => self.shell_focus.clone(),
+                TabKind::File(view) => view.read(cx).pane_focus(),
             }
         });
         let Some(focus) = focus else {
@@ -470,7 +499,7 @@ impl WorkspaceView {
                 view.update(cx, |view, cx| view.attach_pty(pty, cx));
                 this.tabs.push(AppTab {
                     host_id: host.id,
-                    title: "Terminal".to_string(),
+                    title: host.name.clone(),
                     kind: TabKind::Terminal(view),
                 });
                 this.requests.push(TabRequest::Terminal);
@@ -512,7 +541,7 @@ impl WorkspaceView {
                 view.update(cx, |view, cx| view.attach_pty(pty, cx));
                 this.tabs.push(AppTab {
                     host_id: id,
-                    title: "Terminal".to_string(),
+                    title: name,
                     kind: TabKind::Terminal(view),
                 });
                 this.requests.push(TabRequest::Terminal);
@@ -613,6 +642,13 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) {
         let PendingSftp { host_id, client, path } = pending;
+        let host_title = self
+            .vault
+            .hosts()
+            .iter()
+            .find(|host| host.id == host_id)
+            .map(|host| host.name.clone())
+            .unwrap_or_else(|| "Host".to_string());
         let view = cx.new(|cx| SftpView::new(client, path.clone(), window, cx));
         // The browser cannot create tabs itself; it asks, and the tab is added
         // here with the host it belongs to.
@@ -621,7 +657,7 @@ impl WorkspaceView {
                 SftpEvent::OpenFileInTab { name, editor } => {
                     this.tabs.push(AppTab {
                         host_id,
-                        title: name.clone(),
+                        title: file_tab_title(&name, &editor, cx),
                         kind: TabKind::File(editor.clone()),
                     });
                     this.requests.push(TabRequest::File);
@@ -634,7 +670,7 @@ impl WorkspaceView {
         .detach();
         self.tabs.push(AppTab {
             host_id,
-            title: "File Explorer".to_string(),
+            title: host_title,
             kind: TabKind::Sftp(view),
         });
         self.requests.push(TabRequest::Sftp(path));

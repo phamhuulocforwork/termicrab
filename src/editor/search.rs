@@ -21,6 +21,19 @@ pub fn compile_regex(pattern: &str) -> Result<Regex> {
     Ok(Regex::new(pattern)?)
 }
 
+/// Build a search pattern from plain text or a raw regex.
+pub fn compile_search_pattern(query: &str, use_regex: bool) -> Result<Regex> {
+    let query = query.trim();
+    if query.is_empty() {
+        anyhow::bail!("empty search query");
+    }
+    if use_regex {
+        compile_regex(query)
+    } else {
+        compile_regex(&format!("(?i){}", regex::escape(query)))
+    }
+}
+
 /// Find up to `cap` matches, line by line, over the decoded byte buffer.
 pub fn find_matches(document: &Document, re: &Regex, cap: usize) -> Result<Vec<SearchMatch>> {
     let mut matches = Vec::new();
@@ -119,5 +132,28 @@ mod tests {
         assert!(compile_regex("[").is_err());
         assert!(compile_regex("(unclosed").is_err());
         assert!(compile_regex("valid.*pattern").is_ok());
+    }
+
+    #[test]
+    fn literal_search_is_case_insensitive() {
+        let document = document(b"Error line\ninfo line\n");
+        let re = compile_search_pattern("error", false).unwrap();
+        let matches = find_matches(&document, &re, 100).unwrap();
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].line, 0);
+
+        let re = compile_search_pattern("INFO", false).unwrap();
+        let matches = find_matches(&document, &re, 100).unwrap();
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].line, 1);
+    }
+
+    #[test]
+    fn regex_toggle_uses_raw_pattern() {
+        let document = document(b"Error line\ninfo line\n");
+        let re = compile_search_pattern("^info", true).unwrap();
+        let matches = find_matches(&document, &re, 100).unwrap();
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].line, 1);
     }
 }

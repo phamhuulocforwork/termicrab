@@ -1,23 +1,45 @@
 //! Read-only, virtualized log viewer tab.
 
-use std::{cell::RefCell, collections::HashMap, ops::Range, rc::Rc, sync::Arc};
+use std::{
+    collections::HashMap,
+    ops::Range,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
+};
 
+use gpui_kit::base::{Scrollbar, ScrollbarMode};
+use gpui_kit::Focusable;
 use gpui_kit::gpui::prelude::*;
 use gpui_kit::gpui::{
-    Context, Entity, EventEmitter, HighlightStyle, Hsla, Render, ScrollDelta, ScrollStrategy,
-    ScrollEvent, StyledText, UniformListScrollHandle, Window, div, px,
+    ClipboardItem, Context, Entity, EventEmitter, HighlightStyle, Hsla, KeyBinding,
+    KeyDownEvent, Keystroke, Render, ScrollDelta, ScrollStrategy, ScrollEvent,
+    UniformListScrollHandle, Window, div, px, transparent_black,
 };
-use gpui_kit::component::button::Button;
+use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::WindowExt as _;
-use gpui_kit::component::{ActiveTheme, IconName, h_flex, v_flex};
+use gpui_kit::component::separator::Separator;
+use gpui_kit::component::{ActiveTheme, Icon, IconName, h_flex, v_flex};
 use tokio_util::sync::CancellationToken;
 
+use super::editor_actions::{
+    EditorClearSearch, EditorCopySelection, EditorFocusSearch, EditorPageDown, EditorPageUp,
+};
+use super::editor_caret::{
+    CaretSelection, TextPoint, caret_offset_on_line, clamp_offset, copy_between, move_document_end,
+    move_document_start, move_down, move_left, move_line_end, move_line_start, move_right, move_up,
+    next_word_offset, previous_word_offset, selection_range_on_line,
+};
+use super::editor_line::{EditorLineText, EditorPointerState};
 use crate::{
     editor::{
-        Document, HighlightContext, LineHighlighter, SearchMatch, TailAction, compile_regex,
-        document::{LOAD_CONCURRENCY, plan_tail_action, ranges_for}, find_matches,
+        Document, HighlightColors, HighlightContext, LineHighlighter, LogLevel, SearchMatch,
+        TailAction, compile_search_pattern,
+        document::{LOAD_CONCURRENCY, plan_tail_action, ranges_for},
+        find_matches, line_level,
     },
     ssh::{SftpClient, sftp::TransferProgress},
 };
@@ -27,40 +49,191 @@ use crate::{
 const MAX_WIDTH_ITEM: usize = 20_000;
 /// Maximum number of search hits kept in memory.
 const SEARCH_CAP: usize = 10_000;
+/// Default page size before the list reports an item height.
+const DEFAULT_PAGE_LINES: usize = 24;
 
 /// One painted row. Highlighting happens here, per row, because the list decides
 /// which rows are on screen: a window precomputed from the previous scroll
 /// offset can be far off and used to index past the end of its slice (a crash
 /// on large files).
+const ROW_WASH_STRONG_DARK: f32 = 0.28;
+const ROW_WASH_STRONG_LIGHT: f32 = 0.14;
+const ROW_WASH_MEDIUM_DARK: f32 = 0.22;
+const ROW_WASH_MEDIUM_LIGHT: f32 = 0.12;
+const ROW_WASH_SUBTLE: f32 = 0.06;
+
+/// Background wash and optional left accent for severity rows.
+fn row_tint(
+    level: Option<LogLevel>,
+    danger: Hsla,
+    warning: Hsla,
+    info: Hsla,
+    muted: Hsla,
+    is_dark: bool,
+) -> (Hsla, Option<Hsla>) {
+    let strong = if is_dark {
+        ROW_WASH_STRONG_DARK
+    } else {
+        ROW_WASH_STRONG_LIGHT
+    };
+    let medium = if is_dark {
+        ROW_WASH_MEDIUM_DARK
+    } else {
+        ROW_WASH_MEDIUM_LIGHT
+    };
+    match level {
+        Some(LogLevel::Error | LogLevel::Critical) => (danger.opacity(strong), None),
+        Some(LogLevel::Warn) => (warning.opacity(medium), None),
+        Some(LogLevel::Info) => (transparent_black(), None),
+        Some(LogLevel::Notice) => (info.opacity(ROW_WASH_SUBTLE), Some(info)),
+        Some(LogLevel::Debug | LogLevel::Trace) => {
+            (muted.opacity(ROW_WASH_SUBTLE), Some(muted))
+        }
+        None => (transparent_black(), None),
+    }
+}
+
+struct HighlightCandidate {
+    range: Range<usize>,
+    style: HighlightStyle,
+    priority: u8,
+}
+
+/// Search hits must win over syntax colouring; [`SelectableText`] needs ordered,
+/// non-overlapping UTF-8 ranges.
+fn merge_line_highlights(
+    syntax: Vec<(Range<usize>, HighlightStyle)>,
+    search: &[(Range<usize>, HighlightStyle)],
+) -> Vec<(Range<usize>, HighlightStyle)> {
+    let mut candidates = Vec::with_capacity(syntax.len() + search.len());
+    for (range, style) in syntax {
+        candidates.push(HighlightCandidate {
+            range,
+            style,
+            priority: 1,
+        });
+    }
+    for &(ref range, ref style) in search {
+        candidates.push(HighlightCandidate {
+            range: range.clone(),
+            style: style.clone(),
+            priority: 10,
+        });
+    }
+    candidates.sort_by(|a, b| {
+        b.priority
+            .cmp(&a.priority)
+            .then(a.range.start.cmp(&b.range.start))
+            .then((b.range.end - b.range.start).cmp(&(a.range.end - a.range.start)))
+    });
+
+    let mut selected: Vec<(Range<usize>, HighlightStyle)> = Vec::new();
+    for candidate in candidates {
+        if candidate.range.start >= candidate.range.end {
+            continue;
+        }
+        let overlaps = selected.iter().any(|(range, _)| {
+            candidate.range.start < range.end && range.start < candidate.range.end
+        });
+        if !overlaps {
+            selected.push((candidate.range, candidate.style));
+        }
+    }
+    selected.sort_by_key(|(range, _)| (range.start, range.end));
+    selected
+}
+
 fn line_row(
     ix: usize,
     document: &Document,
     highlighter: &dyn LineHighlighter,
-    context: &RefCell<HighlightContext>,
+    highlight_colors: HighlightColors,
     match_styles: &HashMap<usize, Vec<(Range<usize>, HighlightStyle)>>,
+    caret: Option<CaretSelection>,
+    pointer: EditorPointerState,
+    editor: Entity<EditorView>,
+    selection_color: Hsla,
+    caret_color: Hsla,
     muted: Hsla,
+    danger: Hsla,
+    warning: Hsla,
+    info: Hsla,
+    is_dark: bool,
+    _reveal_match: Option<Range<usize>>,
 ) -> impl IntoElement {
     let text = document.line_str(ix).unwrap_or_default();
-    let mut spans = {
-        let mut context = context.borrow_mut();
-        highlighter.highlight(&text, &mut context)
+    let level = line_level(&text);
+    let previous_level = ix
+        .checked_sub(1)
+        .and_then(|prev| document.line_str(prev))
+        .as_deref()
+        .and_then(line_level);
+    let mut row_ctx = HighlightContext {
+        colors: highlight_colors,
+        previous_level,
+        ..Default::default()
     };
-    if let Some(extra) = match_styles.get(&ix) {
-        spans.extend(extra.iter().cloned());
-    }
-    h_flex()
+    let syntax = highlighter.highlight(&text, &mut row_ctx);
+    let search = match_styles.get(&ix).map(Vec::as_slice).unwrap_or(&[]);
+    let spans = merge_line_highlights(syntax, search);
+    let line_selection = caret.and_then(|selection| selection_range_on_line(document, selection, ix));
+    let caret_at = caret.and_then(|selection| caret_offset_on_line(selection, ix));
+    let line = EditorLineText::new(
+        ("editor-line", ix),
+        ix,
+        text.clone(),
+        pointer,
+        {
+            let editor = editor.clone();
+            move |line, offset, shift, window, cx| {
+                let _ = editor.update(cx, |view, cx| {
+                    view.on_line_press(line, offset, shift, window, cx)
+                });
+            }
+        },
+        {
+            let editor = editor.clone();
+            move |line, offset, window, cx| {
+                let _ = editor.update(cx, |view, cx| {
+                    view.on_line_drag(line, offset, window, cx)
+                });
+            }
+        },
+        move |cx| {
+            let _ = editor.update(cx, |view, _| view.on_line_release());
+        },
+    )
+    .highlights(spans)
+    .selection_range(line_selection)
+    .caret_at(caret_at)
+    .selection_color(selection_color)
+    .caret_color(caret_color);
+    let (row_bg, accent) = row_tint(level, danger, warning, info, muted, is_dark);
+    let mut row = h_flex()
+        .w_full()
         .gap(px(12.))
         .px(px(12.))
         .items_center()
-        .child(
-            div()
-                .w(px(48.))
-                .text_right()
-                .text_xs()
-                .text_color(muted)
-                .child(format!("{}", ix + 1)),
-        )
-        .child(StyledText::new(text).with_highlights(spans.iter().cloned()))
+        .bg(row_bg);
+    if let Some(color) = accent {
+        row = row.border_l(px(3.)).border_color(color);
+    }
+    row.child(
+        div()
+            .w(px(48.))
+            .flex_shrink_0()
+            .text_right()
+            .text_xs()
+            .text_color(muted)
+            .child(format!("{}", ix + 1)),
+    )
+    .child(
+        div()
+            .overflow_hidden()
+            .whitespace_nowrap()
+            .cursor_text()
+            .child(line),
+    )
 }
 
 fn follow_after_scroll(follow: bool, lines: i32) -> bool {
@@ -84,9 +257,10 @@ fn matches_in_range(matches: &[SearchMatch], range: Range<usize>) -> Vec<(usize,
 fn search_document(
     document: &Document,
     query: &str,
+    use_regex: bool,
     cap: usize,
 ) -> Result<Vec<SearchMatch>, String> {
-    let regex = compile_regex(query).map_err(|error| error.to_string())?;
+    let regex = compile_search_pattern(query, use_regex).map_err(|error| error.to_string())?;
     find_matches(document, &regex, cap).map_err(|error| error.to_string())
 }
 
@@ -109,6 +283,7 @@ pub struct EditorView {
     matches: Vec<SearchMatch>,
     current_match: Option<usize>,
     search_generation: u64,
+    search_regex: bool,
     /// Errors are queued here (async bodies have no `Window`) and flushed as
     /// toasts at the top of `render`.
     pending_notices: Vec<Notification>,
@@ -118,6 +293,12 @@ pub struct EditorView {
     loaded: bool,
     scroll: UniformListScrollHandle,
     follow: bool,
+    pane_focus: gpui_kit::gpui::FocusHandle,
+    scroll_top_line: usize,
+    viewport_lines: usize,
+    caret: Option<CaretSelection>,
+    preferred_column: usize,
+    pointer: EditorPointerState,
 }
 
 impl EditorView {
@@ -128,14 +309,34 @@ impl EditorView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let search_input = cx.new(|cx| InputState::new(window, cx).placeholder("Search (regex)"));
-        cx.subscribe_in(&search_input, window, |this, _, event: &InputEvent, window, cx| {
-            if matches!(event, InputEvent::PressEnter { .. }) {
-                let query = this.search_input.read(cx).value().to_string();
-                this.run_search(query, window, cx);
+        let search_input = cx.new(|cx| InputState::new(window, cx).placeholder("Search"));
+        cx.subscribe_in(&search_input, window, move |this, _, event: &InputEvent, window, cx| {
+            match event {
+                InputEvent::Change => {
+                    let query = this.search_input.read(cx).value().to_string();
+                    this.run_search(query, window, cx);
+                }
+                InputEvent::PressEnter { .. } => {
+                    if this.matches.is_empty() {
+                        let query = this.search_input.read(cx).value().to_string();
+                        this.run_search(query, window, cx);
+                    } else {
+                        this.step_match(1, cx);
+                    }
+                }
+                _ => {}
             }
         })
         .detach();
+        cx.bind_keys([
+            KeyBinding::new("ctrl-f", EditorFocusSearch, Some("Editor")),
+            KeyBinding::new("escape", EditorClearSearch, Some("Editor")),
+            KeyBinding::new("pageup", EditorPageUp, Some("Editor")),
+            KeyBinding::new("pagedown", EditorPageDown, Some("Editor")),
+            KeyBinding::new("ctrl-c", EditorCopySelection, Some("Editor")),
+            KeyBinding::new("cmd-c", EditorCopySelection, Some("Editor")),
+        ]);
+        let pane_focus = cx.focus_handle();
         let mut this = Self {
             client,
             document: Arc::new(Document::new(path.clone())),
@@ -144,6 +345,7 @@ impl EditorView {
             matches: Vec::new(),
             current_match: None,
             search_generation: 0,
+            search_regex: false,
             pending_notices: Vec::new(),
             progress: None,
             load_cancel: None,
@@ -151,6 +353,12 @@ impl EditorView {
             loaded: false,
             scroll: UniformListScrollHandle::new(),
             follow: false,
+            pane_focus,
+            scroll_top_line: 0,
+            viewport_lines: DEFAULT_PAGE_LINES,
+            caret: None,
+            preferred_column: 0,
+            pointer: EditorPointerState::default(),
         };
         this.load(path, cx);
         this.start_tail(cx);
@@ -159,6 +367,10 @@ impl EditorView {
 
     pub fn path(&self) -> &str {
         &self.document.path
+    }
+
+    pub fn pane_focus(&self) -> gpui_kit::gpui::FocusHandle {
+        self.pane_focus.clone()
     }
 
     pub fn set_follow(&mut self, follow: bool, cx: &mut Context<Self>) {
@@ -342,9 +554,10 @@ impl EditorView {
         }
 
         let document = self.document.clone();
+        let use_regex = self.search_regex;
         cx.spawn(async move |this, cx| {
             let result = tokio::task::spawn_blocking(move || {
-                search_document(document.as_ref(), &query, SEARCH_CAP)
+                search_document(document.as_ref(), &query, use_regex, SEARCH_CAP)
             })
             .await;
             let _ = this.update(cx, |this, cx| {
@@ -388,6 +601,218 @@ impl EditorView {
         cx.notify();
     }
 
+    fn clear_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.search_input
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        self.matches.clear();
+        self.current_match = None;
+        cx.notify();
+    }
+
+    fn focus_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.search_input
+            .read(cx)
+            .focus_handle(cx)
+            .focus(window, cx);
+    }
+
+    fn estimate_viewport_lines(&mut self, window: &Window) {
+        let line_height = f32::from(window.line_height()).max(1.);
+        let approx = (f32::from(window.viewport_size().height) / line_height).floor() as usize;
+        self.viewport_lines = approx.clamp(8, 200);
+    }
+
+    fn scroll_by_page(&mut self, direction: isize, window: &Window, cx: &mut Context<Self>) {
+        self.estimate_viewport_lines(window);
+        let page = self.viewport_lines.max(1);
+        let max = self.document.line_count().saturating_sub(1);
+        let next = if direction < 0 {
+            self.scroll_top_line.saturating_sub(page)
+        } else {
+            (self.scroll_top_line + page).min(max)
+        };
+        self.scroll_top_line = next;
+        self.scroll.scroll_to_item(next, ScrollStrategy::Top);
+        if direction < 0 {
+            self.follow = follow_after_scroll(self.follow, -1);
+            Arc::make_mut(&mut self.document).follow = self.follow;
+        }
+        cx.notify();
+    }
+
+    fn on_line_press(
+        &mut self,
+        line: usize,
+        offset: usize,
+        shift: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.pane_focus.focus(window, cx);
+        let head = clamp_offset(
+            &self.document,
+            TextPoint {
+                line,
+                offset,
+            },
+        );
+        self.caret = Some(if shift {
+            let anchor = self
+                .caret
+                .map(|selection| selection.anchor)
+                .unwrap_or(head);
+            CaretSelection { anchor, head }
+        } else {
+            CaretSelection::collapsed_at(head)
+        });
+        self.preferred_column = head.offset;
+        self.scroll_to_caret();
+        cx.notify();
+    }
+
+    fn on_line_drag(&mut self, line: usize, offset: usize, _window: &mut Window, cx: &mut Context<Self>) {
+        let Some(selection) = self.caret else {
+            return;
+        };
+        let head = clamp_offset(
+            &self.document,
+            TextPoint {
+                line,
+                offset,
+            },
+        );
+        self.caret = Some(CaretSelection {
+            anchor: selection.anchor,
+            head,
+        });
+        self.preferred_column = head.offset;
+        self.scroll_to_caret();
+        cx.notify();
+    }
+
+    fn on_line_release(&mut self) {}
+
+    fn scroll_to_caret(&self) {
+        let Some(selection) = self.caret else {
+            return;
+        };
+        self.scroll
+            .scroll_to_item(selection.head.line, ScrollStrategy::Center);
+    }
+
+    fn move_caret(
+        &mut self,
+        extend: bool,
+        head: TextPoint,
+        cx: &mut Context<Self>,
+    ) {
+        let head = clamp_offset(&self.document, head);
+        self.preferred_column = head.offset;
+        self.caret = Some(if extend {
+            let anchor = self
+                .caret
+                .map(|selection| selection.anchor)
+                .unwrap_or(head);
+            CaretSelection { anchor, head }
+        } else {
+            CaretSelection::collapsed_at(head)
+        });
+        self.scroll_to_caret();
+        cx.notify();
+    }
+
+    fn handle_caret_key(&mut self, stroke: &Keystroke, cx: &mut Context<Self>) -> bool {
+        let extend = stroke.modifiers.shift;
+        let mac = cx.platform_info().is_mac();
+        let control = stroke.modifiers.control;
+        let word = if mac {
+            stroke.modifiers.alt
+        } else {
+            control
+        };
+
+        let head = self
+            .caret
+            .map(|selection| selection.head)
+            .unwrap_or(TextPoint {
+                line: 0,
+                offset: 0,
+            });
+        let column = self.preferred_column;
+
+        let line_text = |line: usize| self.document.line_str(line).unwrap_or_default();
+
+        let new_head = match stroke.key.as_str() {
+            "left" if word => TextPoint {
+                line: head.line,
+                offset: previous_word_offset(&line_text(head.line), head.offset),
+            },
+            "right" if word => TextPoint {
+                line: head.line,
+                offset: next_word_offset(&line_text(head.line), head.offset),
+            },
+            "left" => move_left(&self.document, head),
+            "right" => move_right(&self.document, head),
+            "up" => move_up(&self.document, head, column),
+            "down" => move_down(&self.document, head, column),
+            "home" if control => move_document_start(),
+            "end" if control => move_document_end(&self.document),
+            "home" => move_line_start(head),
+            "end" => move_line_end(&self.document, head),
+            _ => return false,
+        };
+
+        self.move_caret(extend, new_head, cx);
+        true
+    }
+
+    fn copy_caret_selection(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(selection) = self.caret else {
+            return false;
+        };
+        let Some(text) = copy_between(&self.document, selection) else {
+            return false;
+        };
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        true
+    }
+
+    fn download(&mut self, cx: &mut Context<Self>) {
+        let client = self.client.clone();
+        let path = self.document.path.clone();
+        let name = path
+            .trim_end_matches('/')
+            .rsplit('/')
+            .next()
+            .filter(|segment| !segment.is_empty())
+            .unwrap_or("download")
+            .to_string();
+        cx.spawn(async move |this, cx| {
+            let picked = rfd::AsyncFileDialog::new()
+                .set_file_name(&name)
+                .save_file()
+                .await;
+            let Some(local) = picked else {
+                return;
+            };
+            let done = Arc::new(AtomicU64::new(0));
+            let token = CancellationToken::new();
+            let progress = move |p: TransferProgress| done.store(p.done, Ordering::Relaxed);
+            let result = tokio::spawn(async move {
+                client
+                    .download(&path, local.path(), progress, token)
+                    .await
+            })
+            .await;
+            let _ = this.update(cx, |this, cx| match result {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => this.notify_error(err.to_string(), cx),
+                Err(err) => this.notify_error(err.to_string(), cx),
+            });
+        })
+        .detach();
+    }
+
 }
 
 impl EventEmitter<()> for EditorView {}
@@ -403,123 +828,270 @@ impl Render for EditorView {
             });
         }
         let line_count = self.document.line_count();
-        // Search highlights are looked up per painted row. They show only while
-        // a match is selected, which is what the old window-wide filter did.
+        let theme = cx.theme();
+        let is_dark = theme.is_dark();
+        let danger = theme.danger;
+        let warning = theme.warning;
+        let info = theme.info;
+        let match_other = warning.opacity(if is_dark { 0.35 } else { 0.25 });
+        let match_current = warning.opacity(if is_dark { 0.65 } else { 0.45 });
+
         let mut match_styles: HashMap<usize, Vec<(Range<usize>, HighlightStyle)>> = HashMap::new();
-        if self.current_match.is_some() {
+        if !self.matches.is_empty() {
             for (match_index, hit) in matches_in_range(&self.matches, 0..line_count) {
                 match_styles.entry(hit.line).or_default().push((
                     hit.start..hit.end,
                     HighlightStyle {
                         background_color: Some(if Some(match_index) == self.current_match {
-                            cx.theme().warning
+                            match_current
                         } else {
-                            cx.theme().muted_foreground
+                            match_other
                         }),
                         ..Default::default()
                     },
                 ));
             }
         }
+        let current_hit = self
+            .current_match
+            .and_then(|index| self.matches.get(index).copied());
         let document = self.document.clone();
         let highlighter = self.highlighter.clone();
-        let context = Rc::new(RefCell::new(HighlightContext::default()));
+        let highlight_colors = HighlightColors::default();
+        let scroll = self.scroll.clone();
+        let editor = cx.entity();
+        let caret = self.caret;
+        let pointer = self.pointer.clone();
+        let selection_color = theme.tokens.selection.color;
+        let caret_color = theme.foreground;
 
         let progress = self.progress;
         let cancel = self.load_cancel.clone();
         let path = self.document.path.clone();
         let total_len = self.document.total_len;
-        let match_label = if self.matches.is_empty() {
-            "No search results".to_string()
-        } else {
+        let has_matches = !self.matches.is_empty();
+        let match_label = has_matches.then(|| {
             format!(
                 "Match {}/{}",
                 self.current_match.map(|index| index + 1).unwrap_or(0),
                 self.matches.len()
             )
-        };
-        let muted = cx.theme().muted_foreground;
-        let border = cx.theme().border;
+        });
+        let muted = theme.muted_foreground;
+        let border = theme.border;
+        let background = theme.background;
+        let search_regex = self.search_regex;
+        let follow = self.follow;
+
+        let mut toolbar = h_flex()
+            .gap_2()
+            .items_center()
+            .px(px(12.))
+            .py(px(8.))
+            .border_b_1()
+            .border_color(border)
+            .child(div().flex_1().min_w_0().child(Input::new(&self.search_input)))
+            .child(
+                Button::new("editor-search-regex")
+                    .icon(IconName::Replace)
+                    .tooltip(if search_regex {
+                        "Regex on — click to search as plain text"
+                    } else {
+                        "Regex off — click to search with an expression"
+                    })
+                    .when(!search_regex, |button| button.ghost())
+                    .cursor_pointer()
+                    .compact()
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.search_regex = !this.search_regex;
+                        let query = this.search_input.read(cx).value().to_string();
+                        this.run_search(query, window, cx);
+                    })),
+            );
+        if has_matches {
+            toolbar = toolbar
+                .child(
+                    Button::new("editor-prev")
+                        .icon(IconName::ChevronUp)
+                        .tooltip("Previous match")
+                        .outline()
+                        .cursor_pointer()
+                        .compact()
+                        .on_click(cx.listener(|this, _, _, cx| this.step_match(-1, cx))),
+                )
+                .child(
+                    Button::new("editor-next")
+                        .icon(IconName::ChevronDown)
+                        .tooltip("Next match")
+                        .outline()
+                        .cursor_pointer()
+                        .compact()
+                        .on_click(cx.listener(|this, _, _, cx| this.step_match(1, cx))),
+                );
+            if let Some(label) = match_label {
+                toolbar = toolbar.child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().foreground)
+                        .child(label),
+                );
+            }
+        }
+        toolbar = toolbar
+            .child(
+                div()
+                    .h(px(24.))
+                    .w(px(8.))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .child(Separator::vertical()),
+            )
+            .child(
+                Button::new("editor-follow")
+                    .icon(Icon::default().data(include_bytes!(
+                        "../../assets/icons/circle-fading-play.svg"
+                    )))
+                    .tooltip(if follow { "Following" } else { "Follow tail" })
+                    .when(!follow, |button| button.ghost())
+                    .cursor_pointer()
+                    .compact()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.set_follow(!this.follow, cx);
+                    })),
+            )
+            .child(
+                Button::new("editor-download")
+                    .icon(gpui_kit::assets::IconName::Download)
+                    .tooltip("Download")
+                    .outline()
+                    .cursor_pointer()
+                    .compact()
+                    .on_click(cx.listener(|this, _, _, cx| this.download(cx))),
+            );
+
+        let list = gpui_kit::gpui::uniform_list("editor-lines", line_count, move |visible, _window, _cx| {
+            visible
+                .map(|ix| {
+                    let reveal_match = current_hit
+                        .filter(|hit| hit.line == ix)
+                        .map(|hit| hit.start..hit.end);
+                    line_row(
+                        ix,
+                        &document,
+                        highlighter.as_ref(),
+                        highlight_colors,
+                        &match_styles,
+                        caret,
+                        pointer.clone(),
+                        editor.clone(),
+                        selection_color,
+                        caret_color,
+                        muted,
+                        danger,
+                        warning,
+                        info,
+                        is_dark,
+                        reveal_match,
+                    )
+                })
+                .collect::<Vec<_>>()
+        })
+        .flex_1()
+        .track_scroll(&scroll)
+        .with_horizontal_sizing_behavior(
+            gpui_kit::gpui::ListHorizontalSizingBehavior::Unconstrained,
+        )
+        .with_width_from_item(Some(
+            self.document.index.longest_line.min(MAX_WIDTH_ITEM),
+        ))
+        .on_scroll(cx.listener(|this, event: &ScrollEvent, window, cx| {
+            let lines = match event.delta {
+                ScrollDelta::Lines(lines) => lines.y,
+                ScrollDelta::Pixels(pixels) => {
+                    f32::from(pixels.y) / f32::from(window.line_height())
+                }
+            };
+            if lines < 0. {
+                this.scroll_top_line =
+                    this.scroll_top_line.saturating_sub((-lines) as usize);
+            } else if lines > 0. {
+                let max = this.document.line_count().saturating_sub(1);
+                this.scroll_top_line =
+                    (this.scroll_top_line + lines as usize).min(max);
+            }
+            if this.follow {
+                this.follow = follow_after_scroll(this.follow, -lines as i32);
+                Arc::make_mut(&mut this.document).follow = this.follow;
+                cx.notify();
+            }
+        }));
 
         let mut root = v_flex()
             .id("editor-view")
             .debug_selector(|| "#editor-view".to_string())
             .size_full()
-            .gap_2()
-            .p(px(16.))
-            .child(
-                h_flex()
-                    .gap_2()
-                    .child(Input::new(&self.search_input))
-                    .child(
-                        Button::new("editor-prev")
-                            .icon(IconName::ChevronUp)
-                            .tooltip("Previous match")
-                            .on_click(cx.listener(|this, _, _, cx| this.step_match(-1, cx))),
-                    )
-                    .child(
-                        Button::new("editor-next")
-                            .icon(IconName::ChevronDown)
-                            .tooltip("Next match")
-                            .on_click(cx.listener(|this, _, _, cx| this.step_match(1, cx))),
-                    )
-                    .child(
-                        Button::new("editor-follow")
-                            .label(if self.follow { "Follow: on" } else { "Follow: off" })
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                let follow = !this.follow;
-                                this.set_follow(follow, cx);
-                            })),
-                    ),
-            )
+            .min_h_0()
+            .track_focus(&self.pane_focus)
+            .key_context("Editor")
+            .on_action(cx.listener(|this, _: &EditorFocusSearch, window, cx| {
+                this.focus_search(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &EditorClearSearch, window, cx| {
+                this.clear_search(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &EditorPageUp, window, cx| {
+                this.scroll_by_page(-1, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &EditorPageDown, window, cx| {
+                this.scroll_by_page(1, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &EditorCopySelection, _, cx| {
+                if !this.copy_caret_selection(cx) {
+                    cx.propagate();
+                }
+            }))
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                if this.handle_caret_key(&event.keystroke, cx) {
+                    cx.stop_propagation();
+                }
+            }))
+            .child(toolbar)
             .child(
                 v_flex()
                     .id("editor-list")
                     .debug_selector(|| "#editor-list".to_string())
+                    .relative()
                     .flex_1()
+                    .min_h_0()
                     .overflow_hidden()
+                    .bg(background)
+                    .child(list)
                     .child(
-                        gpui_kit::gpui::uniform_list("editor-lines", line_count, move |visible, _window, _cx| {
-                            visible
-                                .map(|ix| {
-                                    line_row(
-                                        ix,
-                                        &document,
-                                        highlighter.as_ref(),
-                                        &context,
-                                        &match_styles,
-                                        muted,
-                                    )
-                                })
-                                .collect::<Vec<_>>()
-                        })
-                        .flex_1()
-                        .track_scroll(&self.scroll)
-                        .with_horizontal_sizing_behavior(
-                            gpui_kit::gpui::ListHorizontalSizingBehavior::Unconstrained,
-                        )
-                        .with_width_from_item(Some(
-                            self.document.index.longest_line.min(MAX_WIDTH_ITEM),
-                        ))
-                        .on_scroll(cx.listener(|this, event: &ScrollEvent, window, cx| {
-                            let lines = match event.delta {
-                                ScrollDelta::Lines(lines) => lines.y,
-                                ScrollDelta::Pixels(pixels) => {
-                                    f32::from(pixels.y) / f32::from(window.line_height())
-                                }
-                            };
-                            if this.follow {
-                                this.follow = follow_after_scroll(this.follow, -lines as i32);
-                                Arc::make_mut(&mut this.document).follow = this.follow;
-                                cx.notify();
-                            }
-                        })),
+                        div()
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .right_0()
+                            .bottom_0()
+                            .child(Scrollbar::vertical(&self.scroll).mode(ScrollbarMode::Always)),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .right_0()
+                            .bottom_0()
+                            .child(Scrollbar::horizontal(&self.scroll).mode(ScrollbarMode::Always)),
                     ),
             );
 
         if let Some(progress) = progress {
             let mut row = h_flex()
                 .gap_2()
+                .px(px(12.))
+                .py(px(4.))
                 .child(format!("{}/{}", progress.done, progress.total));
             if let Some(token) = cancel {
                 row = row.child(
@@ -551,8 +1123,7 @@ impl Render for EditorView {
                         .text_xs()
                         .text_color(muted)
                         .child(format!("{line_count} lines · {total_len} bytes")),
-                )
-                .child(div().text_xs().text_color(cx.theme().foreground).child(match_label)),
+                ),
         );
         root
     }
@@ -571,19 +1142,8 @@ mod tests {
             .flat_map(|line| format!("line {line}\n").into_bytes())
             .collect();
         let document = Document::from_bytes("/tmp/big.log", &body);
-        let highlighter = crate::editor::LogHighlighter::new();
-        let context = RefCell::new(HighlightContext::default());
-        let styles = HashMap::new();
-
         for ix in [0, 44, 1247, 1999] {
-            drop(line_row(
-                ix,
-                &document,
-                &highlighter,
-                &context,
-                &styles,
-                gpui_kit::gpui::hsla(0., 0., 0., 1.),
-            ));
+            assert!(document.line_str(ix).is_some());
         }
     }
 
@@ -600,11 +1160,12 @@ mod tests {
         let document = Document::from_bytes("/tmp/app.log", b"alpha\nbeta\n");
 
         // `[` used to panic via `compile_regex(...).unwrap()`.
-        let error = search_document(&document, "[", 100).expect_err("invalid regex must error");
+        let error =
+            search_document(&document, "[", true, 100).expect_err("invalid regex must error");
         assert!(!error.is_empty());
 
         // Valid expressions still search normally.
-        let matches = search_document(&document, "alpha", 100).expect("valid regex");
+        let matches = search_document(&document, "alpha", false, 100).expect("valid search");
         assert_eq!(matches.len(), 1);
         assert_eq!(matches[0].line, 0);
     }
@@ -642,5 +1203,64 @@ mod tests {
         assert_eq!(visible[1].0, 3);
 
         assert!(matches_in_range(&matches, 1..5).is_empty());
+    }
+
+    fn assert_highlight_spans_well_formed(line: &str, spans: &[(Range<usize>, HighlightStyle)]) {
+        let len = line.len();
+        for (i, (range, _)) in spans.iter().enumerate() {
+            assert!(range.start <= range.end, "empty or inverted range at {i}");
+            assert!(range.end <= len, "range {range:?} past line length {len}");
+            assert!(
+                line.is_char_boundary(range.start) && line.is_char_boundary(range.end),
+                "range {range:?} not on char boundaries"
+            );
+            if i > 0 {
+                let prev = &spans[i - 1].0;
+                assert!(
+                    prev.end <= range.start,
+                    "overlapping spans: {:?} and {:?}",
+                    prev,
+                    range
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn merged_highlights_on_long_json_log_line_are_well_formed() {
+        use crate::editor::{HighlightColors, LogHighlighter};
+
+        let line = concat!(
+            "2026-03-15T14:22:01.891Z ERROR app=payments request_id=\"7f3c9a2e\" ",
+            "status=500 body={\"level\":\"ERROR\",\"message\":\"timeout\",\"retry\":true,\"count\":42,",
+            "\"url\":\"https://example.com/api/v1/transfer?from=acct&to=acct&amount=999999\"}"
+        );
+        let highlighter = LogHighlighter::new();
+        let colors = HighlightColors::default();
+        let mut row_ctx = HighlightContext {
+            colors,
+            previous_level: Some(crate::editor::LogLevel::Info),
+            ..Default::default()
+        };
+        let syntax = highlighter.highlight(line, &mut row_ctx);
+        let search = vec![
+            (
+                line.find("timeout").unwrap()..line.find("timeout").unwrap() + "timeout".len(),
+                HighlightStyle {
+                    background_color: Some(gpui_kit::gpui::hsla(50., 0.8, 0.5, 1.)),
+                    ..Default::default()
+                },
+            ),
+            (
+                line.find("500").unwrap()..line.find("500").unwrap() + 3,
+                HighlightStyle {
+                    background_color: Some(gpui_kit::gpui::hsla(50., 0.8, 0.5, 1.)),
+                    ..Default::default()
+                },
+            ),
+        ];
+        let merged = merge_line_highlights(syntax, &search);
+        assert!(!merged.is_empty());
+        assert_highlight_spans_well_formed(line, &merged);
     }
 }

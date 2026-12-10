@@ -1,3 +1,6 @@
+pub mod editor_actions;
+pub mod editor_caret;
+pub mod editor_line;
 pub mod editor_view;
 pub mod file_icons;
 pub mod sftp_actions;

@@ -8,5 +8,5 @@ pub mod search;
 
 pub use document::{decode_lossy, Document, LineIndex, TailAction, TailUpdate};
 pub use highlighter::{HighlightColors, HighlightContext, LineHighlighter, LogLevel};
-pub use log_highlighter::LogHighlighter;
-pub use search::{compile_regex, find_matches, SearchMatch};
+pub use log_highlighter::{line_level, LogHighlighter};
+pub use search::{compile_regex, compile_search_pattern, find_matches, SearchMatch};

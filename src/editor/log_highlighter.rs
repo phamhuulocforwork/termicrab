@@ -22,6 +22,13 @@ impl LogHighlighter {
     }
 }
 
+/// Severity token on this line alone (not continuation state from earlier lines).
+pub fn line_level(line: &str) -> Option<LogLevel> {
+    level_re()
+        .find(line)
+        .and_then(|hit| level_from_token(hit.as_str()))
+}
+
 impl LineHighlighter for LogHighlighter {
     fn highlight(
         &self,
@@ -33,7 +40,7 @@ impl LineHighlighter for LogHighlighter {
 
         // Lowest-priority layer: continuation lines inherit the severity of
         // the line before them unless a more specific token wins.
-        if let Some(level) = ctx.previous_level {
+        if let Some(level) = ctx.previous_level.filter(|&l| l != LogLevel::Info) {
             candidates.push(Candidate {
                 range: 0..line.len(),
                 style: style_for_level(level, &colors),
@@ -105,7 +112,7 @@ impl LineHighlighter for LogHighlighter {
                 ctx.previous_level = Some(level);
                 // Inside JSON, severity words are string values and already
                 // carry the string colour; do not paint over the quotes.
-                if !is_json {
+                if !is_json && level != LogLevel::Info {
                     candidates.push(Candidate {
                         range: hit.range(),
                         style: style_for_level(level, &colors),
@@ -402,7 +409,6 @@ mod tests {
         let cases = [
             ("TRACE", colors.trace),
             ("DEBUG", colors.debug),
-            ("INFO", colors.info),
             ("NOTICE", colors.info),
             ("WARN", colors.warning),
             ("WARNING", colors.warning),
@@ -425,6 +431,18 @@ mod tests {
                 "level {token}"
             );
         }
+    }
+
+    #[test]
+    fn info_level_is_not_colored() {
+        let highlighter = LogHighlighter::new();
+        let line = "2026-12-04 10:11:12 INFO ready";
+        let mut ctx = HighlightContext::default();
+        let spans = highlighter.highlight(line, &mut ctx);
+        assert!(
+            color_covering(&spans, line, "INFO").is_none(),
+            "INFO token should stay default text color"
+        );
     }
 
     #[test]
@@ -556,5 +574,22 @@ mod tests {
         for pair in spans.windows(2) {
             assert!(pair[0].0.end <= pair[1].0.start, "overlapping spans: {pair:?}");
         }
+    }
+
+    #[test]
+    fn line_level_reads_severity_on_the_line() {
+        assert_eq!(
+            super::line_level("2026-01-01 INFO ready"),
+            Some(LogLevel::Info)
+        );
+        assert_eq!(
+            super::line_level("2026-01-01 WARN disk full"),
+            Some(LogLevel::Warn)
+        );
+        assert_eq!(
+            super::line_level("2026-01-01 ERROR boom"),
+            Some(LogLevel::Error)
+        );
+        assert_eq!(super::line_level("no level here"), None);
     }
 }
