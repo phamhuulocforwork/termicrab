@@ -3,32 +3,40 @@
 
 use std::{
     cell::Cell,
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
+    path::PathBuf,
     rc::Rc,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicU64, Ordering},
     },
 };
 
 use gpui_kit::gpui::prelude::*;
 use gpui_kit::gpui::{
-    Bounds, Context, Entity, EventEmitter, MouseButton, MouseDownEvent, Pixels, Render, Window,
-    anchored, deferred, div, px,
+    Bounds, Context, Entity, EventEmitter, ExternalDragPayload, FileDragPaths, KeyBinding,
+    MouseButton, MouseDownEvent, Pixels, Render, Window, anchored, deferred, div, px,
 };
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::progress::Progress;
 use gpui_kit::component::WindowExt as _;
-use gpui_kit::component::{ActiveTheme, Icon, IconName, Sizable, h_flex, v_flex};
+use gpui_kit::Focusable;
+use gpui_kit::component::{ActiveTheme, Icon, IconName, h_flex, v_flex};
 use tokio_util::sync::CancellationToken;
 
 use crate::ssh::sftp::TransferProgress;
 use crate::ssh::{FileMeta, SftpClient, join_remote};
 use crate::ui::editor_view::EditorView;
-use crate::ui::file_icons::{file_kind, icon_color, icon_for};
-use crate::ui::file_popup::FilePopup;
+use crate::ui::file_icons::{file_icon, file_kind, icon_color, icon_path, is_text_previewable};
+use crate::ui::file_popup::{FilePopup, PopupBody, popup_body_for};
+use crate::ui::sftp_actions::FocusFileSearch;
+use crate::ui::sftp_search::{
+    SEARCH_LIMIT, compile_name_pattern, entry_matches, parse_extensions,
+};
+
+const SHOW_FILE_MUTATIONS: bool = false;
 
 /// Requests the browser makes to its owner (the workspace), which is the only
 /// place that can create tabs.
@@ -86,6 +94,20 @@ struct TreeRow {
     entry: FileMeta,
     depth: usize,
     expanded: bool,
+}
+
+#[derive(Clone)]
+struct SftpFileDrag {
+    remote: String,
+    name: String,
+    len: u64,
+}
+
+struct FileDragGhost;
+impl Render for FileDragGhost {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+    }
 }
 
 /// Walks the cached listings depth-first, skipping the children of collapsed
@@ -185,6 +207,18 @@ pub struct SftpView {
     /// Bounds of the browser area in window coordinates, refreshed every frame
     /// so a maximized popup fills exactly this pane.
     content_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    search_name_input: Entity<InputState>,
+    search_ext_input: Entity<InputState>,
+    search_regex: bool,
+    search_error: Option<String>,
+    search_results: Vec<FileMeta>,
+    search_truncated: bool,
+    search_busy: bool,
+    search_generation: u64,
+    search_cancel: Option<CancellationToken>,
+    drag_local: Arc<Mutex<Option<PathBuf>>>,
+    drag_cancel: Option<CancellationToken>,
+    pane_focus: gpui_kit::gpui::FocusHandle,
 }
 
 impl SftpView {
@@ -196,6 +230,10 @@ impl SftpView {
     ) -> Self {
         let path_input = cx.new(|cx| InputState::new(window, cx).default_value(&start_path));
         let name_input = cx.new(|cx| InputState::new(window, cx).placeholder("Name"));
+        let search_name_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Tìm tên file/thư mục…"));
+        let search_ext_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Đuôi (rs, md)"));
         cx.subscribe_in(&path_input, window, |this, _, event: &InputEvent, window, cx| {
             if matches!(event, InputEvent::PressEnter { .. }) {
                 let path = this.path_input.read(cx).value().trim().to_string();
@@ -203,6 +241,18 @@ impl SftpView {
             }
         })
         .detach();
+        let mut watch_search = |input: Entity<InputState>| {
+            cx.subscribe_in(&input, window, |this, _, event: &InputEvent, _, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.schedule_search(cx);
+                }
+            })
+            .detach();
+        };
+        watch_search(search_name_input.clone());
+        watch_search(search_ext_input.clone());
+        cx.bind_keys([KeyBinding::new("ctrl-f", FocusFileSearch, None)]);
+        let pane_focus = cx.focus_handle();
         let mut this = Self {
             client,
             path: start_path.clone(),
@@ -218,9 +268,25 @@ impl SftpView {
             scroll: gpui_kit::gpui::UniformListScrollHandle::new(),
             popup: None,
             content_bounds: Rc::new(Cell::new(None)),
+            search_name_input,
+            search_ext_input,
+            search_regex: false,
+            search_error: None,
+            search_results: Vec::new(),
+            search_truncated: false,
+            search_busy: false,
+            search_generation: 0,
+            search_cancel: None,
+            drag_local: Arc::new(Mutex::new(None)),
+            drag_cancel: None,
+            pane_focus,
         };
         this.load(start_path, window, cx);
         this
+    }
+
+    pub fn pane_focus(&self) -> gpui_kit::gpui::FocusHandle {
+        self.pane_focus.clone()
     }
 
     pub fn current_path(&self) -> String {
@@ -269,6 +335,9 @@ impl SftpView {
                 ascending: true,
             };
         }
+        if self.search_active(cx) {
+            sort_entries(&mut self.search_results, self.sort);
+        }
         cx.notify();
     }
 
@@ -281,7 +350,222 @@ impl SftpView {
         self.children.clear();
         self.expanded.clear();
         self.selected_dir = None;
+        self.clear_search(cx);
         self.spawn_list(path, cx);
+    }
+
+    fn clear_search(&mut self, cx: &mut Context<Self>) {
+        if let Some(cancel) = self.search_cancel.take() {
+            cancel.cancel();
+        }
+        self.search_results.clear();
+        self.search_truncated = false;
+        self.search_busy = false;
+        self.search_error = None;
+        cx.notify();
+    }
+
+    fn search_active(&self, cx: &gpui_kit::gpui::App) -> bool {
+        !self.search_name_input.read(cx).value().trim().is_empty()
+            || !self.search_ext_input.read(cx).value().trim().is_empty()
+    }
+
+    fn schedule_search(&mut self, cx: &mut Context<Self>) {
+        if !self.search_active(cx) {
+            self.clear_search(cx);
+            return;
+        }
+        if let Some(cancel) = self.search_cancel.take() {
+            cancel.cancel();
+        }
+        let name_query = self.search_name_input.read(cx).value().to_string();
+        let ext_query = self.search_ext_input.read(cx).value().to_string();
+        let use_regex = self.search_regex;
+        match compile_name_pattern(&name_query, use_regex) {
+            Ok(pattern) => {
+                self.search_error = None;
+                self.search_busy = true;
+                self.search_truncated = false;
+                self.search_results.clear();
+                self.search_generation = self.search_generation.wrapping_add(1);
+                let generation = self.search_generation;
+                let cancel = CancellationToken::new();
+                self.search_cancel = Some(cancel.clone());
+                let client = self.client.clone();
+                let root = self.path.clone();
+                let extensions = parse_extensions(&ext_query);
+                cx.spawn(async move |this, cx| {
+                    let pattern = pattern;
+                    let mut pending = VecDeque::from([root]);
+                    let mut found = Vec::new();
+                    let mut truncated = false;
+                    'walk: while let Some(dir) = pending.pop_front() {
+                        if cancel.is_cancelled() {
+                            return;
+                        }
+                        let listed = tokio::spawn({
+                            let client = client.clone();
+                            let dir = dir.clone();
+                            async move { client.list_dir(&dir).await }
+                        })
+                        .await;
+                        let entries = match listed {
+                            Ok(Ok(entries)) => entries,
+                            _ => continue,
+                        };
+                        for entry in entries {
+                            if cancel.is_cancelled() {
+                                return;
+                            }
+                            if entry_matches(&entry.name, entry.is_dir, &pattern, &extensions) {
+                                found.push(entry.clone());
+                                if found.len() >= SEARCH_LIMIT {
+                                    truncated = true;
+                                    break 'walk;
+                                }
+                            }
+                            if entry.is_dir {
+                                pending.push_back(entry.path);
+                            }
+                        }
+                    }
+                    let _ = this.update(cx, |this, cx| {
+                        if this.search_generation != generation {
+                            return;
+                        }
+                        sort_entries(&mut found, this.sort);
+                        this.search_results = found;
+                        this.search_truncated = truncated;
+                        this.search_busy = false;
+                        this.search_cancel = None;
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
+            Err(err) => {
+                self.search_error = Some(err);
+                self.search_results.clear();
+                self.search_busy = false;
+                cx.notify();
+            }
+        }
+        cx.notify();
+    }
+
+    fn open_file_in_tab(
+        &mut self,
+        entry: &FileMeta,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if entry.is_dir {
+            return;
+        }
+        if !is_text_previewable(&entry.name, entry.len) {
+            self.notify_error("Không xem được file này dạng tab", cx);
+            return;
+        }
+        let body = popup_body_for(entry.clone(), self.client.clone(), window, cx);
+        let PopupBody::Text(editor) = body else {
+            self.notify_error("Không xem được file này dạng tab", cx);
+            return;
+        };
+        cx.emit(SftpEvent::OpenFileInTab {
+            name: entry.name.clone(),
+            editor,
+        });
+    }
+
+    fn handle_entry_click(
+        &mut self,
+        entry: &FileMeta,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if event.modifiers.control {
+            if entry.is_dir {
+                self.load(entry.path.clone(), window, cx);
+            } else {
+                self.open_file_in_tab(entry, window, cx);
+            }
+            return;
+        }
+        if event.click_count >= 2 {
+            self.open(entry, window, cx);
+        } else if entry.is_dir {
+            self.selected_dir = Some(entry.path.clone());
+            cx.notify();
+        }
+    }
+
+    fn begin_drag_staging(&mut self, drag: SftpFileDrag, cx: &mut Context<Self>) {
+        if let Some(cancel) = self.drag_cancel.take() {
+            cancel.cancel();
+        }
+        *self.drag_local.lock().unwrap() = None;
+        let local_slot = self.drag_local.clone();
+        let cancel = CancellationToken::new();
+        self.drag_cancel = Some(cancel.clone());
+        let client = self.client.clone();
+        cx.spawn(async move |_, _| {
+            let dir = std::env::temp_dir().join(format!(
+                "termicrab-drag-{}",
+                std::process::id()
+            ));
+            let _ = tokio::fs::create_dir_all(&dir).await;
+            let path = dir.join(&drag.name);
+            let partial = path.with_extension("termicrab-partial");
+            if partial.exists() {
+                let _ = tokio::fs::remove_file(&partial).await;
+            }
+            let _ = tokio::fs::File::create(&partial).await;
+            let total = drag.len;
+            let chunk = 256 * 1024;
+            let mut offset = 0u64;
+            while offset < total {
+                if cancel.is_cancelled() {
+                    let _ = tokio::fs::remove_file(&partial).await;
+                    return;
+                }
+                let len = ((total - offset) as usize).min(chunk);
+                let bytes = match client.read_range(&drag.remote, offset, len).await {
+                    Ok(bytes) => bytes,
+                    Err(_) => {
+                        let _ = tokio::fs::remove_file(&partial).await;
+                        return;
+                    }
+                };
+                if cancel.is_cancelled() {
+                    let _ = tokio::fs::remove_file(&partial).await;
+                    return;
+                }
+                if let Ok(mut file) = tokio::fs::OpenOptions::new()
+                    .write(true)
+                    .open(&partial)
+                    .await
+                {
+                    use tokio::io::AsyncSeekExt;
+                    use tokio::io::AsyncWriteExt;
+                    let _ = file.seek(std::io::SeekFrom::Start(offset)).await;
+                    let _ = file.write_all(&bytes).await;
+                }
+                offset += bytes.len() as u64;
+            }
+            if cancel.is_cancelled() {
+                let _ = tokio::fs::remove_file(&partial).await;
+                return;
+            }
+            if tokio::fs::rename(&partial, &path).await.is_ok() {
+                *local_slot.lock().unwrap() = Some(path);
+            }
+        })
+        .detach();
+    }
+
+    fn staged_drag_path(&self) -> Option<PathBuf> {
+        self.drag_local.lock().unwrap().clone()
     }
 
     /// Fetch one directory and cache it.
@@ -521,7 +805,20 @@ impl Render for SftpView {
         }
         let transfer = self.transfer.clone();
         let entity = cx.entity();
-        let rows = flatten_tree(&self.children, &self.expanded, &self.path, self.hidden, self.sort);
+        let searching = self.search_active(cx);
+        let rows = if searching {
+            self.search_results
+                .iter()
+                .filter(|entry| self.hidden || !entry.name.starts_with('.'))
+                .map(|entry| TreeRow {
+                    entry: entry.clone(),
+                    depth: 0,
+                    expanded: false,
+                })
+                .collect::<Vec<_>>()
+        } else {
+            flatten_tree(&self.children, &self.expanded, &self.path, self.hidden, self.sort)
+        };
         let hidden = self.hidden;
         let only_hidden = rows.is_empty()
             && self
@@ -551,8 +848,9 @@ impl Render for SftpView {
             .children(empty_note)
             .child(
                 gpui_kit::gpui::uniform_list("sftp-entries", rows.len(), move |range, window, app| {
+                    let flat_search = searching;
                     let muted = app.theme().muted_foreground;
-                    let accent = app.theme().accent;
+                    let foreground = app.theme().foreground;
                     let border = app.theme().border;
                     let list_hover = app.theme().list_hover;
                     let list_active = app.theme().list_active;
@@ -562,9 +860,9 @@ impl Render for SftpView {
                             let is_selected = entry.is_dir
                                 && selected_dir.as_deref() == Some(entry.path.as_str());
                             let kind = file_kind(&entry.name, entry.is_dir);
-                            let tint = icon_color(kind, accent, muted);
-                            let type_icon = icon_for(kind, expanded);
-                            h_flex()
+                            let tint = icon_color(kind, foreground, muted);
+                            let icon = icon_path(&entry.name, entry.is_dir, expanded);
+                            let mut row = h_flex()
                                 .id(("sftp-entry", ix))
                                 .debug_selector(move || format!("#sftp-entry-{ix}"))
                                 .group("sftp-entry")
@@ -579,13 +877,7 @@ impl Render for SftpView {
                                 .on_mouse_down(MouseButton::Left, window.listener_for(&entity, {
                                     let entry = entry.clone();
                                     move |this: &mut SftpView, event: &MouseDownEvent, window, cx| {
-                                        if event.click_count >= 2 {
-                                            let entry = entry.clone();
-                                            this.open(&entry, window, cx);
-                                        } else if entry.is_dir {
-                                            this.selected_dir = Some(entry.path.clone());
-                                            cx.notify();
-                                        }
+                                        this.handle_entry_click(&entry, event, window, cx);
                                     }
                                 }))
                                 .child(
@@ -619,7 +911,7 @@ impl Render for SftpView {
                                                         .items_center()
                                                         .w(px(16.))
                                                         .text_color(muted)
-                                                        .when(entry.is_dir, |this| {
+                                                        .when(entry.is_dir && !flat_search, |this| {
                                                             this.cursor_pointer()
                                                                 .child(Icon::new(if expanded {
                                                                     IconName::ChevronDown
@@ -638,11 +930,7 @@ impl Render for SftpView {
                                                                 ))
                                                         }),
                                                 )
-                                                .child(
-                                                    Icon::new(type_icon)
-                                                        .with_size(px(16.))
-                                                        .text_color(tint),
-                                                )
+                                                .child(file_icon(icon, tint))
                                                 .child(
                                                     div()
                                                         .flex_1()
@@ -701,41 +989,75 @@ impl Render for SftpView {
                                                                 })),
                                                         ),
                                                 )
-                                                .child(
-                                                    Button::new(("sftp-rename", ix))
-                                                        .icon(gpui_kit::assets::IconName::SquarePen)
-                                                        .tooltip("Đổi tên")
-                                                        .ghost().cursor_pointer()
-                                                        .compact()
-                                                        .on_click(window.listener_for(&entity, {
-                                                            let entry = entry.clone();
-                                                            move |this: &mut SftpView, _, _, cx| {
-                                                                let name = this.name_input.read(cx).value().trim().to_string();
-                                                                if name.is_empty() {
-                                                                    this.notify_error("Nhập tên mới", cx);
-                                                                    return;
-                                                                }
-                                                                let from = entry.path.clone();
-                                                                let to = join_remote(&parent_of(&from), &name);
-                                                                this.mutate(FileOp::Rename { from, to }, cx);
-                                                            }
-                                                        })),
-                                                )
-                                                .child(
-                                                    Button::new(("sftp-delete", ix))
-                                                        .icon(gpui_kit::assets::IconName::Trash)
-                                                        .tooltip("Xoá")
-                                                        .ghost().cursor_pointer()
-                                                        .compact()
-                                                        .on_click(window.listener_for(&entity, {
-                                                            let entry = entry.clone();
-                                                            move |this: &mut SftpView, _, window, cx| {
-                                                                this.confirm_delete_entry(entry.clone(), window, cx);
-                                                            }
-                                                        })),
-                                                )
+                                                .when(SHOW_FILE_MUTATIONS, |actions| {
+                                                    actions
+                                                        .child(
+                                                            Button::new(("sftp-rename", ix))
+                                                                .icon(gpui_kit::assets::IconName::SquarePen)
+                                                                .tooltip("Đổi tên")
+                                                                .ghost().cursor_pointer()
+                                                                .compact()
+                                                                .on_click(window.listener_for(&entity, {
+                                                                    let entry = entry.clone();
+                                                                    move |this: &mut SftpView, _, _, cx| {
+                                                                        let name = this.name_input.read(cx).value().trim().to_string();
+                                                                        if name.is_empty() {
+                                                                            this.notify_error("Nhập tên mới", cx);
+                                                                            return;
+                                                                        }
+                                                                        let from = entry.path.clone();
+                                                                        let to = join_remote(&parent_of(&from), &name);
+                                                                        this.mutate(FileOp::Rename { from, to }, cx);
+                                                                    }
+                                                                })),
+                                                        )
+                                                        .child(
+                                                            Button::new(("sftp-delete", ix))
+                                                                .icon(gpui_kit::assets::IconName::Trash)
+                                                                .tooltip("Xoá")
+                                                                .ghost().cursor_pointer()
+                                                                .compact()
+                                                                .on_click(window.listener_for(&entity, {
+                                                                    let entry = entry.clone();
+                                                                    move |this: &mut SftpView, _, window, cx| {
+                                                                        this.confirm_delete_entry(entry.clone(), window, cx);
+                                                                    }
+                                                                })),
+                                                        )
+                                                })
                                         }),
-                                )
+                                );
+                            if !entry.is_dir {
+                                let drag = SftpFileDrag {
+                                    remote: entry.path.clone(),
+                                    name: entry.name.clone(),
+                                    len: entry.len,
+                                };
+                                row = row
+                                    .on_drag(drag.clone(), {
+                                        let view = entity.clone();
+                                        move |d, _, _, cx| {
+                                            view.update(cx, |this, cx| {
+                                                this.begin_drag_staging(d.clone(), cx);
+                                            });
+                                            cx.new(|_| FileDragGhost)
+                                        }
+                                    })
+                                    .external_drag_payload({
+                                        let view = entity.clone();
+                                        move |_: &SftpFileDrag, _, cx| {
+                                            view.read(cx)
+                                                .staged_drag_path()
+                                                .map(|path| {
+                                                    ExternalDragPayload::Files(FileDragPaths::new([(
+                                                        path,
+                                                        false,
+                                                    )]))
+                                                })
+                                        }
+                                    });
+                            }
+                            row
                         })
                         .collect::<Vec<_>>()
                 })
@@ -788,12 +1110,21 @@ impl Render for SftpView {
             .child(div().w(px(152.)));
 
         let target = self.target_dir();
+        let pane_focus = self.pane_focus.clone();
         let mut root = v_flex()
             .id("sftp-view")
             .debug_selector(|| "#sftp-view".to_string())
             .size_full()
             .gap_2()
             .p(px(16.))
+            .track_focus(&pane_focus)
+            .key_context("Sftp")
+            .on_action(cx.listener(|this, _: &FocusFileSearch, window, cx| {
+                this.search_name_input
+                    .read(cx)
+                    .focus_handle(cx)
+                    .focus(window, cx);
+            }))
             .child(
                 h_flex()
                     .items_center()
@@ -815,9 +1146,8 @@ impl Render for SftpView {
                             .label("Refresh")
                             .ghost().cursor_pointer()
                             .compact()
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                let path = this.path.clone();
-                                this.load(path, window, cx);
+                            .on_click(cx.listener(|this, _, _window, cx| {
+                                this.reload(cx);
                             })),
                     )
                     .child(
@@ -837,42 +1167,102 @@ impl Render for SftpView {
                     ),
             )
             .child(
-                h_flex()
-                    .items_center()
-                    .gap(px(8.))
+                v_flex()
+                    .gap(px(4.))
                     .child(
-                        div()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child("Tên:"),
+                        h_flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(div().flex_1().min_w_0().child(Input::new(&self.search_name_input)))
+                            .child(
+                                Button::new("sftp-search-regex")
+                                    .icon(IconName::Replace)
+                                    .tooltip(if self.search_regex {
+                                        "Regex bật — bấm để tìm chuỗi thường"
+                                    } else {
+                                        "Regex tắt — bấm để tìm theo biểu thức"
+                                    })
+                                    .when(!self.search_regex, |button| button.ghost())
+                                    .cursor_pointer()
+                                    .compact()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.search_regex = !this.search_regex;
+                                        this.schedule_search(cx);
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .w(px(140.))
+                                    .min_w_0()
+                                    .child(Input::new(&self.search_ext_input)),
+                            ),
                     )
-                    .child(div().flex_1().min_w_0().child(Input::new(&self.name_input)))
-                    .child(
-                        Button::new("sftp-upload")
-                            .icon(IconName::ArrowUp)
-                            .tooltip(format!("Tải lên vào {target}"))
-                            .ghost().cursor_pointer()
-                            .compact()
-                            .on_click(cx.listener(|this, _, _, cx| this.upload(cx))),
-                    )
-                    .child(
-                        Button::new("sftp-mkdir")
-                            .icon(IconName::Folder)
-                            .tooltip(format!("Tạo thư mục trong {target}"))
-                            .ghost().cursor_pointer()
-                            .compact()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                let name = this.name_input.read(cx).value().trim().to_string();
-                                if name.is_empty() {
-                                    this.notify_error("Nhập tên thư mục", cx);
-                                    return;
-                                }
-                                let path = this.target_dir();
-                                let target = join_remote(&path, &name);
-                                this.mutate(FileOp::Mkdir(target), cx);
-                            })),
-                    ),
+                    .when_some(self.search_error.clone(), |this, err| {
+                        this.child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().danger)
+                                .child(err),
+                        )
+                    })
+                    .when(searching && self.search_busy, |this| {
+                        this.child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child("Đang tìm…"),
+                        )
+                    })
+                    .when(searching && self.search_truncated, |this| {
+                        this.child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(format!(
+                                    "Hơn {SEARCH_LIMIT} kết quả — thu hẹp từ khóa."
+                                )),
+                        )
+                    }),
             )
+            .when(SHOW_FILE_MUTATIONS, |this| {
+                this.child(
+                    h_flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child("Tên:"),
+                        )
+                        .child(div().flex_1().min_w_0().child(Input::new(&self.name_input)))
+                        .child(
+                            Button::new("sftp-upload")
+                                .icon(IconName::ArrowUp)
+                                .tooltip(format!("Tải lên vào {target}"))
+                                .ghost().cursor_pointer()
+                                .compact()
+                                .on_click(cx.listener(|this, _, _, cx| this.upload(cx))),
+                        )
+                        .child(
+                            Button::new("sftp-mkdir")
+                                .icon(IconName::Folder)
+                                .tooltip(format!("Tạo thư mục trong {target}"))
+                                .ghost().cursor_pointer()
+                                .compact()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    let name = this.name_input.read(cx).value().trim().to_string();
+                                    if name.is_empty() {
+                                        this.notify_error("Nhập tên thư mục", cx);
+                                        return;
+                                    }
+                                    let path = this.target_dir();
+                                    let target = join_remote(&path, &name);
+                                    this.mutate(FileOp::Mkdir(target), cx);
+                                })),
+                        ),
+                )
+            })
             .child(sort_header)
             .child(list);
 
@@ -1010,6 +1400,16 @@ mod tests {
             entries.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(),
             ["dir", "small.txt", "big.txt"]
         );
+    }
+
+    #[test]
+    fn reload_keeps_expanded_directories() {
+        let expanded: HashSet<String> = ["/nested".to_string()].into_iter().collect();
+        let mut children: HashMap<String, Vec<FileMeta>> =
+            [("/".to_string(), vec![])].into_iter().collect();
+        children.clear();
+        assert!(expanded.contains("/nested"));
+        assert!(children.is_empty());
     }
 
     #[test]

@@ -2,8 +2,14 @@
 //! Lucide icon a name gets, how it is tinted, and whether the text viewer can
 //! show it.
 
-use gpui_kit::assets::IconName;
-use gpui_kit::gpui::{Hsla, rgb};
+use std::collections::HashMap;
+use std::sync::LazyLock;
+
+use gpui_kit::gpui::prelude::*;
+use gpui_kit::gpui::{Hsla, SharedString, rgb, svg, px};
+
+#[path = "zed_icon_data.rs"]
+mod zed_icon_data;
 
 /// Files above this size are never handed to the text viewer, so an unknown
 /// extension cannot pull a huge binary over SFTP line by line.
@@ -130,32 +136,82 @@ fn kind_for_ext(ext: &str) -> FileKind {
     }
 }
 
-/// The bundled icon that stands for a category.
-pub fn icon_for(kind: FileKind, expanded: bool) -> IconName {
-    match kind {
-        FileKind::Folder if expanded => IconName::FolderOpen,
-        FileKind::Folder => IconName::Folder,
-        FileKind::Text => IconName::FileText,
-        FileKind::Code => IconName::FileCode,
-        FileKind::Data => IconName::FileBraces,
-        FileKind::Config => IconName::FileCog,
-        FileKind::Spreadsheet => IconName::FileSpreadsheet,
-        FileKind::Image => IconName::FileImage,
-        FileKind::Video => IconName::FileVideoCamera,
-        FileKind::Audio => IconName::FileMusic,
-        // Lucide ships no PDF glyph, so a red text page stands in for it.
-        FileKind::Pdf => IconName::FileText,
-        FileKind::Archive => IconName::FileArchive,
-        FileKind::Binary => IconName::FileBox,
-        FileKind::Unknown => IconName::File,
+static SUFFIX_KEYS: LazyLock<HashMap<String, &'static str>> = LazyLock::new(|| {
+    let mut map = HashMap::new();
+    for (icon_key, suffixes) in zed_icon_data::FILE_SUFFIXES_BY_ICON_KEY {
+        for suffix in *suffixes {
+            map.insert(suffix.to_ascii_lowercase(), *icon_key);
+        }
+    }
+    for (icon_key, stems) in zed_icon_data::FILE_STEMS_BY_ICON_KEY {
+        for stem in *stems {
+            map.insert(stem.to_ascii_lowercase(), *icon_key);
+        }
+    }
+    map
+});
+
+static TYPE_PATHS: LazyLock<HashMap<&'static str, &'static str>> =
+    LazyLock::new(|| zed_icon_data::FILE_ICONS.iter().copied().collect());
+
+fn path_for_type(typ: &str) -> &'static str {
+    TYPE_PATHS
+        .get(typ)
+        .copied()
+        .unwrap_or("file_icons/file.svg")
+}
+
+fn zed_icon_key_for_name(name: &str) -> &'static str {
+    let lower = name.to_ascii_lowercase();
+    if let Some(typ) = SUFFIX_KEYS.get(&lower) {
+        return typ;
+    }
+    let mut slice = lower.as_str();
+    let mut first_prefix = None;
+    while let Some((prefix, suffix)) = slice.split_once('.') {
+        first_prefix.get_or_insert(prefix);
+        if let Some(typ) = SUFFIX_KEYS.get(suffix) {
+            return typ;
+        }
+        slice = suffix;
+    }
+    if let Some(prefix) = first_prefix.and_then(|p| SUFFIX_KEYS.get(p)) {
+        return prefix;
+    }
+    if let Some((_, ext)) = lower.rsplit_once('.') {
+        if let Some(typ) = SUFFIX_KEYS.get(ext) {
+            return typ;
+        }
+    }
+    "default"
+}
+
+/// Asset path for the Zed file-icon set (see [`file_icon`]).
+pub fn icon_path(name: &str, is_dir: bool, expanded: bool) -> SharedString {
+    if is_dir {
+        SharedString::from(if expanded {
+            zed_icon_data::FOLDER_EXPANDED
+        } else {
+            zed_icon_data::FOLDER_COLLAPSED
+        })
+    } else {
+        SharedString::from(path_for_type(zed_icon_key_for_name(name)))
     }
 }
 
-/// Icon tint: folders follow the theme accent, media and archives get a hue so
+pub fn file_icon(path: SharedString, tint: Hsla) -> impl IntoElement {
+    svg()
+        .path(path)
+        .size(px(16.))
+        .flex_shrink_0()
+        .text_color(tint)
+}
+
+/// Icon tint: folders follow the theme foreground, media and archives get a hue so
 /// they read at a glance, plain text stays muted.
-pub fn icon_color(kind: FileKind, accent: Hsla, muted: Hsla) -> Hsla {
+pub fn icon_color(kind: FileKind, foreground: Hsla, muted: Hsla) -> Hsla {
     match kind {
-        FileKind::Folder => accent,
+        FileKind::Folder => foreground,
         FileKind::Image => tint(0x22c55e),
         FileKind::Video => tint(0xa855f7),
         FileKind::Audio => tint(0xec4899),
@@ -225,19 +281,10 @@ mod tests {
     }
 
     #[test]
-    fn folder_icon_reflects_expansion() {
-        assert_eq!(
-            icon_for(FileKind::Folder, false).path().as_ref(),
-            IconName::Folder.path().as_ref()
-        );
-        assert_eq!(
-            icon_for(FileKind::Folder, true).path().as_ref(),
-            IconName::FolderOpen.path().as_ref()
-        );
-        assert_eq!(
-            icon_for(FileKind::Image, false).path().as_ref(),
-            IconName::FileImage.path().as_ref()
-        );
+    fn zed_paths_for_folders_and_rust() {
+        assert!(icon_path("src", true, false).as_ref().contains("folder.svg"));
+        assert!(icon_path("src", true, true).as_ref().contains("folder_open.svg"));
+        assert!(icon_path("main.rs", false, false).as_ref().contains("rust.svg"));
     }
 
     #[test]

@@ -8,17 +8,17 @@ use std::sync::Arc;
 
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::assets::IconName;
-use gpui_kit::component::{ActiveTheme, Icon, Sizable, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme, Sizable, h_flex, v_flex};
 use gpui_kit::gpui::{
     AppContext, Bounds, Context, DragMoveEvent, Entity, InteractiveElement, IntoElement,
     MouseButton, MouseDownEvent, ParentElement, Pixels, Point, Render, Size,
-    StatefulInteractiveElement, Styled, Window, div, px,
+    StatefulInteractiveElement, Styled, Window, div, px, svg,
 };
 
 use crate::editor::LogHighlighter;
 use crate::ssh::{FileMeta, SftpClient};
 use crate::ui::editor_view::EditorView;
-use crate::ui::file_icons::{file_kind, icon_color, icon_for, is_text_previewable};
+use crate::ui::file_icons::{file_icon, file_kind, icon_color, icon_path, is_text_previewable};
 use crate::ui::sftp_view::{SftpView, format_size};
 
 /// Default and minimum sizes, in pixels.
@@ -80,7 +80,7 @@ impl FilePopup {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let body = body_for(entry.clone(), client, window, cx);
+        let body = popup_body_for(entry.clone(), client, window, cx);
         let viewport = window.viewport_size();
         let size = clamp_size(
             Size::new(px(DEFAULT_SIZE.0), px(DEFAULT_SIZE.1)),
@@ -116,7 +116,7 @@ impl FilePopup {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.body = body_for(entry.clone(), client, window, cx);
+        self.body = popup_body_for(entry.clone(), client, window, cx);
         self.entry = entry;
         cx.notify();
     }
@@ -262,11 +262,11 @@ impl FilePopup {
     }
 }
 
-fn body_for(
+pub(crate) fn popup_body_for<C: 'static>(
     entry: FileMeta,
     client: SftpClient,
     window: &mut Window,
-    cx: &mut Context<FilePopup>,
+    cx: &mut Context<C>,
 ) -> PopupBody {
     if is_text_previewable(&entry.name, entry.len) {
         let editor = cx.new(|cx| {
@@ -320,15 +320,16 @@ fn clamp_size(size: Size<Pixels>, viewport: Size<Pixels>) -> Size<Pixels> {
 impl Render for FilePopup {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
-        let (popover, title_bar, border, muted, accent) = (
+        let (popover, title_bar, border, muted, foreground) = (
             theme.popover,
             theme.title_bar,
             theme.border,
             theme.muted_foreground,
-            theme.accent,
+            theme.foreground,
         );
         let kind = file_kind(&self.entry.name, false);
-        let tint = icon_color(kind, accent, muted);
+        let tint = icon_color(kind, foreground, muted);
+        let icon = icon_path(&self.entry.name, false, false);
         let (_, size) = self.placement();
         let previewable = matches!(self.body, PopupBody::Text(_));
 
@@ -344,11 +345,7 @@ impl Render for FilePopup {
             .border_b_1()
             .border_color(border)
             .cursor_pointer()
-            .child(
-                Icon::new(icon_for(kind, false))
-                    .with_size(px(16.))
-                    .text_color(tint),
-            )
+            .child(file_icon(icon, tint))
             .child(
                 div()
                     .flex_1()
@@ -383,8 +380,9 @@ impl Render for FilePopup {
                     .justify_center()
                     .gap_2()
                     .child(
-                        Icon::new(icon_for(kind, false))
-                            .with_size(px(40.))
+                        svg()
+                            .path(icon_path(&self.entry.name, false, false))
+                            .size(px(40.))
                             .text_color(tint),
                     )
                     .child(div().text_sm().child("Không xem trước được tệp này"))

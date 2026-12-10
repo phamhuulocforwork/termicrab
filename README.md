@@ -22,6 +22,7 @@ Trên Wayland/Hyprland app đặt `app_id = "termicrab"`. File desktop mẫu n�
 
 ```sh
 install -m 644 packaging/termicrab.desktop ~/.local/share/applications/
+install -D -m 644 logo.svg ~/.local/share/icons/hicolor/scalable/apps/termicrab.svg
 ```
 
 ```sh

@@ -1,3 +1,4 @@
+use termicrab::assets::TermicrabAssets;
 use termicrab::settings::Settings;
 use termicrab::ui;
 
@@ -23,7 +24,7 @@ fn main() {
     let settings = Settings::load();
 
     gpui_kit::application()
-        .with_assets(gpui_kit::assets::AllAssets)
+        .with_assets(TermicrabAssets)
         .run(move |cx: &mut App| {
             // gpui-kit must be initialised before anything else touches a
             // window: it installs the component globals and the Root view.
@@ -38,7 +39,7 @@ fn main() {
                     app_id: Some("termicrab".to_string()),
                     window_bounds: Some(bounds),
                     titlebar: Some(TitlebarOptions {
-                        title: Some(SharedString::from("termicrab")),
+                        title: Some(SharedString::from("Termicrab")),
                         ..TitlebarOptions::default()
                     }),
                     ..WindowOptions::default()

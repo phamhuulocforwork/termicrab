@@ -1,0 +1,1 @@
+gpui_kit::gpui::actions!(termicrab, [CloseActiveTab, NextTab, PrevTab]);

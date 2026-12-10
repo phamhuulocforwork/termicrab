@@ -26,7 +26,7 @@ use crate::{
 /// Half of the cursor blink cycle, in milliseconds.
 const BLINK_PERIOD_MS: u128 = 530;
 
-gpui_kit::gpui::actions!(terminal, [TerminalTab, TerminalTabPrev]);
+gpui_kit::gpui::actions!(terminal, [TerminalTab, TerminalTabPrev, TerminalCtrlW]);
 
 /// Whether the cursor is in its visible half at `elapsed` since the last
 /// input. Starts visible so a newly opened terminal shows the cursor.
@@ -68,6 +68,10 @@ impl Render for SelectionGhost {
 }
 
 impl TerminalView {
+    pub fn pane_focus(&self) -> gpui_kit::gpui::FocusHandle {
+        self.focus.clone()
+    }
+
     pub fn new(engine: TerminalEngine, cx: &mut Context<Self>) -> Self {
         Self::spawn_blink(cx);
         Self {
@@ -374,6 +378,10 @@ impl Render for TerminalView {
                 this.reset_blink();
                 this.send(keys::tab_bytes(true).to_vec(), cx);
             }))
+            .on_action(cx.listener(|this: &mut Self, _: &TerminalCtrlW, _window, cx| {
+                this.reset_blink();
+                this.send(vec![0x17], cx);
+            }))
             .on_mouse_down(
                 gpui_kit::gpui::MouseButton::Left,
                 cx.listener(|this: &mut Self, event: &MouseDownEvent, window, cx| {
@@ -580,6 +588,10 @@ mod tests {
                     this.fired.set(Some(true));
                     cx.notify();
                 }))
+                .on_action(cx.listener(|this: &mut Self, _: &TerminalCtrlW, _window, cx| {
+                    this.fired.set(Some(true));
+                    cx.notify();
+                }))
         }
     }
 
@@ -595,6 +607,7 @@ mod tests {
             cx.bind_keys([
                 KeyBinding::new("tab", TerminalTab, Some("Terminal")),
                 KeyBinding::new("shift-tab", TerminalTabPrev, Some("Terminal")),
+                KeyBinding::new("ctrl-w", TerminalCtrlW, Some("Terminal")),
             ]);
         });
 
@@ -628,5 +641,9 @@ mod tests {
 
         cx.simulate_keystrokes("shift-tab");
         assert_eq!(fired.get(), Some(true), "Shift+Tab must fire TerminalTabPrev");
+
+        fired.set(None);
+        cx.simulate_keystrokes("ctrl-w");
+        assert_eq!(fired.get(), Some(true), "Ctrl+W must fire TerminalCtrlW in terminal");
     }
 }

@@ -6,7 +6,7 @@ use std::{
 };
 
 use gpui_kit::gpui::prelude::*;
-use gpui_kit::gpui::{Context, Entity, Render, Window, div, px};
+use gpui_kit::gpui::{Context, Entity, FocusHandle, KeyBinding, Render, Window, div, px};
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants};
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::WindowExt as _;
@@ -31,11 +31,11 @@ use super::{
     sidebar::{SidebarEvent, SidebarView},
     tabs::{AppTab, TabKind, TabStrip, TabsEvent},
     terminal_view::TerminalView,
+    workspace_actions::{CloseActiveTab, NextTab, PrevTab},
 };
 
 struct PendingSftp {
     host_id: Uuid,
-    host_name: String,
     client: SftpClient,
     path: String,
 }
@@ -69,6 +69,9 @@ pub struct WorkspaceView {
     /// Notices raised where no `Window` is available (async tasks). They are
     /// flushed as toasts at the top of `render`.
     pending_notices: Vec<Notification>,
+    /// Keyboard dispatch target when no nested input should keep focus (tab
+    /// shortcuts, and after switching away from an unmounted tab).
+    shell_focus: FocusHandle,
 }
 
 impl WorkspaceView {
@@ -87,8 +90,16 @@ impl WorkspaceView {
         });
         this.detach();
 
+        let shell_focus = cx.focus_handle();
         let sidebar = cx.new(|cx| SidebarView::new(window, cx));
         let tab_strip = cx.new(|_| TabStrip::new());
+        cx.bind_keys([
+            KeyBinding::new("ctrl-w", CloseActiveTab, None),
+            KeyBinding::new("ctrl-tab", NextTab, None),
+            KeyBinding::new("ctrl-shift-tab", PrevTab, None),
+            KeyBinding::new("ctrl-pagedown", NextTab, None),
+            KeyBinding::new("ctrl-pageup", PrevTab, None),
+        ]);
         let mut this = Self {
             vault,
             sessions: HashMap::new(),
@@ -104,6 +115,7 @@ impl WorkspaceView {
             pending_sftp: Vec::new(),
             disconnected: Vec::new(),
             pending_notices: Vec::new(),
+            shell_focus,
         };
         this.refresh_hosts(cx);
         this.watch_connections(cx);
@@ -118,7 +130,7 @@ impl WorkspaceView {
             }
         })
         .detach();
-        cx.subscribe_in(&this.tab_strip, window, |this, _, event, _, cx| match event {
+        cx.subscribe_in(&this.tab_strip, window, |this, _, event, window, cx| match event {
             TabsEvent::Select(index) => {
                 // Guard against a stale index emitted while a tab was closing.
                 this.active = if this.tabs.is_empty() {
@@ -127,6 +139,7 @@ impl WorkspaceView {
                     Some((*index).min(this.tabs.len() - 1))
                 };
                 this.sync_tabs(cx);
+                this.focus_active_tab_content(window, cx);
             }
             TabsEvent::Close(index) => {
                 if *index < this.tabs.len() {
@@ -138,11 +151,80 @@ impl WorkspaceView {
                         Some((*index).min(this.tabs.len() - 1))
                     };
                     this.sync_tabs(cx);
+                    this.focus_active_tab_content(window, cx);
+                }
+            }
+            TabsEvent::Move { from, to } => {
+                if *from < this.tabs.len() && *to < this.tabs.len() && from != to {
+                    let tab = this.tabs.remove(*from);
+                    let req = this.requests.remove(*from);
+                    this.tabs.insert(*to, tab);
+                    this.requests.insert(*to, req);
+                    this.active = this.active.map(|active| {
+                        if active == *from {
+                            *to
+                        } else if *from < active && *to >= active {
+                            active - 1
+                        } else if *from > active && *to <= active {
+                            active + 1
+                        } else {
+                            active
+                        }
+                    });
+                    this.sync_tabs(cx);
                 }
             }
         })
         .detach();
         this
+    }
+
+    fn close_active_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(index) = self.active else {
+            return;
+        };
+        if index < self.tabs.len() {
+            self.tabs.remove(index);
+            self.requests.remove(index);
+            self.active = if self.tabs.is_empty() {
+                None
+            } else {
+                Some(index.min(self.tabs.len() - 1))
+            };
+            self.sync_tabs(cx);
+            self.focus_active_tab_content(window, cx);
+        }
+    }
+
+    fn select_relative_tab(&mut self, delta: isize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.tabs.is_empty() {
+            return;
+        }
+        let current = self.active.unwrap_or(0);
+        let len = self.tabs.len() as isize;
+        let next = (current as isize + delta).rem_euclid(len) as usize;
+        self.active = Some(next);
+        self.sync_tabs(cx);
+        self.focus_active_tab_content(window, cx);
+    }
+
+    /// Move focus into the active tab so key bindings route through a mounted
+    /// dispatch node (Ctrl+clicking a file leaves focus on the SFTP tree that
+    /// was just unmounted).
+    fn focus_active_tab_content(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let focus = self.active.and_then(|index| self.tabs.get(index)).map(|tab| {
+            match &tab.kind {
+                TabKind::Terminal(view) => view.read(cx).pane_focus(),
+                TabKind::Sftp(view) => view.read(cx).pane_focus(),
+                TabKind::File(_) => self.shell_focus.clone(),
+            }
+        });
+        let Some(focus) = focus else {
+            return;
+        };
+        cx.defer_in(window, move |_, window, cx| {
+            focus.focus(window, cx);
+        });
     }
 
     fn refresh_hosts(&mut self, cx: &mut Context<Self>) {
@@ -388,7 +470,7 @@ impl WorkspaceView {
                 view.update(cx, |view, cx| view.attach_pty(pty, cx));
                 this.tabs.push(AppTab {
                     host_id: host.id,
-                    title: format!("{} — terminal", host.name),
+                    title: "Terminal".to_string(),
                     kind: TabKind::Terminal(view),
                 });
                 this.requests.push(TabRequest::Terminal);
@@ -430,7 +512,7 @@ impl WorkspaceView {
                 view.update(cx, |view, cx| view.attach_pty(pty, cx));
                 this.tabs.push(AppTab {
                     host_id: id,
-                    title: format!("{name} — terminal"),
+                    title: "Terminal".to_string(),
                     kind: TabKind::Terminal(view),
                 });
                 this.requests.push(TabRequest::Terminal);
@@ -515,7 +597,6 @@ impl WorkspaceView {
                 this.disconnected.retain(|x| *x != host_id);
                 this.pending_sftp.push(PendingSftp {
                     host_id,
-                    host_name: name,
                     client,
                     path,
                 });
@@ -531,11 +612,11 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let PendingSftp { host_id, host_name, client, path } = pending;
+        let PendingSftp { host_id, client, path } = pending;
         let view = cx.new(|cx| SftpView::new(client, path.clone(), window, cx));
         // The browser cannot create tabs itself; it asks, and the tab is added
         // here with the host it belongs to.
-        cx.subscribe_in(&view, window, move |this, _, event: &SftpEvent, _, cx| {
+        cx.subscribe_in(&view, window, move |this, _, event: &SftpEvent, window, cx| {
             match event {
                 SftpEvent::OpenFileInTab { name, editor } => {
                     this.tabs.push(AppTab {
@@ -546,13 +627,14 @@ impl WorkspaceView {
                     this.requests.push(TabRequest::File);
                     this.active = Some(this.tabs.len() - 1);
                     this.sync_tabs(cx);
+                    this.focus_active_tab_content(window, cx);
                 }
             }
         })
         .detach();
         self.tabs.push(AppTab {
             host_id,
-            title: format!("{host_name} — SFTP"),
+            title: "File Explorer".to_string(),
             kind: TabKind::Sftp(view),
         });
         self.requests.push(TabRequest::Sftp(path));
@@ -616,7 +698,9 @@ impl Render for WorkspaceView {
             TabKind::File(view) => div().size_full().child(view.clone()),
         });
 
+        let shell_focus = self.shell_focus.clone();
         let mut root = v_flex()
+            .track_focus(&shell_focus)
             .size_full()
             .p(px(12.))
             .bg(cx.theme().background)
@@ -801,7 +885,15 @@ impl Render for WorkspaceView {
             );
         }
 
-        root
+        root.on_action(cx.listener(|this, _: &CloseActiveTab, window, cx| {
+            this.close_active_tab(window, cx);
+        }))
+        .on_action(cx.listener(|this, _: &NextTab, window, cx| {
+            this.select_relative_tab(1, window, cx);
+        }))
+        .on_action(cx.listener(|this, _: &PrevTab, window, cx| {
+            this.select_relative_tab(-1, window, cx);
+        }))
     }
 }
 

@@ -1,5 +1,7 @@
 pub mod editor_view;
 pub mod file_icons;
+pub mod sftp_actions;
+pub mod sftp_search;
 pub mod file_popup;
 pub mod host_dialog;
 pub mod host_list;
@@ -10,6 +12,7 @@ pub mod tabs;
 pub mod terminal_view;
 pub mod unlock;
 pub mod workspace;
+pub mod workspace_actions;
 
 pub use host_list::HostListView;
 pub use unlock::UnlockView;

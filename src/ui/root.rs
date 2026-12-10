@@ -9,7 +9,7 @@ use crate::keystore;
 use crate::secret::SecretString;
 use crate::vault::Vault;
 
-use super::terminal_view::{TerminalTab, TerminalTabPrev};
+use super::terminal_view::{TerminalCtrlW, TerminalTab, TerminalTabPrev};
 use super::{unlock::UnlockEvent, workspace::WorkspaceView, UnlockView};
 
 gpui_kit::gpui::actions!(termicrab, [ToggleInspector]);
@@ -82,6 +82,7 @@ impl RootView {
         cx.bind_keys([
             gpui_kit::gpui::KeyBinding::new("tab", TerminalTab, Some("Terminal")),
             gpui_kit::gpui::KeyBinding::new("shift-tab", TerminalTabPrev, Some("Terminal")),
+            gpui_kit::gpui::KeyBinding::new("ctrl-w", TerminalCtrlW, Some("Terminal")),
         ]);
 
         let vault_exists = Vault::exists();
