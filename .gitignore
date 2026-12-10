@@ -4,3 +4,4 @@
 !/docker/ssh-lab/keys/.gitkeep
 /docker/ssh-lab/fixtures/
 /docker/ssh-lab/.env
+rust_out

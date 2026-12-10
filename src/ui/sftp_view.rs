@@ -37,6 +37,7 @@ use crate::ui::sftp_search::{
 };
 
 const SHOW_FILE_MUTATIONS: bool = false;
+const SEARCH_DEBOUNCE_MS: u64 = 300;
 
 /// Requests the browser makes to its owner (the workspace), which is the only
 /// place that can create tabs.
@@ -215,6 +216,7 @@ pub struct SftpView {
     search_truncated: bool,
     search_busy: bool,
     search_generation: u64,
+    search_debounce_cancel: Option<CancellationToken>,
     search_cancel: Option<CancellationToken>,
     drag_local: Arc<Mutex<Option<PathBuf>>>,
     drag_cancel: Option<CancellationToken>,
@@ -276,6 +278,7 @@ impl SftpView {
             search_truncated: false,
             search_busy: false,
             search_generation: 0,
+            search_debounce_cancel: None,
             search_cancel: None,
             drag_local: Arc::new(Mutex::new(None)),
             drag_cancel: None,
@@ -355,6 +358,9 @@ impl SftpView {
     }
 
     fn clear_search(&mut self, cx: &mut Context<Self>) {
+        if let Some(cancel) = self.search_debounce_cancel.take() {
+            cancel.cancel();
+        }
         if let Some(cancel) = self.search_cancel.take() {
             cancel.cancel();
         }
@@ -371,6 +377,33 @@ impl SftpView {
     }
 
     fn schedule_search(&mut self, cx: &mut Context<Self>) {
+        if let Some(cancel) = self.search_debounce_cancel.take() {
+            cancel.cancel();
+        }
+        if !self.search_active(cx) {
+            self.clear_search(cx);
+            return;
+        }
+        if let Some(cancel) = self.search_cancel.take() {
+            cancel.cancel();
+            self.search_busy = false;
+        }
+        let debounce = CancellationToken::new();
+        self.search_debounce_cancel = Some(debounce.clone());
+        cx.spawn(async move |this, cx| {
+            tokio::time::sleep(std::time::Duration::from_millis(SEARCH_DEBOUNCE_MS)).await;
+            if debounce.is_cancelled() {
+                return;
+            }
+            let _ = this.update(cx, |this, cx| {
+                this.search_debounce_cancel = None;
+                this.run_search(cx);
+            });
+        })
+        .detach();
+    }
+
+    fn run_search(&mut self, cx: &mut Context<Self>) {
         if !self.search_active(cx) {
             self.clear_search(cx);
             return;

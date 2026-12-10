@@ -1,7 +1,20 @@
 LAB := docker/ssh-lab
 COMPOSE := docker compose -f $(LAB)/compose.yaml
 
-.PHONY: dev dev-lint ssh-lab-keys ssh-lab-up ssh-lab-down ssh-lab-reset ssh-lab-logs ssh-lab-ps ssh-lab-health ssh-lab-test ssh-lab-test-all
+.PHONY: dev dev-lint install icons ssh-lab-keys ssh-lab-up ssh-lab-down ssh-lab-reset ssh-lab-logs ssh-lab-ps ssh-lab-health ssh-lab-test ssh-lab-test-all
+
+PREFIX ?= $(HOME)/.local
+
+packaging/termicrab-128.png: logo.svg
+	rsvg-convert -w 128 -h 128 $< -o $@
+
+packaging/termicrab-256.png: logo.svg
+	rsvg-convert -w 256 -h 256 $< -o $@
+
+icons: packaging/termicrab-128.png packaging/termicrab-256.png
+
+install:
+	bash packaging/install.sh
 
 # Rebuild and restart the app whenever a source file changes. State (vault
 # unlock, tabs, SSH sessions) is lost on each restart; that is the tradeoff

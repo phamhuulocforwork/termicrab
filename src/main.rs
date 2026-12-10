@@ -38,6 +38,7 @@ fn main() {
                 WindowOptions {
                     app_id: Some("termicrab".to_string()),
                     window_bounds: Some(bounds),
+                    icon: termicrab::assets::window_icon(),
                     titlebar: Some(TitlebarOptions {
                         title: Some(SharedString::from("Termicrab")),
                         ..TitlebarOptions::default()

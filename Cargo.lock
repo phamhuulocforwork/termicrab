@@ -8106,6 +8106,7 @@ dependencies = [
  "directories",
  "env_logger",
  "gpui-kit",
+ "image",
  "keyring",
  "log",
  "rand 0.8.8",

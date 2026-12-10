@@ -1,6 +1,7 @@
 //! Application assets: Zed-style file icons plus gpui-kit's default bundle.
 
 use std::borrow::Cow;
+use std::sync::Arc;
 
 use gpui_kit::assets::AllAssets;
 use gpui_kit::gpui::{AssetSource, Result, SharedString};
@@ -40,4 +41,11 @@ impl AssetSource for TermicrabAssets {
         paths.dedup();
         Ok(paths)
     }
+}
+
+/// Window/taskbar icon (X11 and some compositors). PNG is baked in at build time.
+pub fn window_icon() -> Option<Arc<image::RgbaImage>> {
+    const BYTES: &[u8] = include_bytes!("../packaging/termicrab-128.png");
+    let decoded = image::load_from_memory(BYTES).ok()?.into_rgba8();
+    Some(Arc::new(decoded))
 }

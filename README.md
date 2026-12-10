@@ -1,4 +1,4 @@
-# termicrab
+# Termicrab
 
 Desktop SSH client trên GPUI: quản lý host, terminal PTY tương tác, SFTP tích hợp và khung xem file log có tô màu + tail -f. Ưu tiên Linux (môi trường phát triển và kiểm thử là Linux); macOS/Windows chưa được kiểm tra.
 
@@ -18,15 +18,25 @@ Yêu cầu Rust 1.100 (đã pin trong `rust-toolchain.toml` vì macro của `gpu
 
 Terminal vẽ bằng font `FiraCode Nerd Font Mono` cỡ 13px (hằng số trong `src/terminal/element.rs`). Máy không có font này vẫn chạy nhưng có thể lệch ô; app ghi `warn` vào log khi font không phải monospace.
 
-Trên Wayland/Hyprland app đặt `app_id = "termicrab"`. File desktop mẫu nằm ở `packaging/termicrab.desktop`; copy vào `~/.local/share/applications/` để app launcher tìm thấy:
+Trên Wayland/Hyprland app đặt `app_id = "termicrab"`. Tên hiển thị là **Termicrab**; lệnh trong `PATH` vẫn là `termicrab` (chuẩn Unix).
+
+**Cài vào `~/.local`** (binary + desktop + logo cho menu launcher):
 
 ```sh
-install -m 644 packaging/termicrab.desktop ~/.local/share/applications/
-install -D -m 644 logo.svg ~/.local/share/icons/hicolor/scalable/apps/termicrab.svg
+make install
+# hoặc: bash packaging/install.sh
 ```
+
+Chỉ copy binary (menu sẽ hiện tên file `termicrab`, không có icon):
 
 ```sh
 cargo build --release
+install -m 755 target/release/termicrab ~/.local/bin/termicrab
+```
+
+Chạy không cài:
+
+```sh
 cargo run --release
 ```
 

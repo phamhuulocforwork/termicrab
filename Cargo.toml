@@ -55,6 +55,7 @@ directories = "5"
 env_logger = "0.11.12"
 zeroize = { version = "1", features = ["serde"] }
 rust-embed = "8"
+image = { version = "0.25", default-features = false, features = ["png"] }
 
 
 [dev-dependencies]
