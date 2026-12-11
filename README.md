@@ -1,105 +1,171 @@
 # Termicrab
 
-Desktop SSH client trên GPUI: quản lý host, terminal PTY tương tác, SFTP tích hợp và khung xem file log có tô màu + tail -f. Ưu tiên Linux (môi trường phát triển và kiểm thử là Linux); macOS/Windows chưa được kiểm tra.
+A desktop SSH client built on [GPUI](https://gpui.rs): host management, an
+interactive PTY terminal, integrated SFTP, and a colored log viewer with
+`tail -f`.
 
-## Tính năng
+Linux first. macOS and Windows are untested.
 
-- **Vault**: mã hoá danh sách host bằng Argon2id + AES-256-GCM; mở bằng master password. Tạo vault khi chạy lần đầu.
-- **Quản lý host**: thêm/sửa/xoá host, tìm kiếm, tag, port tuỳ ý, xác thực bằng password hoặc private key (+ passphrase).
-- **Terminal PTY thật**: nhiều tab cho mỗi host, emulator của `alacritty_terminal`, màu ANSI/truecolor, scrollback 10.000 dòng, selection, IME, resize theo cửa sổ; hỗ trợ ứng dụng toàn màn hình như `vim`, `htop`, `tmux` (chưa kiểm chứng bằng GUI).
-- **SFTP**: cây thư mục kiểu Zed (chevron, icon theo loại file, indent guide, nút hành động hiện khi hover), Upload/Download, tạo thư mục, đổi tên, xoá (có xác nhận), ẩn/hiện file dot, sắp xếp theo tên hoặc kích thước, path bar. Truyền file chia khối 4 MB, nhiều khối song song, có thanh tiến độ và nút Huỷ.
-- **Xem file**: mở file từ SFTP trong cửa sổ nổi (kéo/resize được, phóng to phủ vùng duyệt, chuyển thành tab, chặn chuột không lọt xuống cây phía sau; file nhị phân chỉ hiện thông báo + nút tải), nội dung chỉ đọc, ảo hoá theo dòng, tô màu log (timestamp, level, module, key=value, JSON, stack trace Java/Python/Rust/Go/Node, ANSI), tìm kiếm regex Next/Prev, tail -f tự nhận diện truncate/rotate, cuộn ngang dòng dài. Đọc nhiều dải byte song song qua SFTP để không bị bó bởi RTT; giới hạn 256 MB (file lớn hơn chỉ xem 64 MB cuối).
-- **Host key**: trust-on-first-use với hộp thoại xác nhận fingerprint SHA256; lưu vào `known_hosts` riêng của app; từ chối nếu key thay đổi.
-- **Reconnect**: khi kết nối rớt, bấm Reconnect để dựng lại phiên và mở lại mọi tab của host đó (terminal là shell mới).
+[Features](#features) · [Running](#running) · [Development](#development) ·
+[Architecture](#architecture) · [Testing](#testing) ·
+[Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) ·
+[Code of Conduct](CODE_OF_CONDUCT.md) · License: [MIT](LICENSE)
 
-## Chạy
+## Features
 
-Yêu cầu Rust 1.100 (đã pin trong `rust-toolchain.toml` vì macro của `gpui-fast` cần `str::trim_prefix`), hệ thống có GPU/graphics stack cho GPUI, và `pkg-config` để build dependency.
+### Encrypted vault
+- Hosts and credentials live in an encrypted vault: Argon2id key derivation,
+  AES-256-GCM encryption.
+- The vault is protected by a master password that you create on first run.
 
-Terminal vẽ bằng font `FiraCode Nerd Font Mono` cỡ 13px (hằng số trong `src/terminal/element.rs`). Máy không có font này vẫn chạy nhưng có thể lệch ô; app ghi `warn` vào log khi font không phải monospace.
+### Host management
+- Add, edit, delete and search hosts; tags; custom port; password or
+  private-key authentication.
 
-Trên Wayland/Hyprland app đặt `app_id = "termicrab"`. Tên hiển thị là **Termicrab**; lệnh trong `PATH` vẫn là `termicrab` (chuẩn Unix).
+### Terminal (real PTY)
+- One tab per host, backed by a real PTY (emulation by `alacritty_terminal`).
+- ANSI/truecolor, 10,000-line scrollback, text selection, IME input, resize.
+- vim/htop/tmux are expected to work, but have not been verified in the GUI yet.
 
-**Cài vào `~/.local`** (binary + desktop + logo cho menu launcher):
+### SFTP
+- File tree with Zed-style chevrons, file-type icons and indent guides; hover
+  actions.
+- Upload/download, create directory, rename, delete (with confirmation),
+  dotfile toggle, sort by name/size, path bar.
+- Chunked (4 MB) parallel transfers with progress and cancel.
 
+### File viewer
+- Floating window: draggable, resizable, can become a tab.
+- Binary-file notice, read-only content, virtualized lines.
+- Log highlighting: timestamps, levels, modules, `key=value`, JSON, stack
+  traces (Java, Python, Rust, Go, Node), ANSI colors.
+- Regex search (next/previous), `tail -f` with truncate/rotate detection,
+  horizontal scrolling.
+- Parallel range reads; files larger than 256 MB show only the last 64 MB.
+
+### Host key verification
+- Trust on first use: the SHA256 fingerprint is shown in a dialog and saved to
+  the app's `known_hosts`; changed host keys are rejected.
+
+### Reconnect
+- Reconnecting rebuilds all tabs for the host. The terminal is a new shell,
+  not the old session.
+
+## Running
+
+### Requirements
+- Rust 1.100 - pinned in `rust-toolchain.toml` (the gpui-fast macros need
+  `str::trim_prefix`, stabilised after 1.99).
+- A working GPU/graphics stack and `pkg-config`.
+- Optional: FiraCode Nerd Font Mono for the terminal (13px default; the
+  terminal warns when the font is missing and falls back to monospace).
+
+### Install
 ```sh
-make install
-# hoặc: bash packaging/install.sh
+make install          # or: bash packaging/install.sh
 ```
 
-Chỉ copy binary (menu sẽ hiện tên file `termicrab`, không có icon):
-
+Or build and install manually:
 ```sh
 cargo build --release
-install -m 755 target/release/termicrab ~/.local/bin/termicrab
+install -m 0755 target/release/termicrab ~/.local/bin/termicrab
 ```
 
-Chạy không cài:
+### Run
+```sh
+termicrab             # after install
+cargo run --release   # from a checkout
+```
+
+On Wayland the app id is `termicrab`.
+
+### First run
+Termicrab asks for a master password to create the vault. There is no
+recovery - keep it safe.
+
+### Where data is stored
+`vault.bin` and `known_hosts` are stored in the platform config directory
+(`ProjectDirs::from("dev", "termicrab", "termicrab")`, e.g. `~/.config/termicrab`
+on Linux).
+
+### Shortcuts
+- `Ctrl+Shift+C` / `Ctrl+Shift+V`: copy / paste in the terminal.
+- `Ctrl+,`: open settings.
+- Command palette: configurable shortcut (see Settings).
+- Double-click a file in SFTP to open it in the viewer.
+
+## Development
 
 ```sh
-cargo run --release
+make dev        # cargo watch -x run (requires cargo-watch)
+make dev-lint
 ```
 
-Lần đầu chương trình hỏi master password để tạo vault. Dữ liệu nằm trong thư mục dữ liệu của app (`directories::ProjectDirs("dev", "termicrab", "termicrab")`), gồm `vault.bin` và `known_hosts`.
+- Restarting the dev instance loses in-memory state (tabs, connections).
+- `RUST_LOG=warn` reduces log noise.
+- `F12` opens the GPUI inspector in debug builds.
+- `GPUI_VIEW_RETENTION=0` disables retained mode - useful to compare behavior.
+- Do not run `make dev` while an installed `~/.local/bin/termicrab` is running:
+  both use the same app id and the second instance may be redirected to the
+  first.
 
-Trong terminal, `Ctrl+Shift+C`/`Ctrl+Shift+V` sao chép/dán, `Tab`/`Shift+Tab` do shell xử lý (hoàn thành lệnh) thay vì chuyển focus. Mở file: bấm đúp vào file trong trình duyệt SFTP.
-
-## Dev
-
-Vòng lặp phát triển không phải gõ lại `cargo run`:
-
-```sh
-make dev        # rebuild + restart mỗi khi file nguồn thay đổi
-make dev-lint   # chạy clippy liên tục
-```
-
-`make dev` cần `cargo-watch` (`cargo install cargo-watch`). Mỗi lần restart app mất state: phải nhập lại master password, tab và phiên SSH đều đóng.
-
-- `RUST_LOG=warn make dev` bật log (mặc định logger tắt, nên cảnh báo font monospace cũng bị nuốt).
-- `F12` bật/tắt GPUI inspector (chỉ có ở bản debug).
-- `GPUI_VIEW_RETENTION=0` tắt retained mode để so sánh hành vi khi nghi ngờ lỗi hiển thị.
-
-Đừng chạy `make dev` cùng lúc với bản cài `~/.local/bin/termicrab`: cả hai đều mang `app_id` `termicrab`, dễ nhầm cửa sổ.
-
-## Kiến trúc
+## Architecture
 
 ```
 src/
-  main.rs                 khởi tạo tokio runtime + gpui-kit (gpui-fast); mở cửa sổ
-  lib.rs                  host, ssh, terminal, editor, vault, ui
-  vault/                  vault mã hoá (Argon2id + AES-256-GCM), CRUD host
-  host.rs                 Host, AuthMethod
-  ssh/
-    session.rs            kết nối, xác thực, prompt host key, mở channel
-    known_hosts.rs        TOFU + đối chiếu fingerprint
-    pty.rs                PTY channel: request_pty/shell, write/recv/resize
-    sftp.rs               SftpClient: list/stat, đọc dải song song, truyền file chia khối
-  terminal/
-    mod.rs                TerminalEngine (alacritty Term + VTE processor)
-    keys.rs               keystroke/chuột → escape sequence
-    palette.rs            ANSI 16/256/truecolor
-    element.rs            GPUI Element vẽ lưới ô
-  editor/
-    document.rs           bộ đệm byte + LineIndex, nạp song song, tail
-    highlighter.rs        trait LineHighlighter + trạng thái dòng
-    log_highlighter.rs    tokenizer log
-    search.rs             tìm kiếm regex trên bộ đệm
-  ui/
-    root.rs               unlock → workspace
-    workspace.rs          vỏ app, session, tab, reconnect
-    sidebar.rs            danh sách/tìm kiếm host
-    host_dialog.rs        form thêm/sửa host + validate
-    tabs.rs               thanh tab
-    terminal_view.rs      view terminal + input/IME
-    sftp_view.rs          trình duyệt SFTP + tiến độ truyền file
-    editor_view.rs        khung xem file + search UI
+├── main.rs                 # entry point
+├── lib.rs                  # library root
+├── vault/                  # encrypted vault (Argon2id + AES-256-GCM)
+├── host.rs                 # Host model
+├── secret.rs               # secret strings
+├── keystore.rs             # OS credential store (remember master password)
+├── settings.rs             # app settings
+├── theme.rs                # themes
+├── update.rs               # self-update
+├── singleton.rs            # single-instance guard
+├── assets.rs               # embedded assets
+├── ssh/
+│   ├── session.rs          # SSH session (russh)
+│   ├── known_hosts.rs      # host key verification
+│   ├── pty.rs              # PTY channel
+│   └── sftp.rs             # SFTP client
+├── terminal/
+│   ├── mod.rs              # terminal engine
+│   ├── keys.rs             # key mapping
+│   ├── palette.rs          # ANSI palette
+│   └── element.rs          # GPUI element (text layout)
+├── editor/
+│   ├── document.rs         # file document
+│   ├── highlighter.rs      # syntax highlighting
+│   ├── log_highlighter.rs  # log highlighting
+│   └── search.rs           # regex search
+└── ui/
+    ├── root.rs             # startup / unlock flow
+    ├── workspace.rs        # main window, tabs, actions
+    ├── sidebar.rs          # host list
+    ├── host_dialog.rs      # add/edit host
+    ├── host_list.rs        # SFTP host list
+    ├── tabs.rs             # tab strip
+    ├── terminal_view.rs    # terminal view
+    ├── sftp_view.rs        # SFTP browser
+    ├── editor_view.rs      # file viewer
+    ├── command_palette.rs  # command palette
+    ├── settings_view.rs    # settings page
+    └── ...
 ```
 
-Luồng bất đồng bộ: mọi công việc mạng chạy trong `tokio::spawn`, được một task `cx.spawn` của GPUI chờ rồi cập nhật lại entity trên main thread (`AsyncApp` không `Send`).
+### Async model
+Network work runs on Tokio. `cx.spawn` waits for it and then updates the
+entity on the main thread. `AsyncApp` is not `Send`.
 
-Tầng UI dùng `gpui-kit 0.12` (một dependency duy nhất, re-export `gpui`, `gpui-base` và `gpui-component`) với backend `gpui-fast` — bản fork Apache-2.0 đang thử nghiệm của GPUI. Không thêm `gpui`/`gpui-component` trực tiếp: trộn type của Kit với GPUI upstream sẽ lỗi biên dịch. `gpui-fast` dùng retained mode, nên mọi state đọc ngoài entity (ví dụ `Arc<FairMutex<Term>>` của terminal) phải đi kèm `cx.notify()`. Khi nghi ngờ lỗi hiển thị do retention, chạy lại với `GPUI_VIEW_RETENTION=0` để so sánh với hành vi upstream.
+### UI stack
+- `gpui-kit` 0.12: a single dependency that re-exports gpui, gpui-base and
+  gpui-component.
+- The UI runs on the gpui-fast backend - an experimental Apache-2.0 GPUI fork
+  with retained-mode rendering. External state changes need `cx.notify`;
+  `GPUI_VIEW_RETENTION=0` compares against non-retained behavior.
 
-## Test
+## Testing
 
 ```sh
 cargo check
@@ -107,38 +173,45 @@ cargo clippy --all-targets -- -D warnings
 cargo test
 ```
 
-Integration test cần một sshd local trên `127.0.0.1:2222` (tự tạo host key, config, user tạm; dùng uid 1000) nên được đánh dấu `#[ignore]`:
+- `ssh_integration` tests are ignored by default: they need a local sshd on
+  `127.0.0.1:2222`. Run them with `cargo test -- --ignored`.
+- Coverage: vault encryption round-trips, host model/serde, settings, terminal
+  engine, log highlighter, workspace UI flows.
+
+### SSH Integration Lab
+
+Docker-based lab with several SSH servers:
 
 ```sh
-cargo test --test ssh_integration -- --ignored
+make ssh-lab-up
+make ssh-lab-health
+make ssh-lab-test
+make ssh-lab-test-all
+make ssh-lab-reset ARGS=--yes
 ```
 
-Các test bao phủ: kết nối/từ chối host key đổi, PTY shell + resize + byte thô, SFTP list/read theo dải/roundtrip 4 MB/huỷ truyền, tokenizer log, LineIndex, tail rotate/truncate, validation form và sắp xếp file.
+- 26 ignored tests live in `tests/ssh_lab/`.
+- In CI, set `TERMICRAB_SSH_LAB_REQUIRE=1` to fail instead of skipping when the
+  lab is unavailable.
+- The lab binds 127.0.0.1; the primary port comes from `LAB_PRIMARY_PORT` in
+  `docker/ssh-lab/.env`. Note that `ssh_integration` also uses port 2222 -
+  run one or the other if the ports conflict.
 
-### SSH Integration Lab (Docker Compose)
+## Current limitations
 
-Lab SSH dùng OpenSSH thật trong Docker, chạy riêng 4 service trên `127.0.0.1` (xem [docker/ssh-lab/README.md](docker/ssh-lab/README.md)):
+- The GUI has not been fully verified.
+- Authentication: password and private key only - no keyboard-interactive/2FA,
+  jump hosts, agent forwarding or port forwarding.
+- The file viewer is read-only.
+- No log level filtering or stack collapsing.
+- Secrets: vault keys and passwords are zeroized on drop, but GPUI input
+  strings and copies made by SSH libraries are out of scope.
+- The SFTP table does not show a permissions column.
+- macOS and Windows are untested.
 
-```sh
-make ssh-lab-up           # sinh key test + build + đợi healthy
-make ssh-lab-health       # kiểm tra đầy đủ hạ tầng
-make ssh-lab-test         # cargo test --test ssh_lab -- --ignored
-make ssh-lab-test-all     # cả ba lệnh trên
-make ssh-lab-reset ARGS=--yes   # dừng + xoá key/fixture/.env của lab
-```
+## Notes
 
-Bộ test `tests/ssh_lab/` có 26 test `#[ignore]`, bao phủ password/pubkey, host key, exec, PTY, SFTP 8 MB, reconnect và hạ tầng bastion/internal. Khi lab không chạy, test in `SKIP` và vẫn pass; dùng `TERMICRAB_SSH_LAB_REQUIRE=1` để bắt fail trong CI. Port forwarding/SOCKS/jump host chỉ được kiểm tra ở mức hạ tầng bằng `healthcheck.sh` vì app chưa hỗ trợ.
-
-**Lưu ý:** lab dùng `127.0.0.1:2222`, trùng với sshd tạm của `tests/ssh_integration.rs`. Không chạy hai bộ test này cùng lúc; đổi `LAB_PRIMARY_PORT` trong `docker/ssh-lab/.env` nếu cần chạy song song.
-
-## Giới hạn hiện tại
-
-- Chưa kiểm chứng bằng GUI: các tính năng mới được kiểm tra bằng unit/integration test và `cargo check`, chưa chạy thử đầy đủ giao diện đồ hoạ (bao gồm `vim`/`htop`/`tmux` trong terminal).
-- Chỉ xác thực password + private key; chưa hỗ trợ keyboard-interactive/2FA, jump host, agent forwarding, port forwarding.
-- Khung xem file chỉ đọc; chưa sửa/lưu file; mới có highlight cho log (chưa highlight ngôn ngữ lập trình).
-- Chưa lọc dòng theo level, chưa collapse stack trace.
-- Mật khẩu SSH/passphrase trong vault và khóa vault được `zeroize` khi đối tượng bị drop; bản sao trong ô nhập GPUI hay chuỗi `String` mà thư viện SSH giữ lại không nằm trong phạm vi đó.
-- Bảng SFTP đã sắp xếp được theo tên/kích thước nhưng chưa hiển thị quyền (chỉ có icon loại file, tên, kích thước).
-- macOS/Windows chưa được kiểm tra.
-
-Không dùng crate nào từ cây `zed/` trong repo này. UI dùng `gpui-kit 0.12` với backend `gpui-fast` — fork Apache-2.0 của GPUI (đang thử nghiệm, ghim toolchain 1.100 trong `rust-toolchain.toml`). Bản GPUI trên crates.io (0.2.2) không còn được dùng.
+- No crates from the `zed/` tree are used.
+- UI: `gpui-kit` 0.12 with the gpui-fast backend (Apache-2.0 fork; toolchain
+  1.100 pinned).
+- crates.io GPUI 0.2.2 is no longer used.
