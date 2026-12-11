@@ -755,15 +755,6 @@ impl Render for SettingsView {
                 .child(div().text_xs().text_color(muted).child(label))
                 .child(Input::new(input))
         };
-        let number_field = |label: &'static str, input: &Entity<InputState>, hint: Option<String>| {
-            v_flex()
-                .gap(px(4.))
-                .child(div().text_xs().text_color(muted).child(label))
-                .child(NumberInput::new(input))
-                .when_some(hint, |col, hint| {
-                    col.child(div().text_xs().text_color(muted).child(hint))
-                })
-        };
         let secret_field = |label: &'static str, input: &Entity<InputState>| {
             v_flex()
                 .gap(px(4.))
@@ -777,17 +768,6 @@ impl Render for SettingsView {
                 )
         };
 
-        let palette_toggles = PALETTE_ACTION_REGISTRY.iter().enumerate().map(|(index, (id, label))| {
-            let enabled = self.palette_enabled.get(*id).copied().unwrap_or(true);
-            let id_string = (*id).to_string();
-            Switch::new(("palette-action", index))
-                .label(*label)
-                .checked(enabled)
-                .on_click(cx.listener(move |this, checked: &bool, _, cx| {
-                    this.palette_enabled.insert(id_string.clone(), *checked);
-                    cx.notify();
-                }))
-        });
 
         let hosts: Vec<Host> = self.vault.hosts().to_vec();
         let host_tabs = hosts.iter().enumerate().map(|(index, host)| {
@@ -1025,6 +1005,28 @@ impl Render for SettingsView {
                 .rounded(card_radius)
         };
 
+        // Zed-style setting row: label and description on the left, control on
+        // the right, separated by hairlines inside each card.
+        let setting_row =
+            |label: &'static str, description: Option<String>, control: gpui_kit::gpui::AnyElement| {
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(16.))
+                    .py(px(6.))
+                    .child(
+                        v_flex()
+                            .gap(px(2.))
+                            .min_w_0()
+                            .child(div().text_sm().text_color(foreground).child(label))
+                            .when_some(description, |col, description| {
+                                col.child(div().text_xs().text_color(muted).child(description))
+                            }),
+                    )
+                    .child(control)
+            };
+
         let scroll_page = v_flex()
             .gap(px(16.))
             .pb(px(24.))
@@ -1036,30 +1038,31 @@ impl Render for SettingsView {
                             .anchor_scroll(Some(version_anchor.clone()))
                             .child(section_title("Version", muted)),
                     )
-                    .child(
+                    .child(setting_row(
+                        "Installed version",
+                        Some(update_label),
                         h_flex()
+                            .gap(px(8.))
                             .items_center()
-                            .justify_between()
-                            .gap(px(12.))
-                            .child(div().text_sm().child(format!("Termicrab {version}")))
                             .child(
-                                h_flex()
-                                    .gap(px(8.))
-                                    .items_center()
-                                    .child(div().text_xs().text_color(muted).child(update_label))
-                                    .child(
-                                        Button::new("settings-update")
-                                            .label("Update")
-                                            .primary()
-                                            .compact()
-                                            .disabled(!update_btn_enabled)
-                                            .cursor_pointer()
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.install_update(cx);
-                                            })),
-                                    ),
-                            ),
-                    ),
+                                div()
+                                    .text_sm()
+                                    .text_color(muted)
+                                    .child(format!("Termicrab {version}")),
+                            )
+                            .child(
+                                Button::new("settings-update")
+                                    .label("Update")
+                                    .primary()
+                                    .compact()
+                                    .disabled(!update_btn_enabled)
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.install_update(cx);
+                                    })),
+                            )
+                            .into_any_element(),
+                    ))
             )
             .child(
                 card()
@@ -1069,37 +1072,37 @@ impl Render for SettingsView {
                             .anchor_scroll(Some(appearance_anchor.clone()))
                             .child(section_title("Appearance", muted)),
                     )
-                    .child(
-                        v_flex()
-                            .gap(px(6.))
-                            .child(div().text_xs().text_color(muted).child("Color theme"))
-                            .child(Select::new(&self.theme_select).w_full()),
-                    )
+                    .child(setting_row(
+                        "Color theme",
+                        Some("Theme used across the app and the terminal.".to_string()),
+                        Select::new(&self.theme_select)
+                            .w(px(200.))
+                            .into_any_element(),
+                    ))
                     .child(Separator::horizontal())
                     .child(section_title("Application UI", muted))
-                    .child(
-                        h_flex()
-                            .gap(px(12.))
-                            .child(
-                                div().flex_1().child(number_field(
-                                    "Font size",
-                                    &self.ui_font_size,
-                                    None,
-                                )),
-                            )
-                            .child(
-                                div().flex_1().child(
-                                    v_flex()
-                                        .gap(px(4.))
-                                        .child(div().text_xs().text_color(muted).child("Font family"))
-                                        .child(Select::new(&self.ui_font_select).w_full()),
-                                ),
-                            ),
-                    )
-                    .child(number_field(
+                    .child(setting_row(
+                        "Font family",
+                        Some("Font family for app text.".to_string()),
+                        Select::new(&self.ui_font_select)
+                            .w(px(200.))
+                            .into_any_element(),
+                    ))
+                    .child(Separator::horizontal())
+                    .child(setting_row(
+                        "Font size",
+                        None,
+                        NumberInput::new(&self.ui_font_size)
+                            .w(px(140.))
+                            .into_any_element(),
+                    ))
+                    .child(Separator::horizontal())
+                    .child(setting_row(
                         "Font weight",
-                        &self.ui_font_weight,
                         Some(ui_weight_hint),
+                        NumberInput::new(&self.ui_font_weight)
+                            .w(px(140.))
+                            .into_any_element(),
                     ))
                     .child(
                         div()
@@ -1119,29 +1122,28 @@ impl Render for SettingsView {
                             .anchor_scroll(Some(terminal_anchor.clone()))
                             .child(section_title("Terminal", muted)),
                     )
-                    .child(
-                        h_flex()
-                            .gap(px(12.))
-                            .child(
-                                div().flex_1().child(number_field(
-                                    "Font size",
-                                    &self.terminal_font_size,
-                                    None,
-                                )),
-                            )
-                            .child(
-                                div().flex_1().child(
-                                    v_flex()
-                                        .gap(px(4.))
-                                        .child(div().text_xs().text_color(muted).child("Font family"))
-                                        .child(Select::new(&self.terminal_font_select).w_full()),
-                                ),
-                            ),
-                    )
-                    .child(number_field(
+                    .child(setting_row(
+                        "Font family",
+                        Some("Font family for terminal text.".to_string()),
+                        Select::new(&self.terminal_font_select)
+                            .w(px(200.))
+                            .into_any_element(),
+                    ))
+                    .child(Separator::horizontal())
+                    .child(setting_row(
+                        "Font size",
+                        None,
+                        NumberInput::new(&self.terminal_font_size)
+                            .w(px(140.))
+                            .into_any_element(),
+                    ))
+                    .child(Separator::horizontal())
+                    .child(setting_row(
                         "Font weight",
-                        &self.terminal_font_weight,
                         Some(term_weight_hint),
+                        NumberInput::new(&self.terminal_font_weight)
+                            .w(px(140.))
+                            .into_any_element(),
                     )),
             )
             .child(
@@ -1152,16 +1154,38 @@ impl Render for SettingsView {
                             .anchor_scroll(Some(palette_anchor.clone()))
                             .child(section_title("Command palette", muted)),
                     )
-                    .child(field(
-                        "Open shortcut (e.g. ctrl-k)",
-                        &self.palette_shortcut,
+                    .child(setting_row(
+                        "Open shortcut",
+                        Some("Keyboard shortcut, e.g. ctrl-k.".to_string()),
+                        Input::new(&self.palette_shortcut)
+                            .w(px(200.))
+                            .into_any_element(),
                     ))
                     .child(Separator::horizontal())
-                    .child(
-                        v_flex()
-                            .gap(px(6.))
-                            .child(div().text_xs().text_color(muted).child("Enabled actions"))
-                            .children(palette_toggles),
+                    .child(section_title("Enabled actions", muted))
+                    .children(
+                        PALETTE_ACTION_REGISTRY
+                            .iter()
+                            .enumerate()
+                            .map(|(index, (id, label))| {
+                                let enabled =
+                                    self.palette_enabled.get(*id).copied().unwrap_or(true);
+                                let id_string = (*id).to_string();
+                                setting_row(
+                                    label,
+                                    None,
+                                    Switch::new(("palette-action", index))
+                                        .checked(enabled)
+                                        .on_click(cx.listener(
+                                            move |this, checked: &bool, _, cx| {
+                                                this.palette_enabled
+                                                    .insert(id_string.clone(), *checked);
+                                                cx.notify();
+                                            },
+                                        ))
+                                        .into_any_element(),
+                                )
+                            }),
                     ),
             )
             .child(
@@ -1190,17 +1214,26 @@ impl Render for SettingsView {
                             .border_color(border)
                             .children(host_tabs),
                     )
-                    .child(field("Default terminal path", &self.host_terminal_cwd))
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(muted)
-                            .child(
-                                "Leave empty to open in the home directory. When set, Termicrab will \
-                                 cd there after connecting and remove the command from shell history.",
-                            ),
-                    )
-                    .child(field("Default SFTP path", &self.host_sftp_cwd))
+                    .child(setting_row(
+                        "Default terminal path",
+                        Some(
+                            "Leave empty to open in the home directory. When set, Termicrab \
+                             will cd there after connecting and remove the command from \
+                             shell history."
+                                .to_string(),
+                        ),
+                        Input::new(&self.host_terminal_cwd)
+                            .w(px(240.))
+                            .into_any_element(),
+                    ))
+                    .child(Separator::horizontal())
+                    .child(setting_row(
+                        "Default SFTP path",
+                        Some("Directory opened when the SFTP tab starts.".to_string()),
+                        Input::new(&self.host_sftp_cwd)
+                            .w(px(240.))
+                            .into_any_element(),
+                    ))
                     .child(Separator::horizontal())
                     .child(
                         v_flex()
