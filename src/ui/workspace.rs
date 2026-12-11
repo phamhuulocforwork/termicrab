@@ -3,7 +3,7 @@
 use std::{collections::HashMap, sync::Arc};
 
 use gpui_kit::gpui::prelude::*;
-use gpui_kit::gpui::{Context, Entity, FocusHandle, KeyBinding, Render, Window, div, px};
+use gpui_kit::gpui::{Context, Entity, FocusHandle, InteractiveElement, KeyBinding, Render, Window, div, px};
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants};
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::WindowExt as _;
@@ -110,6 +110,7 @@ pub struct WorkspaceView {
     /// Set when a tab becomes active outside a `Window` task; flushed in `render`.
     pending_content_focus: bool,
     settings_panel: Option<Entity<SettingsView>>,
+    command_palette: Option<Entity<CommandPalette>>,
 }
 
 impl WorkspaceView {
@@ -151,6 +152,7 @@ impl WorkspaceView {
             shell_focus,
             pending_content_focus: false,
             settings_panel: None,
+            command_palette: None,
         };
         this.bind_shell_keys(cx);
         this.refresh_hosts(cx);
@@ -427,6 +429,13 @@ impl WorkspaceView {
     }
 
     fn open_command_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(existing) = &self.command_palette {
+            let existing = existing.clone();
+            cx.defer_in(window, move |_, window, cx| {
+                existing.update(cx, |palette, cx| palette.focus_query(window, cx));
+            });
+            return;
+        }
         let entries: Vec<CommandPaletteEntry> = self
             .build_palette_actions()
             .into_iter()
@@ -437,13 +446,16 @@ impl WorkspaceView {
         cx.subscribe_in(&palette, window, move |this, _, event, window, cx| {
             match event {
                 CommandPaletteEvent::Cancel => {
-                    window.close_dialog(cx);
+                    this.command_palette = None;
+                    this.focus_after_palette(window, cx);
                     cx.notify();
                 }
                 CommandPaletteEvent::Selected { id } => {
                     if id == "run-macro" {
                         let Some((host_id, _)) = this.active_terminal_tab() else {
-                            window.close_dialog(cx);
+                            this.command_palette = None;
+                            this.focus_after_palette(window, cx);
+                            cx.notify();
                             return;
                         };
                         let macro_entries: Vec<CommandPaletteEntry> = this
@@ -462,28 +474,34 @@ impl WorkspaceView {
                     }
                     if let Some(macro_name) = id.strip_prefix("macro:") {
                         let Some((host_id, terminal)) = this.active_terminal_tab() else {
-                            window.close_dialog(cx);
+                            this.command_palette = None;
+                            this.focus_after_palette(window, cx);
+                            cx.notify();
                             return;
                         };
-                        window.close_dialog(cx);
+                        this.command_palette = None;
                         this.confirm_run_macro(host_id, macro_name, terminal, window, cx);
+                        cx.notify();
                     }
                 }
             }
         })
         .detach();
         let focus_palette = palette.clone();
-        window.open_dialog(cx, move |sheet, _, _| {
-            sheet
-                .title("Command palette")
-                .w(px(420.))
-                .overlay_closable(true)
-                .child(palette.clone())
-        });
+        self.command_palette = Some(palette);
         cx.defer_in(window, move |_, window, cx| {
             focus_palette.update(cx, |palette, cx| palette.focus_query(window, cx));
         });
         cx.notify();
+    }
+
+    /// Restore keyboard focus after the command palette closes.
+    fn focus_after_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.active.is_some() {
+            self.pending_content_focus = true;
+        } else {
+            self.shell_focus.focus(window, cx);
+        }
     }
 
     fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1225,6 +1243,27 @@ impl Render for WorkspaceView {
                     .overflow_hidden()
                     .occlude()
                     .child(settings),
+            );
+        }
+        if let Some(palette) = self.command_palette.clone() {
+            content_column = content_column.child(
+                v_flex()
+                    .absolute()
+                    .inset_0()
+                    .items_center()
+                    .occlude()
+                    .child(
+                        div()
+                            .id("command-palette-backdrop")
+                            .absolute()
+                            .inset_0()
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.command_palette = None;
+                                this.focus_after_palette(window, cx);
+                                cx.notify();
+                            })),
+                    )
+                    .child(v_flex().mt(px(72.)).w(px(600.)).occlude().child(palette)),
             );
         }
         root = root.child(

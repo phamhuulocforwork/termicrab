@@ -46,7 +46,6 @@ pub enum CommandPaletteEvent {
 impl EventEmitter<CommandPaletteEvent> for CommandPalette {}
 
 pub struct CommandPalette {
-    title: String,
     entries: Vec<CommandPaletteEntry>,
     query_input: Entity<InputState>,
     /// Index into the filtered, selectable list.
@@ -84,8 +83,10 @@ impl CommandPalette {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let title: String = title.into();
+        let placeholder = format!("Filter {}…", title.to_lowercase());
         let query_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Type to filter…"));
+            cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
         let focus = cx.focus_handle();
         cx.subscribe_in(&query_input, window, |this, _, event: &InputEvent, _, cx| {
             if matches!(event, InputEvent::Change) {
@@ -98,7 +99,6 @@ impl CommandPalette {
         })
         .detach();
         Self {
-            title: title.into(),
             entries,
             query_input,
             selected: 0,
@@ -120,11 +120,12 @@ impl CommandPalette {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.title = title.into();
+        let title: String = title.into();
         self.entries = entries;
         self.selected = 0;
         self.query_input.update(cx, |input, cx| {
             input.set_value("", window, cx);
+            input.set_placeholder(format!("Filter {}…", title.to_lowercase()), window, cx);
         });
         cx.notify();
     }
@@ -228,8 +229,14 @@ impl Render for CommandPalette {
         v_flex()
             .id("command-palette")
             .debug_selector(|| "#command-palette".to_string())
-            .gap(px(8.))
-            .min_w(px(360.))
+            .w_full()
+            .gap(px(6.))
+            .p(px(8.))
+            .bg(cx.theme().popover)
+            .border_1()
+            .border_color(cx.theme().border)
+            .rounded(cx.theme().radius_lg)
+            .shadow_lg()
             .track_focus(&self.focus)
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
                 match event.keystroke.key.as_str() {
@@ -248,12 +255,6 @@ impl Render for CommandPalette {
                     _ => {}
                 }
             }))
-            .child(
-                div()
-                    .text_sm()
-                    .text_color(muted)
-                    .child(self.title.clone()),
-            )
             .child(Input::new(&self.query_input))
             .child(
                 v_flex()
