@@ -1240,6 +1240,7 @@ impl Render for WorkspaceView {
                 v_flex()
                     .absolute()
                     .inset_0()
+                    .size_full()
                     .overflow_hidden()
                     .occlude()
                     .child(settings),

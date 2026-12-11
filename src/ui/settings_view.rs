@@ -1262,6 +1262,7 @@ impl Render for SettingsView {
                 h_flex()
                     .flex_1()
                     .min_h_0()
+                    .items_stretch()
                     .child(
                         div()
                             .id("settings-scroll")
@@ -1269,12 +1270,14 @@ impl Render for SettingsView {
                             .flex_1()
                             .min_w_0()
                             .min_h_0()
+                            .flex()
+                            .flex_col()
                             .overflow_hidden()
                             .child(
                                 div()
                                     .id("settings-scroll-area")
-                                    .absolute()
-                                    .inset_0()
+                                    .flex_1()
+                                    .min_h_0()
                                     .overflow_y_scroll()
                                     .track_scroll(&self.scroll_handle)
                                     .child(div().w_full().p(px(20.)).child(scroll_page)),
