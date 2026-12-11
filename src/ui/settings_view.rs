@@ -1298,6 +1298,7 @@ impl Render for SettingsView {
                             .child(
                                 div()
                                     .id("settings-scroll-area")
+                                    .debug_selector(|| "#settings-scroll-area".to_string())
                                     .flex_1()
                                     .min_h_0()
                                     .overflow_y_scroll()

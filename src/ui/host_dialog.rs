@@ -420,6 +420,7 @@ mod tests {
         assert_eq!(host.address, "example.com");
         assert_eq!(host.username, "root");
         assert_eq!(host.port, 22);
+        assert!(host.read_only, "new hosts default to read-only");
         assert!(
             cx.debug_bounds("#dialog-error").is_none(),
             "a successful save must clear the previous error"

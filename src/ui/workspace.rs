@@ -1570,4 +1570,71 @@ mod tests {
         let _ = view;
         std::fs::remove_dir_all(dir).ok();
     }
+
+    #[tokio::test]
+    async fn command_palette_floats_and_closes_on_escape() {
+        let _guard = tokio::runtime::Handle::current().enter();
+        let mut cx = TestAppContext::single();
+        cx.update(gpui_kit::component::init);
+        let dir = std::env::temp_dir().join(format!("termicrab-palette-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let vault = Vault::create_at(dir.join("vault.bin"), "pw").unwrap();
+        let (view, cx) = open_workspace(&mut cx, vault);
+
+        assert!(cx.debug_bounds("#command-palette").is_none());
+        view.update_in(cx, |this, window, cx| this.open_command_palette(window, cx));
+        cx.run_until_parked();
+
+        assert!(
+            cx.debug_bounds("#command-palette").is_some(),
+            "the palette shortcut must render the floating command palette"
+        );
+        assert!(
+            !cx.update(|window, cx| window.has_active_dialog(cx)),
+            "the command palette must float over the workspace, not open a modal dialog"
+        );
+
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+
+        assert!(
+            cx.debug_bounds("#command-palette").is_none(),
+            "Escape must close the command palette"
+        );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn settings_page_renders_a_full_width_scroll_area() {
+        let _guard = tokio::runtime::Handle::current().enter();
+        let mut cx = TestAppContext::single();
+        cx.update(gpui_kit::component::init);
+        let dir = std::env::temp_dir().join(format!("termicrab-settings-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let vault = Vault::create_at(dir.join("vault.bin"), "pw").unwrap();
+        let (view, cx) = open_workspace(&mut cx, vault);
+
+        view.update_in(cx, |this, window, cx| this.open_settings(window, cx));
+        cx.run_until_parked();
+
+        let column = cx
+            .debug_bounds("#content-column")
+            .expect("content column must be rendered");
+        let settings = cx
+            .debug_bounds("#settings-view")
+            .expect("settings view must be rendered");
+        let scroll = cx
+            .debug_bounds("#settings-scroll-area")
+            .expect("settings scroll area must be rendered");
+
+        assert!(
+            (settings.size.width - column.size.width).abs() <= px(2.),
+            "settings must span the content column, got settings={settings:?} column={column:?}"
+        );
+        assert!(
+            scroll.size.height > px(200.),
+            "settings scroll area collapsed instead of filling the page: {scroll:?}"
+        );
+        std::fs::remove_dir_all(dir).ok();
+    }
 }
