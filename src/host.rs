@@ -176,7 +176,7 @@ impl Host {
             username: username.into(),
             auth,
             tags: Vec::new(),
-            read_only: false,
+            read_only: true,
             terminal_cwd: None,
             sftp_cwd: None,
             macros: Vec::new(),
@@ -208,6 +208,18 @@ mod tests {
         assert!(!host.read_only);
         assert!(host.terminal_cwd.is_none() && host.sftp_cwd.is_none());
         assert!(host.macros.is_empty());
+    }
+
+    #[test]
+    fn new_host_is_read_only_by_default() {
+        let host = Host::new(
+            "b",
+            "a",
+            22,
+            "u",
+            AuthMethod::Password(SecretString::new("p")),
+        );
+        assert!(host.read_only);
     }
 
     #[test]

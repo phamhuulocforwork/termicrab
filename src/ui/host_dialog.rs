@@ -118,7 +118,7 @@ impl HostDialog {
             key_passphrase: cx.new(|cx| InputState::new(window, cx).placeholder("Key passphrase (optional)").masked(true)),
             tags: cx.new(|cx| InputState::new(window, cx).placeholder("prod, web")),
             first_tag_color: TagColor::default(),
-            read_only: false,
+            read_only: true,
             original: None,
             error: None,
             original_passphrase: None,
@@ -246,6 +246,13 @@ impl gpui_kit::gpui::Render for HostDialog {
                 .child(div().text_sm().text_color(muted).child(label))
                 .child(Input::new(input))
         };
+        // Masked fields get the built-in eye toggle to reveal their value.
+        let secret_field = |label: &'static str, input: &Entity<InputState>| {
+            v_flex()
+                .gap(px(4.))
+                .child(div().text_sm().text_color(muted).child(label))
+                .child(Input::new(input).mask_toggle())
+        };
         v_flex()
             .id("host-dialog")
             .debug_selector(|| "#host-dialog".to_string())
@@ -258,9 +265,9 @@ impl gpui_kit::gpui::Render for HostDialog {
                     .child(div().flex_1().child(field("Port", &self.port)))
                     .child(div().flex_1().child(field("Username", &self.username))),
             )
-            .child(field("Password", &self.password))
+            .child(secret_field("Password", &self.password))
             .child(field("Key path", &self.key_path))
-            .child(field("Key passphrase", &self.key_passphrase))
+            .child(secret_field("Key passphrase", &self.key_passphrase))
             .child(field("Tags (comma-separated)", &self.tags))
             .child(
                 v_flex()
