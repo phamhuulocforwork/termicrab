@@ -11,12 +11,12 @@ use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{ActiveTheme, Disableable, Icon, IconName, IndexPath, h_flex, v_flex};
 use gpui_kit::gpui::prelude::*;
 use gpui_kit::gpui::{
-    App, Context, Entity, EventEmitter, FocusHandle, Render, ScrollAnchor, ScrollHandle,
+    App, Context, Entity, EventEmitter, FocusHandle, Render, ScrollHandle,
     StatefulInteractiveElement, Window, div, px,
 };
 use uuid::Uuid;
 
-use crate::host::{Macro, MacroStep};
+use crate::host::{Host, Macro, MacroStep};
 use crate::secret::SecretString;
 use crate::settings::{
     DEFAULT_COMMAND_PALETTE_SHORTCUT, DEFAULT_TERMINAL_FONT_FAMILY, DEFAULT_TERMINAL_FONT_SIZE,
@@ -32,6 +32,7 @@ pub enum SettingsViewEvent {
     Close,
     SettingsSaved,
     HostsChanged,
+    HostSaved(Host),
 }
 
 impl EventEmitter<SettingsViewEvent> for SettingsView {}
@@ -79,40 +80,11 @@ impl Render for MacroStepDragGhost {
 
 const UI_FONT_DEFAULT_LABEL: &str = "System default";
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum SettingsSection {
-    Version,
-    Appearance,
-    Terminal,
-    CommandPalette,
-    Host,
-}
-
-impl SettingsSection {
-    const ALL: [Self; 5] = [
-        Self::Version,
-        Self::Appearance,
-        Self::Terminal,
-        Self::CommandPalette,
-        Self::Host,
-    ];
-
-    fn label(self) -> &'static str {
-        match self {
-            Self::Version => "Version",
-            Self::Appearance => "Appearance",
-            Self::Terminal => "Terminal",
-            Self::CommandPalette => "Command palette",
-            Self::Host => "Host",
-        }
-    }
-}
 
 pub struct SettingsView {
     vault: Vault,
     focus: FocusHandle,
     scroll_handle: ScrollHandle,
-    active_nav: SettingsSection,
     theme_select: Entity<SelectState<SearchableVec<String>>>,
     ui_font_select: Entity<SelectState<SearchableVec<String>>>,
     terminal_font_select: Entity<SelectState<SearchableVec<String>>>,
@@ -230,7 +202,6 @@ impl SettingsView {
             vault,
             focus,
             scroll_handle,
-            active_nav: SettingsSection::Version,
             theme_select,
             ui_font_select,
             terminal_font_select,
@@ -293,17 +264,6 @@ impl SettingsView {
         this
     }
 
-    fn scroll_to_section(
-        &mut self,
-        section: SettingsSection,
-        anchor: &ScrollAnchor,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.active_nav = section;
-        anchor.scroll_to(window, cx);
-        cx.notify();
-    }
 
     fn spawn_update_check(&mut self, cx: &mut Context<Self>) {
         self.update_state = UpdateUiState::Checking;
@@ -628,9 +588,10 @@ impl SettingsView {
         };
         host.macros = self.macros_from_drafts(cx, &host.macros)?;
         self.vault
-            .update_host(host)
+            .update_host(host.clone())
             .map_err(|e| format!("Could not update host: {e}"))?;
         self.select_host(host_id, window, cx);
+        cx.emit(SettingsViewEvent::HostSaved(host));
         cx.emit(SettingsViewEvent::HostsChanged);
         Ok(())
     }
@@ -776,8 +737,6 @@ impl Render for SettingsView {
         let border = cx.theme().border;
         let foreground = cx.theme().foreground;
         let primary = cx.theme().primary;
-        let scroll = self.scroll_handle.clone();
-        let active_nav = self.active_nav;
         let ui_weight_hint = font_weight_hint(&self.ui_font_weight.read(cx).value());
         let term_weight_hint = font_weight_hint(&self.terminal_font_weight.read(cx).value());
 
@@ -967,32 +926,7 @@ impl Render for SettingsView {
 
         let error = self.error.clone().unwrap_or_default();
 
-        let version_anchor = ScrollAnchor::for_handle(scroll.clone());
-        let appearance_anchor = ScrollAnchor::for_handle(scroll.clone());
-        let terminal_anchor = ScrollAnchor::for_handle(scroll.clone());
-        let palette_anchor = ScrollAnchor::for_handle(scroll.clone());
-        let host_anchor = ScrollAnchor::for_handle(scroll.clone());
 
-        let nav_items = SettingsSection::ALL.into_iter().enumerate().map(|(nav_i, item)| {
-            let active = item == active_nav;
-            let anchor = match item {
-                SettingsSection::Version => version_anchor.clone(),
-                SettingsSection::Appearance => appearance_anchor.clone(),
-                SettingsSection::Terminal => terminal_anchor.clone(),
-                SettingsSection::CommandPalette => palette_anchor.clone(),
-                SettingsSection::Host => host_anchor.clone(),
-            };
-            Button::new(("settings-nav", nav_i))
-                .label(item.label())
-                .compact()
-                .w_full()
-                .when(active, |b| b.primary())
-                .when(!active, |b| b.ghost())
-                .cursor_pointer()
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.scroll_to_section(item, &anchor, window, cx);
-                }))
-        });
 
         let card = || {
             v_flex()
@@ -1034,7 +968,6 @@ impl Render for SettingsView {
                     .child(
                         div()
                             .id("settings-section-version")
-                            .anchor_scroll(Some(version_anchor.clone()))
                             .child(section_title("Version", muted)),
                     )
                     .child(setting_row(
@@ -1068,13 +1001,12 @@ impl Render for SettingsView {
                     .child(
                         div()
                             .id("settings-section-appearance")
-                            .anchor_scroll(Some(appearance_anchor.clone()))
                             .child(section_title("Appearance", muted)),
                     )
                     .child(setting_row(
                         "Color theme",
                         Some("Theme used across the app and the terminal.".to_string()),
-                        Select::new(&self.theme_select)
+                        div().w(px(200.)).flex_shrink_0().child(Select::new(&self.theme_select))
                             .w(px(200.))
                             .into_any_element(),
                     ))
@@ -1083,7 +1015,7 @@ impl Render for SettingsView {
                     .child(setting_row(
                         "Font family",
                         Some("Font family for app text.".to_string()),
-                        Select::new(&self.ui_font_select)
+                        div().w(px(200.)).flex_shrink_0().child(Select::new(&self.ui_font_select))
                             .w(px(200.))
                             .into_any_element(),
                     ))
@@ -1120,13 +1052,12 @@ impl Render for SettingsView {
                     .child(
                         div()
                             .id("settings-section-terminal")
-                            .anchor_scroll(Some(terminal_anchor.clone()))
                             .child(section_title("Terminal", muted)),
                     )
                     .child(setting_row(
                         "Font family",
                         Some("Font family for terminal text.".to_string()),
-                        Select::new(&self.terminal_font_select)
+                        div().w(px(200.)).flex_shrink_0().child(Select::new(&self.terminal_font_select))
                             .w(px(200.))
                             .into_any_element(),
                     ))
@@ -1154,7 +1085,6 @@ impl Render for SettingsView {
                     .child(
                         div()
                             .id("settings-section-palette")
-                            .anchor_scroll(Some(palette_anchor.clone()))
                             .child(section_title("Command palette", muted)),
                     )
                     .child(setting_row(
@@ -1196,7 +1126,6 @@ impl Render for SettingsView {
                     .child(
                         div()
                             .id("settings-section-host")
-                            .anchor_scroll(Some(host_anchor.clone()))
                             .child(section_title("Host defaults", muted)),
                     )
                     .child(
@@ -1211,7 +1140,7 @@ impl Render for SettingsView {
                     .child(setting_row(
                         "Host",
                         Some("Choose the host whose defaults you are editing.".to_string()),
-                        Select::new(&self.host_select).w(px(200.)).into_any_element(),
+                        div().w(px(200.)).flex_shrink_0().child(Select::new(&self.host_select)).w(px(200.)).into_any_element(),
                     ))
                     .child(setting_row(
                         "Default terminal path",
@@ -1349,16 +1278,6 @@ impl Render for SettingsView {
                                     ),
                             ),
                     )
-                    .child(
-                        v_flex()
-                            .w(px(180.))
-                            .flex_shrink_0()
-                            .p(px(12.))
-                            .gap(px(4.))
-                            .border_l_1()
-                            .border_color(cx.theme().border)
-                            .children(nav_items),
-                    ),
             )
             .child(
                 v_flex()

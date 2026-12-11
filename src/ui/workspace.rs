@@ -537,6 +537,13 @@ impl WorkspaceView {
                 this.refresh_hosts(cx);
                 cx.notify();
             }
+            SettingsViewEvent::HostSaved(host) => {
+                if let Err(error) = this.vault.update_host(host.clone()) {
+                    log::warn!("could not persist host settings: {error}");
+                }
+                this.refresh_hosts(cx);
+                cx.notify();
+            }
         })
         .detach();
         let panel = settings.clone();
@@ -1518,6 +1525,49 @@ mod tests {
         assert!(
             view.read_with(cx, |this, _| this.vault.hosts().iter().all(|h| h.id != host_id)),
             "confirming the dialog must delete the host"
+        );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn host_saved_from_settings_updates_the_workspace_vault() {
+        let _guard = tokio::runtime::Handle::current().enter();
+        let mut cx = TestAppContext::single();
+        cx.update(gpui_kit::component::init);
+        let dir = std::env::temp_dir().join(format!("termicrab-host-saved-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut vault = Vault::create_at(dir.join("vault.bin"), "pw").unwrap();
+        let mut host = Host::new(
+            "demo",
+            "example.com",
+            22,
+            "u",
+            AuthMethod::Password(crate::secret::SecretString::new("pw")),
+        );
+        vault.add_host(host.clone()).unwrap();
+        let (view, cx) = open_workspace(&mut cx, vault);
+
+        view.update_in(cx, |this, window, cx| this.open_settings(window, cx));
+        cx.run_until_parked();
+
+        let settings = view.read_with(cx, |this, _| {
+            this.settings_panel.clone().expect("settings panel open")
+        });
+        host.terminal_cwd = Some("/srv/app".into());
+        cx.update(|_, cx| {
+            settings.update(cx, |_, cx| cx.emit(SettingsViewEvent::HostSaved(host.clone())));
+        });
+        cx.run_until_parked();
+
+        assert_eq!(
+            view.read_with(cx, |this, _| this
+                .vault
+                .hosts()
+                .iter()
+                .find(|h| h.id == host.id)
+                .and_then(|h| h.terminal_cwd.clone())),
+            Some("/srv/app".into()),
+            "the workspace vault must adopt a host saved from the settings panel"
         );
         std::fs::remove_dir_all(dir).ok();
     }
