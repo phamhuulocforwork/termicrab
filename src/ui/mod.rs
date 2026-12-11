@@ -63,7 +63,7 @@ mod tests {
             IconName::Plus,
             IconName::Replace,
             IconName::Search,
-            IconName::Settings2,
+            IconName::Settings,
             IconName::SquarePen,
             IconName::SquareTerminal,
             IconName::Sun,

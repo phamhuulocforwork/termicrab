@@ -392,7 +392,7 @@ impl Render for SidebarView {
                             .gap(px(6.))
                             .child(
                                 Button::new("open-settings")
-                                    .icon(IconName::Settings2)
+                                    .icon(IconName::Settings)
                                     .tooltip("Settings (Ctrl+,)")
                                     .ghost()
                                     .cursor_pointer()

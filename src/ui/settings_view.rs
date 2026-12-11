@@ -16,7 +16,7 @@ use gpui_kit::gpui::{
 };
 use uuid::Uuid;
 
-use crate::host::{Host, Macro, MacroStep};
+use crate::host::{Macro, MacroStep};
 use crate::secret::SecretString;
 use crate::settings::{
     DEFAULT_COMMAND_PALETTE_SHORTCUT, DEFAULT_TERMINAL_FONT_FAMILY, DEFAULT_TERMINAL_FONT_SIZE,
@@ -116,6 +116,7 @@ pub struct SettingsView {
     theme_select: Entity<SelectState<SearchableVec<String>>>,
     ui_font_select: Entity<SelectState<SearchableVec<String>>>,
     terminal_font_select: Entity<SelectState<SearchableVec<String>>>,
+    host_select: Entity<SelectState<SearchableVec<String>>>,
     ui_font_size: Entity<InputState>,
     ui_font_weight: Entity<InputState>,
     terminal_font_size: Entity<InputState>,
@@ -187,11 +188,36 @@ impl SettingsView {
             )
             .searchable(true)
         });
+        let host_labels: Vec<String> = vault
+            .hosts()
+            .iter()
+            .map(|host| host.name.clone())
+            .collect();
+        let host_select = cx.new(|cx| {
+            SelectState::new(SearchableVec::new(host_labels), None, window, cx).searchable(true)
+        });
 
         cx.subscribe(&theme_select, |this, _, event, cx| {
             if let SelectEvent::Confirm(Some(label)) = event {
                 if let Some(id) = ThemeId::ALL.iter().find(|id| id.label() == label.as_str()) {
                     this.select_theme(*id, cx);
+                }
+            }
+        })
+        .detach();
+
+        cx.subscribe_in(&host_select, window, |this, _, event, window, cx| {
+            if let SelectEvent::Confirm(Some(label)) = event {
+                if let Some(host) = this
+                    .vault
+                    .hosts()
+                    .iter()
+                    .find(|host| host.name.as_str() == label.as_str())
+                    .cloned()
+                {
+                    if this.selected_host_id != Some(host.id) {
+                        this.select_host(host.id, window, cx);
+                    }
                 }
             }
         })
@@ -248,6 +274,7 @@ impl SettingsView {
             palette_enabled,
             update_state: UpdateUiState::Checking,
             pending_update: None,
+            host_select,
             selected_host_id: None,
             host_terminal_cwd: cx.new(|cx| {
                 InputState::new(window, cx).placeholder("Leave empty for home directory")
@@ -303,6 +330,11 @@ impl SettingsView {
 
     fn select_host(&mut self, host_id: Uuid, window: &mut Window, cx: &mut Context<Self>) {
         self.selected_host_id = Some(host_id);
+        if let Some(index) = self.vault.hosts().iter().position(|host| host.id == host_id) {
+            self.host_select.update(cx, |select, cx| {
+                select.set_selected_index(Some(IndexPath::new(index)), window, cx);
+            });
+        }
         self.macro_drafts.clear();
         if let Some(host) = self.vault.hosts().iter().find(|h| h.id == host_id) {
             self.host_terminal_cwd.update(cx, |input, cx| {
@@ -769,39 +801,6 @@ impl Render for SettingsView {
         };
 
 
-        let hosts: Vec<Host> = self.vault.hosts().to_vec();
-        let host_tabs = hosts.iter().enumerate().map(|(index, host)| {
-            let selected = self.selected_host_id == Some(host.id);
-            let host_id = host.id;
-            let text_color = if selected { foreground } else { muted };
-            let mut tab = h_flex()
-                .id(("settings-host-tab", index))
-                .flex_shrink_0()
-                .items_center()
-                .px(px(12.))
-                .py(px(8.))
-                .relative()
-                .cursor_pointer()
-                .text_sm()
-                .text_color(text_color)
-                .child(host.name.clone())
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.select_host(host_id, window, cx);
-                }));
-            if selected {
-                tab = tab.child(
-                    div()
-                        .absolute()
-                        .left_0()
-                        .right_0()
-                        .bottom_0()
-                        .h(px(2.))
-                        .bg(primary),
-                );
-            }
-            tab
-        });
-
         let macro_blocks = self.macro_drafts.iter().enumerate().map(|(mi, draft)| {
             let expanded = self.expanded_macro == Some(mi);
             let step_count = draft.steps.len();
@@ -1209,15 +1208,11 @@ impl Render for SettingsView {
                                  for the selected host.",
                             ),
                     )
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .items_end()
-                            .gap(px(4.))
-                            .border_b_1()
-                            .border_color(border)
-                            .children(host_tabs),
-                    )
+                    .child(setting_row(
+                        "Host",
+                        Some("Choose the host whose defaults you are editing.".to_string()),
+                        Select::new(&self.host_select).w(px(200.)).into_any_element(),
+                    ))
                     .child(setting_row(
                         "Default terminal path",
                         Some(
@@ -1302,7 +1297,7 @@ impl Render for SettingsView {
                         h_flex()
                             .items_center()
                             .gap(px(8.))
-                            .child(Icon::new(IconName::Settings2))
+                            .child(Icon::new(IconName::Settings))
                             .child(div().text_sm().font_weight(gpui_kit::gpui::FontWeight::SEMIBOLD).child("Settings")),
                     )
                     .child(

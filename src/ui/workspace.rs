@@ -163,10 +163,22 @@ impl WorkspaceView {
             match event {
                 SidebarEvent::Add => this.open_add_dialog(window, cx),
                 SidebarEvent::Settings => this.open_settings(window, cx),
-                SidebarEvent::Edit(host) => this.open_edit_dialog(host.clone(), window, cx),
-                SidebarEvent::Delete(host) => this.confirm_delete_host(host.clone(), window, cx),
-                SidebarEvent::OpenTerminal(host) => this.open_host_terminal(host.clone(), cx),
-                SidebarEvent::OpenSftp(host) => this.open_host_sftp(host.clone(), cx),
+                SidebarEvent::Edit(host) => {
+                    this.settings_panel = None;
+                    this.open_edit_dialog(host.clone(), window, cx)
+                }
+                SidebarEvent::Delete(host) => {
+                    this.settings_panel = None;
+                    this.confirm_delete_host(host.clone(), window, cx)
+                }
+                SidebarEvent::OpenTerminal(host) => {
+                    this.settings_panel = None;
+                    this.open_host_terminal(host.clone(), cx)
+                }
+                SidebarEvent::OpenSftp(host) => {
+                    this.settings_panel = None;
+                    this.open_host_sftp(host.clone(), cx)
+                }
                 SidebarEvent::Reorder(order) => {
                     if let Err(err) = this.vault.reorder_hosts(&order) {
                         this.notify_error(format!("Could not reorder hosts: {err}"), cx);
