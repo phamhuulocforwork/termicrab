@@ -858,9 +858,15 @@ impl WorkspaceView {
         self.sessions.get(&host.id).cloned()
     }
 
+    /// Bytes that move the remote shell into `path` once the PTY is attached.
+    fn cd_command(path: &str) -> Vec<u8> {
+        format!("cd -- '{}'\n", path.replace('\'', "'\\''")).into_bytes()
+    }
+
     pub fn open_host_terminal(&mut self, host: Host, cx: &mut Context<Self>) {
         let sessions = self.sessions.clone();
         let notice = self.notice_tx.clone();
+        let terminal_cwd = host.terminal_cwd.clone();
         if let Some(session) = self.session_for(&host) {
             self.push_terminal_tab(&host, session, cx);
             return;
@@ -891,7 +897,12 @@ impl WorkspaceView {
                 this.reconnect_attempts.remove(&host.id);
                 this.suppress_auto_reconnect.retain(|id| *id != host.id);
                 let view = cx.new(|cx| TerminalView::new(TerminalEngine::new(80, 24), cx));
-                view.update(cx, |view, cx| view.attach_pty(pty, cx));
+                view.update(cx, |view, cx| {
+                    view.attach_pty(pty, cx);
+                    if let Some(dir) = terminal_cwd.as_deref() {
+                        view.write_to_pty(Self::cd_command(dir), cx);
+                    }
+                });
                 this.wire_terminal_tab(view.clone(), cx);
                 this.tabs.push(AppTab {
                     host_id: host.id,
@@ -923,6 +934,7 @@ impl WorkspaceView {
         let handle = session.handle.clone();
         let name = host.name.clone();
         let id = host.id;
+        let terminal_cwd = host.terminal_cwd.clone();
         cx.spawn(async move |this, cx| {
             let pty = match Pty::open(handle.as_ref(), 80, 24).await {
                 Ok(pty) => pty,
@@ -936,7 +948,12 @@ impl WorkspaceView {
             };
             let _ = this.update(cx, |this, cx| {
                 let view = cx.new(|cx| TerminalView::new(TerminalEngine::new(80, 24), cx));
-                view.update(cx, |view, cx| view.attach_pty(pty, cx));
+                view.update(cx, |view, cx| {
+                    view.attach_pty(pty, cx);
+                    if let Some(dir) = terminal_cwd.as_deref() {
+                        view.write_to_pty(Self::cd_command(dir), cx);
+                    }
+                });
                 this.wire_terminal_tab(view.clone(), cx);
                 this.tabs.push(AppTab {
                     host_id: id,
@@ -954,7 +971,8 @@ impl WorkspaceView {
     }
 
     pub fn open_host_sftp(&mut self, host: Host, cx: &mut Context<Self>) {
-        self.open_host_sftp_at(host, ".".to_string(), cx);
+        let path = host.sftp_cwd.clone().unwrap_or_else(|| ".".to_string());
+        self.open_host_sftp_at(host, path, cx);
     }
 
     pub fn reconnect_host(&mut self, host_id: Uuid, cx: &mut Context<Self>) {
@@ -1527,6 +1545,15 @@ mod tests {
             "confirming the dialog must delete the host"
         );
         std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn cd_command_quotes_the_path() {
+        assert_eq!(WorkspaceView::cd_command("/srv/app"), b"cd -- '/srv/app'\n");
+        assert_eq!(
+            WorkspaceView::cd_command("/tmp/it's here"),
+            b"cd -- '/tmp/it'\\''s here'\n"
+        );
     }
 
     #[tokio::test]
