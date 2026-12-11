@@ -1,10 +1,10 @@
 //! Application assets: Zed-style file icons plus gpui-kit's default bundle.
 
 use std::borrow::Cow;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use gpui_kit::assets::AllAssets;
-use gpui_kit::gpui::{AssetSource, Result, SharedString};
+use gpui_kit::gpui::{AssetSource, Image, ImageFormat, Result, SharedString};
 use rust_embed::Embed;
 
 #[derive(Embed)]
@@ -48,4 +48,15 @@ pub fn window_icon() -> Option<Arc<image::RgbaImage>> {
     const BYTES: &[u8] = include_bytes!("../packaging/termicrab-128.png");
     let decoded = image::load_from_memory(BYTES).ok()?.into_rgba8();
     Some(Arc::new(decoded))
+}
+
+/// Brand mark for empty workspace state (rounded PNG from packaging).
+pub fn splash_logo() -> Arc<Image> {
+    static LOGO: OnceLock<Arc<Image>> = OnceLock::new();
+    Arc::clone(LOGO.get_or_init(|| {
+        Arc::new(Image::from_bytes(
+            ImageFormat::Png,
+            include_bytes!("../packaging/termicrab-256.png").to_vec(),
+        ))
+    }))
 }

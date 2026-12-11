@@ -3,7 +3,10 @@
 use std::{collections::HashMap, sync::Arc};
 
 use gpui_kit::gpui::prelude::*;
-use gpui_kit::gpui::{Context, Entity, FocusHandle, InteractiveElement, KeyBinding, Render, Window, div, px};
+use gpui_kit::gpui::{
+    Context, Entity, FocusHandle, InteractiveElement, KeyBinding, ObjectFit, Render, StyledImage,
+    Window, div, img, px,
+};
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants};
 use gpui_kit::component::input::Escape;
 use gpui_kit::component::notification::Notification;
@@ -13,6 +16,7 @@ use tokio::sync::{Mutex, mpsc};
 use uuid::Uuid;
 
 use crate::{
+    assets::splash_logo,
     host::{Host, Macro},
     settings::{Settings, ThemeId},
     ssh::{
@@ -562,8 +566,8 @@ impl WorkspaceView {
             settings.theme = dark;
         } else {
             settings.dark_theme = settings.theme;
-            theme::apply_theme(ThemeId::CatppuccinLatte, cx);
-            settings.theme = ThemeId::CatppuccinLatte;
+            theme::apply_theme(ThemeId::DefaultLight, cx);
+            settings.theme = ThemeId::DefaultLight;
         }
         if let Err(error) = settings.save() {
             self.notify_error(
@@ -1260,6 +1264,12 @@ impl Render for WorkspaceView {
                             .items_center()
                             .justify_center()
                             .gap(px(12.))
+                            .child(
+                                img(splash_logo())
+                                    .w(px(88.))
+                                    .h(px(88.))
+                                    .object_fit(ObjectFit::Contain),
+                            )
                             .child(
                                 div()
                                     .text_xl()

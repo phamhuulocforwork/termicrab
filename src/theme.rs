@@ -26,6 +26,36 @@ struct Spec {
 
 fn spec(id: ThemeId) -> Spec {
     match id {
+        ThemeId::DefaultLight => Spec {
+            dark: false,
+            background: 0xffffff,
+            foreground: 0x24292f,
+            cursor: 0xfa9457,
+            surface: 0xf6f8fa,
+            surface_alt: 0xeaeef2,
+            border: 0xd0d7de,
+            muted_foreground: 0x656d76,
+            accent: 0xfa9457,
+            ansi: [
+                0x24292f, 0xcf222e, 0x116329, 0x4d2d00, 0x0969da, 0x8250df, 0x1b7c83, 0x6e7781,
+                0x656d76, 0xa40e26, 0x1a7f37, 0x633c01, 0x218bff, 0xa475f9, 0x3192aa, 0x8c959f,
+            ],
+        },
+        ThemeId::DefaultDark => Spec {
+            dark: true,
+            background: 0x0d1117,
+            foreground: 0xe6edf3,
+            cursor: 0xfa9457,
+            surface: 0x161b22,
+            surface_alt: 0x21262d,
+            border: 0x30363d,
+            muted_foreground: 0x8b949e,
+            accent: 0xfa9457,
+            ansi: [
+                0x484f58, 0xff7b72, 0x3fb950, 0xd29922, 0x58a6ff, 0xbc8cff, 0x39c5cf, 0xb1bac4,
+                0x6e7681, 0xffa198, 0x56d364, 0xe3b341, 0x79c0ff, 0xd2a8ff, 0x56d4dd, 0xf0f6fc,
+            ],
+        },
         ThemeId::Nord => Spec {
             dark: true,
             background: 0x2e3440,
@@ -299,7 +329,7 @@ pub fn apply_theme(id: ThemeId, cx: &mut App) {
     });
 }
 
-/// Apply the theme stored in `settings.json` (Nord when unset).
+/// Apply the theme stored in `settings.json` (Default Light when unset).
 pub fn apply_saved_theme(cx: &mut App) {
     apply_theme(Settings::load().theme, cx);
 }

@@ -498,7 +498,7 @@ impl SettingsView {
         theme::apply_theme(id, cx);
         let mut settings = Settings::load();
         settings.theme = id;
-        if !id.is_light() {
+        if id.is_dark() {
             settings.dark_theme = id;
         }
         if let Err(error) = settings.save() {
@@ -547,7 +547,7 @@ impl SettingsView {
             .to_string();
         settings.palette_actions_enabled = self.palette_enabled.clone();
         settings.theme = self.selected_theme;
-        if !self.selected_theme.is_light() {
+        if self.selected_theme.is_dark() {
             settings.dark_theme = self.selected_theme;
         }
         settings

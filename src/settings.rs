@@ -16,6 +16,8 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 pub enum ThemeId {
     #[default]
     Nord,
+    DefaultLight,
+    DefaultDark,
     Dracula,
     GruvboxDark,
     SolarizedDark,
@@ -28,7 +30,9 @@ pub enum ThemeId {
 }
 
 impl ThemeId {
-    pub const ALL: [ThemeId; 10] = [
+    pub const ALL: [ThemeId; 12] = [
+        ThemeId::DefaultLight,
+        ThemeId::DefaultDark,
         ThemeId::Nord,
         ThemeId::Dracula,
         ThemeId::GruvboxDark,
@@ -44,6 +48,8 @@ impl ThemeId {
     /// Stable key written to `settings.json`.
     pub fn key(self) -> &'static str {
         match self {
+            ThemeId::DefaultLight => "default_light",
+            ThemeId::DefaultDark => "default_dark",
             ThemeId::Nord => "nord",
             ThemeId::Dracula => "dracula",
             ThemeId::GruvboxDark => "gruvbox_dark",
@@ -60,6 +66,8 @@ impl ThemeId {
     /// Human-readable name, also the registered gpui-kit theme name.
     pub fn label(self) -> &'static str {
         match self {
+            ThemeId::DefaultLight => "Termicrab Light",
+            ThemeId::DefaultDark => "Termicrab Dark",
             ThemeId::Nord => "Nord",
             ThemeId::Dracula => "Dracula",
             ThemeId::GruvboxDark => "Gruvbox Dark",
@@ -75,16 +83,26 @@ impl ThemeId {
 
     /// Parse a stored key; unknown keys fall back to the default theme.
     pub fn from_key(key: &str) -> Self {
-        Self::ALL
-            .into_iter()
-            .find(|id| id.key() == key)
-            .unwrap_or_default()
+        match key {
+            "github_light" | "light" => Self::DefaultLight,
+            "github_dark" | "dark" => Self::DefaultDark,
+            _ => Self::ALL
+                .into_iter()
+                .find(|id| id.key() == key)
+                .unwrap_or_default(),
+        }
     }
 
-    /// Whether this is the app light theme (all other built-ins are dark).
+    /// Light theme applied by the header Sun/Moon toggle.
     pub fn is_light(self) -> bool {
-        matches!(self, Self::CatppuccinLatte)
+        matches!(self, Self::DefaultLight)
     }
+
+    /// Dark UI palette (excludes light appearance themes in the picker).
+    pub fn is_dark(self) -> bool {
+        !matches!(self, Self::CatppuccinLatte | Self::DefaultLight)
+    }
+
 }
 
 impl Serialize for ThemeId {
@@ -147,11 +165,21 @@ pub const DEFAULT_UI_FONT_FAMILY: &str = "";
 pub const DEFAULT_TERMINAL_FONT_FAMILY: &str = "FiraCode Nerd Font Mono";
 pub const DEFAULT_COMMAND_PALETTE_SHORTCUT: &str = "ctrl-k";
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+fn default_theme() -> ThemeId {
+    ThemeId::DefaultLight
+}
+
+fn default_dark_theme() -> ThemeId {
+    ThemeId::DefaultDark
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Settings {
+    #[serde(default = "default_theme")]
     pub theme: ThemeId,
     /// Dark theme restored by the header light/dark toggle.
+    #[serde(default = "default_dark_theme")]
     pub dark_theme: ThemeId,
     pub ui_font_size: f32,
     pub ui_font_weight: FontWeightSetting,
@@ -162,6 +190,23 @@ pub struct Settings {
     pub command_palette_shortcut: String,
     /// When a palette action id is missing, it is treated as enabled.
     pub palette_actions_enabled: HashMap<String, bool>,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            theme: default_theme(),
+            dark_theme: default_dark_theme(),
+            ui_font_size: DEFAULT_UI_FONT_SIZE,
+            ui_font_weight: FontWeightSetting::default(),
+            ui_font_family: String::new(),
+            terminal_font_size: DEFAULT_TERMINAL_FONT_SIZE,
+            terminal_font_weight: FontWeightSetting::default(),
+            terminal_font_family: DEFAULT_TERMINAL_FONT_FAMILY.to_string(),
+            command_palette_shortcut: DEFAULT_COMMAND_PALETTE_SHORTCUT.to_string(),
+            palette_actions_enabled: HashMap::new(),
+        }
+    }
 }
 
 impl Settings {
@@ -221,7 +266,7 @@ impl Settings {
     }
 
     /// Read settings from disk. A missing or unreadable file is not an error:
-    /// the defaults (Nord theme) apply on first run.
+    /// the defaults (Default Light / Default Dark) apply on first run.
     pub fn load() -> Self {
         Self::path()
             .map(Self::load_from)
@@ -265,8 +310,8 @@ mod tests {
     fn settings_round_trip() {
         let path = temp_path("round-trip");
         let mut settings = Settings {
-            theme: ThemeId::CatppuccinLatte,
-            dark_theme: ThemeId::Nord,
+            theme: ThemeId::DefaultLight,
+            dark_theme: ThemeId::DefaultDark,
             ..Default::default()
         };
         settings.ui_font_size = 15.0;
@@ -300,28 +345,40 @@ mod tests {
     }
 
     #[test]
-    fn missing_or_corrupt_file_falls_back_to_nord() {
+    fn missing_or_corrupt_file_falls_back_to_defaults() {
         let missing = temp_path("missing");
         let _ = fs::remove_file(&missing);
-        assert_eq!(Settings::load_from(&missing).theme, ThemeId::Nord);
+        let settings = Settings::load_from(&missing);
+        assert_eq!(settings.theme, ThemeId::DefaultLight);
+        assert_eq!(settings.dark_theme, ThemeId::DefaultDark);
 
         let corrupt = temp_path("corrupt");
         fs::write(&corrupt, "{not json").expect("write corrupt settings");
-        assert_eq!(Settings::load_from(&corrupt).theme, ThemeId::Nord);
+        let settings = Settings::load_from(&corrupt);
+        assert_eq!(settings.theme, ThemeId::DefaultLight);
         let _ = fs::remove_file(corrupt);
     }
 
     #[test]
-    fn old_or_missing_theme_field_reads_as_nord() {
-        for json in [
-            r#"{"theme":"dark"}"#,
-            r#"{"theme":"light"}"#,
-            r#"{"theme":"no_such_theme"}"#,
-            r#"{"theme":42}"#,
-            r#"{}"#,
-        ] {
+    fn legacy_and_invalid_theme_keys() {
+        let cases = [
+            (r#"{"theme":"dark"}"#, ThemeId::DefaultDark),
+            (r#"{"theme":"light"}"#, ThemeId::DefaultLight),
+            (r#"{"theme":"github_light"}"#, ThemeId::DefaultLight),
+            (r#"{"theme":"github_dark"}"#, ThemeId::DefaultDark),
+            (r#"{"theme":"no_such_theme"}"#, ThemeId::Nord),
+            (r#"{"theme":42}"#, ThemeId::Nord),
+        ];
+        for (json, expected) in cases {
             let settings: Settings = serde_json::from_str(json).expect(json);
-            assert_eq!(settings.theme, ThemeId::Nord, "{json}");
+            assert_eq!(settings.theme, expected, "{json}");
         }
+    }
+
+    #[test]
+    fn empty_settings_use_default_pair() {
+        let settings: Settings = serde_json::from_str(r#"{}"#).unwrap();
+        assert_eq!(settings.theme, ThemeId::DefaultLight);
+        assert_eq!(settings.dark_theme, ThemeId::DefaultDark);
     }
 }
