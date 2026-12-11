@@ -5,6 +5,7 @@ use std::{collections::HashMap, sync::Arc};
 use gpui_kit::gpui::prelude::*;
 use gpui_kit::gpui::{Context, Entity, FocusHandle, InteractiveElement, KeyBinding, Render, Window, div, px};
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants};
+use gpui_kit::component::input::Escape;
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::{ActiveTheme, IconName, h_flex, v_flex};
@@ -407,6 +408,7 @@ impl WorkspaceView {
             KeyBinding::new("ctrl-pageup", PrevTab, None),
             KeyBinding::new(palette_shortcut, OpenCommandPalette, None),
             KeyBinding::new("ctrl-,", OpenSettings, None),
+            KeyBinding::new("escape", Escape, Some("Settings")),
         ]);
     }
 
@@ -1634,6 +1636,33 @@ mod tests {
         assert!(
             scroll.size.height > px(200.),
             "settings scroll area collapsed instead of filling the page: {scroll:?}"
+        );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn escape_closes_settings() {
+        let _guard = tokio::runtime::Handle::current().enter();
+        let mut cx = TestAppContext::single();
+        cx.update(gpui_kit::component::init);
+        let dir = std::env::temp_dir().join(format!("termicrab-settings-esc-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let vault = Vault::create_at(dir.join("vault.bin"), "pw").unwrap();
+        let (view, cx) = open_workspace(&mut cx, vault);
+
+        view.update_in(cx, |this, window, cx| this.open_settings(window, cx));
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds("#settings-view").is_some(),
+            "settings must be open before Escape"
+        );
+
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+
+        assert!(
+            cx.debug_bounds("#settings-view").is_none(),
+            "Escape must close settings"
         );
         std::fs::remove_dir_all(dir).ok();
     }

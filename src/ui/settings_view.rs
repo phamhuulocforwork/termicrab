@@ -1092,16 +1092,18 @@ impl Render for SettingsView {
                     .child(setting_row(
                         "Font size",
                         None,
-                        NumberInput::new(&self.ui_font_size)
+                        div()
                             .w(px(140.))
+                            .child(NumberInput::new(&self.ui_font_size))
                             .into_any_element(),
                     ))
                     .child(Separator::horizontal())
                     .child(setting_row(
                         "Font weight",
                         Some(ui_weight_hint),
-                        NumberInput::new(&self.ui_font_weight)
+                        div()
                             .w(px(140.))
+                            .child(NumberInput::new(&self.ui_font_weight))
                             .into_any_element(),
                     ))
                     .child(
@@ -1133,16 +1135,18 @@ impl Render for SettingsView {
                     .child(setting_row(
                         "Font size",
                         None,
-                        NumberInput::new(&self.terminal_font_size)
+                        div()
                             .w(px(140.))
+                            .child(NumberInput::new(&self.terminal_font_size))
                             .into_any_element(),
                     ))
                     .child(Separator::horizontal())
                     .child(setting_row(
                         "Font weight",
                         Some(term_weight_hint),
-                        NumberInput::new(&self.terminal_font_weight)
+                        div()
                             .w(px(140.))
+                            .child(NumberInput::new(&self.terminal_font_weight))
                             .into_any_element(),
                     )),
             )
