@@ -221,12 +221,14 @@ pub struct SftpView {
     drag_local: Arc<Mutex<Option<PathBuf>>>,
     drag_cancel: Option<CancellationToken>,
     pane_focus: gpui_kit::gpui::FocusHandle,
+    pub(crate) read_only: bool,
 }
 
 impl SftpView {
     pub fn new(
         client: SftpClient,
         start_path: String,
+        read_only: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -283,6 +285,7 @@ impl SftpView {
             drag_local: Arc::new(Mutex::new(None)),
             drag_cancel: None,
             pane_focus,
+            read_only,
         };
         this.load(start_path, window, cx);
         this
@@ -499,7 +502,13 @@ impl SftpView {
             self.notify_error("Can't open this file as a tab", cx);
             return;
         }
-        let body = popup_body_for(entry.clone(), self.client.clone(), window, cx);
+        let body = popup_body_for(
+            entry.clone(),
+            self.client.clone(),
+            self.read_only,
+            window,
+            cx,
+        );
         let PopupBody::Text(editor) = body else {
             self.notify_error("Can't open this file as a tab", cx);
             return;
@@ -666,17 +675,33 @@ impl SftpView {
     /// Files open in a floating window, so the browser keeps its place and the
     /// tree stays visible and usable behind the preview.
     fn preview(&mut self, entry: &FileMeta, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(popup) = self.popup.clone() {
-            let entry = entry.clone();
-            let client = self.client.clone();
-            popup.update(cx, |popup, cx| popup.show(entry, client, window, cx));
-            return;
-        }
-        let owner = cx.entity();
-        let client = self.client.clone();
+        // The click that opens a file is already an update of this view. Building
+        // the popup here flushes effects while the view is leased, and the next
+        // frame's `popup.update` re-enters it. Both panic with "cannot read
+        // SftpView while it is already being updated".
         let entry = entry.clone();
-        self.popup = Some(cx.new(move |cx| FilePopup::new(owner, client, entry, window, cx)));
-        cx.notify();
+        let client = self.client.clone();
+        let read_only = self.read_only;
+        let content_bounds = self.content_bounds.clone();
+        cx.defer_in(window, move |this, window, cx| {
+            if let Some(popup) = this.popup.clone() {
+                popup.update(cx, |popup, cx| popup.show(entry, client, window, cx));
+                return;
+            }
+            let owner = cx.entity();
+            this.popup = Some(cx.new(move |cx| {
+                FilePopup::new(
+                    owner,
+                    read_only,
+                    content_bounds,
+                    client,
+                    entry,
+                    window,
+                    cx,
+                )
+            }));
+            cx.notify();
+        });
     }
 
     /// Called by the preview window's close button.
@@ -765,6 +790,10 @@ impl SftpView {
     }
 
     fn upload(&mut self, cx: &mut Context<Self>) {
+        if self.read_only {
+            self.notify_error("This host is read-only.", cx);
+            return;
+        }
         let client = self.client.clone();
         let dir = self.target_dir();
         cx.spawn(async move |this, cx| {
@@ -796,6 +825,10 @@ impl SftpView {
     }
 
     fn mutate(&mut self, op: FileOp, cx: &mut Context<Self>) {
+        if self.read_only {
+            self.notify_error("This host is read-only.", cx);
+            return;
+        }
         let client = self.client.clone();
         cx.spawn(async move |this, cx| {
             let result = tokio::spawn(async move { op.run(&client).await }).await;
@@ -1337,9 +1370,7 @@ impl Render for SftpView {
         // browser underneath stays clickable.
         // Hand the current pane bounds to the popup before it renders, so a
         // maximized popup tracks window resizes without any extra plumbing.
-        let bounds = self.content_bounds.get();
         let popup = self.popup.clone().map(|popup| {
-            popup.update(cx, |popup, _| popup.set_content_bounds(bounds));
             let origin = popup.read(cx).origin();
             deferred(anchored().position(origin).child(popup)).with_priority(1)
         });

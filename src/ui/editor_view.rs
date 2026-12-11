@@ -299,6 +299,7 @@ pub struct EditorView {
     caret: Option<CaretSelection>,
     preferred_column: usize,
     pointer: EditorPointerState,
+    read_only: bool,
 }
 
 impl EditorView {
@@ -306,6 +307,7 @@ impl EditorView {
         client: SftpClient,
         path: String,
         highlighter: Arc<dyn LineHighlighter>,
+        read_only: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -359,6 +361,7 @@ impl EditorView {
             caret: None,
             preferred_column: 0,
             pointer: EditorPointerState::default(),
+            read_only,
         };
         this.load(path, cx);
         this.start_tail(cx);
@@ -722,6 +725,9 @@ impl EditorView {
     }
 
     fn handle_caret_key(&mut self, stroke: &Keystroke, cx: &mut Context<Self>) -> bool {
+        if self.read_only {
+            return false;
+        }
         let extend = stroke.modifiers.shift;
         let mac = cx.platform_info().is_mac();
         let control = stroke.modifiers.control;
@@ -970,7 +976,7 @@ impl Render for EditorView {
                     .on_click(cx.listener(|this, _, _, cx| this.download(cx))),
             );
 
-        let list = gpui_kit::gpui::uniform_list("editor-lines", line_count, move |visible, _window, _cx| {
+        let mut list = gpui_kit::gpui::uniform_list("editor-lines", line_count, move |visible, _window, _cx| {
             visible
                 .map(|ix| {
                     let reveal_match = current_hit
@@ -1001,11 +1007,17 @@ impl Render for EditorView {
         .track_scroll(&scroll)
         .with_horizontal_sizing_behavior(
             gpui_kit::gpui::ListHorizontalSizingBehavior::Unconstrained,
-        )
-        .with_width_from_item(Some(
-            self.document.index.longest_line.min(MAX_WIDTH_ITEM),
-        ))
-        .on_scroll(cx.listener(|this, event: &ScrollEvent, window, cx| {
+        );
+        if line_count > 0 {
+            let width_item = self
+                .document
+                .index
+                .longest_line
+                .min(line_count - 1)
+                .min(MAX_WIDTH_ITEM);
+            list = list.with_width_from_item(Some(width_item));
+        }
+        let list = list.on_scroll(cx.listener(|this, event: &ScrollEvent, window, cx| {
             let lines = match event.delta {
                 ScrollDelta::Lines(lines) => lines.y,
                 ScrollDelta::Pixels(pixels) => {

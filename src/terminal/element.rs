@@ -8,7 +8,6 @@ use alacritty_terminal::{
     term::{Term, cell::Flags},
     vte::ansi::{CursorShape, NamedColor},
 };
-use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::gpui::{
     App, Bounds, Element, Entity, FocusHandle, GlobalElementId, Hsla, InspectorElementId,
     LayoutId, Pixels, SharedString, ShapedLine, StrikethroughStyle, Style, TextRun, UnderlineStyle,
@@ -16,13 +15,11 @@ use gpui_kit::gpui::{
 };
 
 use super::{EventProxy, palette};
+use crate::settings::Settings;
 
-/// Terminal font. Must be monospace: the grid assumes every cell is the same
-/// width, and a proportional font drifts the cursor away from typed text.
-pub const TERMINAL_FONT_FAMILY: &str = "FiraCode Nerd Font Mono";
-
-/// Terminal cell font size, in logical pixels.
-pub const TERMINAL_FONT_SIZE: f32 = 13.0;
+fn terminal_settings() -> Settings {
+    Settings::load()
+}
 
 /// Map an alacritty grid point to a screen row, accounting for scrollback.
 ///
@@ -35,9 +32,10 @@ pub(crate) fn screen_row(point: Point, display_offset: usize) -> usize {
 /// Shape `text` with the terminal font so the grid and the painted glyphs
 /// measure the same face.
 fn shape_terminal_sample(window: &Window, text: &str) -> ShapedLine {
+    let settings = terminal_settings();
     let run = TextRun {
         len: text.len(),
-        font: font(TERMINAL_FONT_FAMILY),
+        font: font(settings.terminal_font_family()),
         color: Hsla::default(),
         background_color: None,
         underline: None,
@@ -45,7 +43,7 @@ fn shape_terminal_sample(window: &Window, text: &str) -> ShapedLine {
     };
     window.text_system().shape_line(
         SharedString::from(text.to_string()),
-        px(TERMINAL_FONT_SIZE),
+        px(settings.terminal_font_size_px()),
         &[run],
         None,
     )
@@ -65,10 +63,12 @@ pub fn cell_size(window: &mut Window, _cx: &mut App) -> (Pixels, Pixels) {
     let narrow = shape_terminal_sample(window, "iiiiiiiiii");
     if (narrow.width - wide.width).abs() > px(0.5) {
         WARNED.call_once(|| {
+            let settings = terminal_settings();
+            let family = settings.terminal_font_family();
             log::warn!(
-                "terminal font {TERMINAL_FONT_FAMILY:?} is not monospace; \
+                "terminal font {family:?} is not monospace; \
                  the cursor and grid may drift. Install the font or change \
-                 TERMINAL_FONT_FAMILY."
+                 the terminal font in Settings."
             );
         });
     }
@@ -208,20 +208,12 @@ impl<V: 'static + gpui_kit::gpui::EntityInputHandler> Element for TerminalElemen
         let cols = ((f32::from(bounds.size.width) / cell_w).max(1.0)) as usize;
         let rows = ((f32::from(bounds.size.height) / line_h).max(1.0)) as usize;
 
-        // Follow the app theme for the colours programs leave at their
-        // defaults; the ANSI palette itself stays as configured.
-        let (dark, theme_bg, theme_fg) = {
-            let theme = cx.theme();
-            (theme.is_dark(), theme.background, theme.foreground)
-        };
-        let default_bg = if dark {
-            palette::resolve(
-                alacritty_terminal::vte::ansi::Color::Named(NamedColor::Background),
-                content.colors,
-            )
-        } else {
-            theme_bg.into()
-        };
+        // Default colours come from the active theme's terminal palette
+        // (see `palette::set_terminal_theme`).
+        let default_bg = palette::resolve(
+            alacritty_terminal::vte::ansi::Color::Named(NamedColor::Background),
+            content.colors,
+        );
         let selection_color = palette::resolve(alacritty_terminal::vte::ansi::Color::Named(NamedColor::Blue), content.colors);
         let cursor_color = palette::resolve(alacritty_terminal::vte::ansi::Color::Named(NamedColor::Cursor), content.colors);
 
@@ -244,26 +236,8 @@ impl<V: 'static + gpui_kit::gpui::EntityInputHandler> Element for TerminalElemen
                 continue;
             }
             let (mut fg, mut bg) = (
-                if !dark
-                    && matches!(
-                        indexed.cell.fg,
-                        alacritty_terminal::vte::ansi::Color::Named(NamedColor::Foreground)
-                    )
-                {
-                    theme_fg.into()
-                } else {
-                    palette::resolve(indexed.cell.fg, content.colors)
-                },
-                if !dark
-                    && matches!(
-                        indexed.cell.bg,
-                        alacritty_terminal::vte::ansi::Color::Named(NamedColor::Background)
-                    )
-                {
-                    theme_bg.into()
-                } else {
-                    palette::resolve(indexed.cell.bg, content.colors)
-                },
+                palette::resolve(indexed.cell.fg, content.colors),
+                palette::resolve(indexed.cell.bg, content.colors),
             );
             if flags.contains(Flags::INVERSE) {
                 std::mem::swap(&mut fg, &mut bg);
@@ -369,8 +343,9 @@ impl<V: 'static + gpui_kit::gpui::EntityInputHandler> Element for TerminalElemen
 
         // Glyphs, grouped into runs with identical style. Each run is painted
         // at its own column so styled spans and spaces keep their position.
-        let terminal_font = font(TERMINAL_FONT_FAMILY);
-        let font_size = px(TERMINAL_FONT_SIZE);
+        let settings = terminal_settings();
+        let terminal_font = font(settings.terminal_font_family());
+        let font_size = px(settings.terminal_font_size_px());
         for (row, grid_row) in grid.iter().enumerate() {
             for run in glyph_runs(grid_row) {
                 // Nothing to draw for runs made only of blanks; their

@@ -237,7 +237,7 @@ async fn sftp_view_paints_the_login_directory() -> Result<()> {
             ..Default::default()
         };
         gpui_kit::open_window(options, cx, move |window, cx| {
-            cx.new(|cx| SftpView::new(client, ".".to_string(), window, cx))
+            cx.new(|cx| SftpView::new(client, ".".to_string(), false, window, cx))
         })
         .expect("open test window")
     });
@@ -304,7 +304,7 @@ async fn sftp_tree_aligns_columns_nests_directories_and_previews_files() -> Resu
             ..Default::default()
         };
         gpui_kit::open_window(options, cx, move |window, cx| {
-            cx.new(|cx| SftpView::new(client, ".".to_string(), window, cx))
+            cx.new(|cx| SftpView::new(client, ".".to_string(), false, window, cx))
         })
         .expect("open test window")
     });

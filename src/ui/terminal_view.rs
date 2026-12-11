@@ -9,16 +9,16 @@ use alacritty_terminal::index::Side;
 use alacritty_terminal::{event::Event, term::TermMode};
 use gpui_kit::component::ActiveTheme;
 use gpui_kit::gpui::{
-    AppContext, Bounds, ClipboardItem, Context, DragMoveEvent, EntityInputHandler, FocusHandle,
-    InteractiveElement, KeyDownEvent, MouseButton, MouseDownEvent, ParentElement, Pixels, Point,
-    Render, ScrollDelta, ScrollEvent, StatefulInteractiveElement, Styled, UTF16Selection, Window,
-    div, px,
+    AppContext, Bounds, ClipboardItem, Context, DragMoveEvent, EntityInputHandler, EventEmitter,
+    FocusHandle, InteractiveElement, KeyDownEvent, MouseButton, MouseDownEvent, ParentElement,
+    Pixels, Point, Render, ScrollDelta, ScrollEvent, StatefulInteractiveElement, Styled,
+    UTF16Selection, Window, div, px,
 };
 use crate::{
     ssh::Pty,
     terminal::{
         TerminalEngine,
-        element::{TERMINAL_FONT_FAMILY, TERMINAL_FONT_SIZE, TerminalElement, cell_size},
+        element::{TerminalElement, cell_size},
         keys,
     },
 };
@@ -27,6 +27,13 @@ use crate::{
 const BLINK_PERIOD_MS: u128 = 530;
 
 gpui_kit::gpui::actions!(terminal, [TerminalTab, TerminalTabPrev, TerminalCtrlW]);
+
+pub enum TerminalEvent {
+    /// The remote shell closed the PTY channel (e.g. the user typed `exit`).
+    PtyClosed,
+}
+
+impl EventEmitter<TerminalEvent> for TerminalView {}
 
 /// Whether the cursor is in its visible half at `elapsed` since the last
 /// input. Starts visible so a newly opened terminal shows the cursor.
@@ -117,6 +124,16 @@ impl TerminalView {
         self.title.clone()
     }
 
+    /// Send raw bytes to the remote shell (used by macros; not logged).
+    pub fn write_to_pty(&self, bytes: Vec<u8>, cx: &mut Context<Self>) {
+        self.send(bytes, cx);
+    }
+
+    /// Whether the visible terminal screen contains `needle`.
+    pub fn screen_contains(&self, needle: &str) -> bool {
+        self.engine.visible_text().contains(needle)
+    }
+
     fn send(&self, bytes: Vec<u8>, cx: &mut Context<Self>) {
         if let Some(pty) = self.pty.clone() {
             cx.spawn(async move |_this, _cx| {
@@ -203,6 +220,9 @@ impl TerminalView {
                     break;
                 }
                 let Some(chunk) = pty.recv().await else {
+                    let _ = this.update(cx, |_view, cx| {
+                        cx.emit(TerminalEvent::PtyClosed);
+                    });
                     break;
                 };
                 let updated = this.update(cx, |this, cx| {
@@ -310,6 +330,7 @@ impl Render for TerminalView {
         let accent = cx.theme().accent;
         let mouse_mode = self.engine.mode().intersects(TermMode::MOUSE_MODE);
         let grid_origin = self.grid_origin.clone();
+        let terminal_settings = crate::settings::Settings::load();
         let terminal = div()
             // The terminal occupies this element, not the whole window. Derive the
             // grid size from the painted child's bounds so the PTY matches what the
@@ -334,8 +355,9 @@ impl Render for TerminalView {
             })
             .id("terminal-view")
             .size_full()
-            .font_family(TERMINAL_FONT_FAMILY)
-            .text_size(px(TERMINAL_FONT_SIZE))
+            .font_family(terminal_settings.terminal_font_family())
+            .font_weight(terminal_settings.terminal_font_weight.to_gpui())
+            .text_size(px(terminal_settings.terminal_font_size_px()))
             .p(px(12.))
             .cursor_text()
             .border_1()

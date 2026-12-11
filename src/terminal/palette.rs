@@ -1,15 +1,47 @@
 use alacritty_terminal::term::color::Colors;
 use alacritty_terminal::vte::ansi::{Color as VteColor, NamedColor, Rgb};
 use gpui_kit::gpui::{rgb, Rgba};
+use std::sync::RwLock;
 
-/// Traditional ANSI-16 palette (xterm defaults).
+/// Terminal colours of the active app theme: default foreground/background,
+/// cursor and the ANSI-16 table, as `0xRRGGBB`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TerminalTheme {
+    pub foreground: u32,
+    pub background: u32,
+    pub cursor: u32,
+    pub ansi: [u32; 16],
+}
+
+/// Tango, used until a theme is applied.
+const TANGO: TerminalTheme = TerminalTheme {
+    foreground: 0xd3d7cf,
+    background: 0x2e3436,
+    cursor: 0xd3d7cf,
+    ansi: [
+        0x2e3436, 0xcc0000, 0x4e9a06, 0xc4a000, 0x3465a4, 0x75507b, 0x06989a, 0xd3d7cf,
+        0x555753, 0xef2929, 0x8ae234, 0xfce94f, 0x729fcf, 0xad7fa8, 0x34e2e2, 0xeeeeec,
+    ],
+};
+
+/// Updated by `crate::theme` whenever a theme is applied.
+static CURRENT_TERMINAL_THEME: RwLock<TerminalTheme> = RwLock::new(TANGO);
+
+pub fn set_terminal_theme(theme: TerminalTheme) {
+    *CURRENT_TERMINAL_THEME
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = theme;
+}
+
+pub fn terminal_theme() -> TerminalTheme {
+    *CURRENT_TERMINAL_THEME
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// ANSI-16 palette of the active theme.
 pub fn ansi16() -> [Rgba; 16] {
-    [
-        rgb(0x2e3436), rgb(0xcc0000), rgb(0x4e9a06), rgb(0xc4a000),
-        rgb(0x3465a4), rgb(0x75507b), rgb(0x06989a), rgb(0xd3d7cf),
-        rgb(0x555753), rgb(0xef2929), rgb(0x8ae234), rgb(0xfce94f),
-        rgb(0x729fcf), rgb(0xad7fa8), rgb(0x34e2e2), rgb(0xeeeeec),
-    ]
+    terminal_theme().ansi.map(rgb)
 }
 
 /// xterm 6x6x6 colour cube plus the grey ramp for indices 232..255.
@@ -35,20 +67,29 @@ fn from_vte(rgb_value: Rgb) -> Rgba {
 }
 
 fn named_default(color: NamedColor) -> Rgba {
+    let theme = terminal_theme();
+    let ansi = ansi16();
     match color {
-        NamedColor::Foreground => rgb(0xd3d7cf),
-        NamedColor::Background => rgb(0x2e3436),
-        NamedColor::Cursor => rgb(0xd3d7cf),
-        NamedColor::DimForeground => rgb(0x888a85),
-        NamedColor::BrightForeground => rgb(0xeeeeec),
-        NamedColor::Black | NamedColor::BrightBlack | NamedColor::DimBlack => ansi16()[0],
-        NamedColor::Red | NamedColor::BrightRed | NamedColor::DimRed => ansi16()[1],
-        NamedColor::Green | NamedColor::BrightGreen | NamedColor::DimGreen => ansi16()[2],
-        NamedColor::Yellow | NamedColor::BrightYellow | NamedColor::DimYellow => ansi16()[3],
-        NamedColor::Blue | NamedColor::BrightBlue | NamedColor::DimBlue => ansi16()[4],
-        NamedColor::Magenta | NamedColor::BrightMagenta | NamedColor::DimMagenta => ansi16()[5],
-        NamedColor::Cyan | NamedColor::BrightCyan | NamedColor::DimCyan => ansi16()[6],
-        NamedColor::White | NamedColor::BrightWhite | NamedColor::DimWhite => ansi16()[7],
+        NamedColor::Foreground | NamedColor::BrightForeground => rgb(theme.foreground),
+        NamedColor::Background => rgb(theme.background),
+        NamedColor::Cursor => rgb(theme.cursor),
+        NamedColor::DimForeground => ansi[8],
+        NamedColor::Black | NamedColor::DimBlack => ansi[0],
+        NamedColor::Red | NamedColor::DimRed => ansi[1],
+        NamedColor::Green | NamedColor::DimGreen => ansi[2],
+        NamedColor::Yellow | NamedColor::DimYellow => ansi[3],
+        NamedColor::Blue | NamedColor::DimBlue => ansi[4],
+        NamedColor::Magenta | NamedColor::DimMagenta => ansi[5],
+        NamedColor::Cyan | NamedColor::DimCyan => ansi[6],
+        NamedColor::White | NamedColor::DimWhite => ansi[7],
+        NamedColor::BrightBlack => ansi[8],
+        NamedColor::BrightRed => ansi[9],
+        NamedColor::BrightGreen => ansi[10],
+        NamedColor::BrightYellow => ansi[11],
+        NamedColor::BrightBlue => ansi[12],
+        NamedColor::BrightMagenta => ansi[13],
+        NamedColor::BrightCyan => ansi[14],
+        NamedColor::BrightWhite => ansi[15],
     }
 }
 

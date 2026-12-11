@@ -4,6 +4,8 @@
 //! Text files get the read-only `EditorView` (highlight, search, tail); anything
 //! else gets a "cannot preview" note with a download button.
 
+use std::cell::Cell;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui_kit::component::button::{Button, ButtonVariants};
@@ -55,6 +57,7 @@ pub enum PopupBody {
 
 pub struct FilePopup {
     owner: Entity<SftpView>,
+    read_only: bool,
     entry: FileMeta,
     body: PopupBody,
     /// Top-left corner in window coordinates.
@@ -65,8 +68,9 @@ pub struct FilePopup {
     /// Pointer position and size when a resize drag started.
     resize: Option<(Point<Pixels>, Size<Pixels>)>,
     /// Pane the popup fills while maximized, in window coordinates. The owner
-    /// refreshes this every frame, so a resized window is followed for free.
-    content_bounds: Option<Bounds<Pixels>>,
+    /// writes this cell every frame; the popup only reads it, so maximize
+    /// tracks the pane without updating either entity during render.
+    content_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     maximized: bool,
     /// Geometry to come back to when the popup is restored.
     restore: Option<(Point<Pixels>, Size<Pixels>)>,
@@ -75,12 +79,14 @@ pub struct FilePopup {
 impl FilePopup {
     pub fn new(
         owner: Entity<SftpView>,
+        read_only: bool,
+        content_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
         client: SftpClient,
         entry: FileMeta,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let body = popup_body_for(entry.clone(), client, window, cx);
+        let body = popup_body_for(entry.clone(), client, read_only, window, cx);
         let viewport = window.viewport_size();
         let size = clamp_size(
             Size::new(px(DEFAULT_SIZE.0), px(DEFAULT_SIZE.1)),
@@ -96,13 +102,14 @@ impl FilePopup {
         );
         Self {
             owner,
+            read_only,
             entry,
             body,
             origin,
             size,
             drag: None,
             resize: None,
-            content_bounds: None,
+            content_bounds,
             maximized: false,
             restore: None,
         }
@@ -116,7 +123,7 @@ impl FilePopup {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.body = popup_body_for(entry.clone(), client, window, cx);
+        self.body = popup_body_for(entry.clone(), client, self.read_only, window, cx);
         self.entry = entry;
         cx.notify();
     }
@@ -126,16 +133,15 @@ impl FilePopup {
         self.placement().0
     }
 
-    /// The pane the popup may fill while maximized. Called every frame, so it
-    /// never notifies: the popup is rendered right after its owner.
-    pub fn set_content_bounds(&mut self, bounds: Option<Bounds<Pixels>>) {
-        self.content_bounds = bounds;
-    }
-
     /// Popup geometry for this frame: maximized fills the content pane,
     /// otherwise the stored floating rectangle.
     fn placement(&self) -> (Point<Pixels>, Size<Pixels>) {
-        placement_of(self.maximized, self.content_bounds, self.origin, self.size)
+        placement_of(
+            self.maximized,
+            self.content_bounds.get(),
+            self.origin,
+            self.size,
+        )
     }
 
     pub fn toggle_maximize(&mut self, cx: &mut Context<Self>) {
@@ -265,6 +271,7 @@ impl FilePopup {
 pub(crate) fn popup_body_for<C: 'static>(
     entry: FileMeta,
     client: SftpClient,
+    read_only: bool,
     window: &mut Window,
     cx: &mut Context<C>,
 ) -> PopupBody {
@@ -274,6 +281,7 @@ pub(crate) fn popup_body_for<C: 'static>(
                 client,
                 entry.path.clone(),
                 Arc::new(LogHighlighter::new()),
+                read_only,
                 window,
                 cx,
             )

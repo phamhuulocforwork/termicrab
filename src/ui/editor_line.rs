@@ -210,11 +210,41 @@ impl Element for EditorLineText {
         cx: &mut App,
     ) -> Self::PrepaintState {
         styled.prepaint(global_id, inspector_id, bounds, &mut (), window, cx);
-        let layout = styled.layout().clone();
-        let layout_press = layout.clone();
-        let layout_drag = layout.clone();
+        // Hitboxes belong in prepaint. Mouse listeners are paint-only;
+        // registering them here panics with "this method can only be called
+        // during paint" the first time a preview row is drawn.
+        window.insert_hitbox(bounds, HitboxBehavior::Normal)
+    }
 
-        let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
+    fn paint(
+        &mut self,
+        global_id: Option<&GlobalElementId>,
+        inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        styled: &mut Self::RequestLayoutState,
+        hitbox: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        styled.paint(
+            global_id,
+            inspector_id,
+            bounds,
+            &mut (),
+            &mut (),
+            window,
+            cx,
+        );
+        let layout = styled.layout().clone();
+        if let Some(range) = self.selection.clone() {
+            paint_selection(&layout, range, self.selection_color, window);
+        }
+        if let Some(offset) = self.caret_at {
+            paint_caret(&layout, offset, self.caret_color, window);
+        }
+
+        let layout_press = layout.clone();
+        let layout_drag = layout;
         let line_ix = self.line_ix;
         let on_press = self.on_press.clone();
         let on_drag = self.on_drag.clone();
@@ -222,6 +252,7 @@ impl Element for EditorLineText {
         let dragging_down = self.pointer.dragging.clone();
         let dragging_move = self.pointer.dragging.clone();
         let dragging_up = self.pointer.dragging.clone();
+        let hitbox = hitbox.clone();
 
         window.on_mouse_event({
             let hitbox = hitbox.clone();
@@ -266,35 +297,5 @@ impl Element for EditorLineText {
                 window.refresh();
             }
         });
-
-        hitbox
-    }
-
-    fn paint(
-        &mut self,
-        global_id: Option<&GlobalElementId>,
-        inspector_id: Option<&InspectorElementId>,
-        bounds: Bounds<Pixels>,
-        styled: &mut Self::RequestLayoutState,
-        _: &mut Self::PrepaintState,
-        window: &mut Window,
-        cx: &mut App,
-    ) {
-        styled.paint(
-            global_id,
-            inspector_id,
-            bounds,
-            &mut (),
-            &mut (),
-            window,
-            cx,
-        );
-        let layout = styled.layout();
-        if let Some(range) = self.selection.clone() {
-            paint_selection(layout, range, self.selection_color, window);
-        }
-        if let Some(offset) = self.caret_at {
-            paint_caret(layout, offset, self.caret_color, window);
-        }
     }
 }

@@ -1,8 +1,8 @@
 use termicrab::assets::TermicrabAssets;
-use termicrab::settings::Settings;
+use termicrab::singleton::{self, Instance};
+use termicrab::theme;
 use termicrab::ui;
 
-use gpui_kit::component::Theme;
 use gpui_kit::gpui::*;
 use ui::root::RootView;
 
@@ -13,6 +13,13 @@ fn main() {
         env_logger::init();
     }
 
+    // A second launch asks the running instance to focus and exits.
+    let focus_requests = match singleton::acquire() {
+        Instance::Secondary => return,
+        Instance::Primary(rx) => Some(rx),
+        Instance::Unavailable => None,
+    };
+
     // russh and the file dialogs need a Tokio reactor. GPUI polls its own
     // tasks on the main thread, so SSH work is `tokio::spawn`ed from those
     // tasks. Entering the runtime here makes `tokio::spawn` available.
@@ -21,7 +28,6 @@ fn main() {
         .build()
         .expect("failed to start tokio");
     let _guard = runtime.enter();
-    let settings = Settings::load();
 
     gpui_kit::application()
         .with_assets(TermicrabAssets)
@@ -29,12 +35,10 @@ fn main() {
             // gpui-kit must be initialised before anything else touches a
             // window: it installs the component globals and the Root view.
             gpui_kit::init(cx);
-            // gpui-component follows the system appearance by default; apply
-            // the saved choice explicitly so the first frame is already dark.
-            Theme::change(settings.theme, None, cx);
+            theme::apply_saved_theme(cx);
 
             let bounds = WindowBounds::centered(None, size(px(1100.), px(700.)), cx);
-            gpui_kit::open_window(
+            let (window, _root) = gpui_kit::open_window(
                 WindowOptions {
                     app_id: Some("termicrab".to_string()),
                     window_bounds: Some(bounds),
@@ -49,5 +53,18 @@ fn main() {
                 |window, cx| cx.new(|cx| RootView::new(window, cx)),
             )
             .expect("failed to open window");
+
+            if let Some(mut focus_requests) = focus_requests {
+                cx.spawn(async move |cx| {
+                    while focus_requests.recv().await.is_some() {
+                        let _ = cx.update(|cx| {
+                            cx.activate(true);
+                            let _ = window.update(cx, |_, window, _| window.activate_window());
+                        });
+                    }
+                })
+                .detach();
+            }
         });
+    singleton::release();
 }

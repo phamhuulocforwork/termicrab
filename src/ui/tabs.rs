@@ -1,11 +1,12 @@
 //! Tab strip and tab payloads.
 
 use gpui_kit::gpui::prelude::*;
-use gpui_kit::gpui::{Context, Entity, Render, Window, div};
+use gpui_kit::gpui::{
+    Context, Entity, Render, StatefulInteractiveElement, Window, div, px, rgb,
+};
 use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::component::{ActiveTheme, Icon, IconName};
+use gpui_kit::component::{ActiveTheme, Icon, IconName, h_flex};
 use uuid::Uuid;
 
 use super::editor_view::EditorView;
@@ -22,6 +23,8 @@ pub enum TabKind {
 pub struct AppTab {
     pub host_id: Uuid,
     pub title: String,
+    /// First host tag badge color (`0xRRGGBB`), if any.
+    pub accent_rgb: Option<u32>,
     pub kind: TabKind,
 }
 
@@ -77,12 +80,26 @@ impl TabStrip {
 
 impl Render for TabStrip {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let count = self.tabs.len();
+        let active_ix = self.active;
+        let border = cx.theme().border;
+        let muted = cx.theme().muted_foreground;
+        let foreground = cx.theme().foreground;
+
         let tabs = self.tabs.iter().enumerate().map(|(i, tab)| {
             let icon = match &tab.kind {
                 TabKind::Terminal(_) => IconName::SquareTerminal,
                 TabKind::Sftp(_) => IconName::Folder,
                 TabKind::File(_) => IconName::FileText,
+            };
+            let is_active = active_ix == Some(i);
+            let underline = tab
+                .accent_rgb
+                .map(rgb)
+                .unwrap_or_else(|| cx.theme().primary.into());
+            let title = if tab.title.is_empty() {
+                "…".to_string()
+            } else {
+                tab.title.clone()
             };
             let close = div()
                 .opacity(0.)
@@ -99,24 +116,27 @@ impl Render for TabStrip {
                             cx.emit(TabsEvent::Close(i));
                         })),
                 );
-            let strip = cx.entity();
             let drop_index = i;
-            let mut tab_widget = Tab::new()
-                .label(if tab.title.is_empty() {
-                    "…".to_string()
-                } else {
-                    tab.title.clone()
-                })
-                .prefix(Icon::new(icon))
-                .suffix(close)
-                .group("app-tab");
-            if let TabKind::Sftp(view) = &tab.kind {
-                let view = view.clone();
-                tab_widget = tab_widget.tooltip(move |window, cx| {
-                    Tooltip::new(view.read(cx).current_path()).build(window, cx)
-                });
-            }
-            tab_widget
+            let mut tab_row = h_flex()
+                .id(("app-tab", i))
+                .group("app-tab")
+                .flex_shrink_0()
+                .items_center()
+                .gap(px(6.))
+                .px(px(12.))
+                .py(px(8.))
+                .relative()
+                .cursor_pointer()
+                .text_sm()
+                .text_color(if is_active { foreground } else { muted })
+                .child(Icon::new(icon))
+                .child(
+                    div()
+                        .max_w(px(180.))
+                        .truncate()
+                        .child(title),
+                )
+                .child(close)
                 .on_drag(TabDrag { from: drop_index }, |_, _, _, cx| {
                     cx.new(|_| TabDragGhost)
                 })
@@ -130,13 +150,40 @@ impl Render for TabStrip {
                         });
                     }
                 }))
-                .on_click(move |_, _, cx| {
-                    strip.update(cx, |_this, cx| cx.emit(TabsEvent::Select(i)));
-                })
+                .on_click(cx.listener(move |_, _, _, cx| {
+                    cx.emit(TabsEvent::Select(i));
+                }));
+
+            if let TabKind::Sftp(view) = &tab.kind {
+                let view = view.clone();
+                tab_row = tab_row.tooltip(move |window, cx| {
+                    Tooltip::new(view.read(cx).current_path()).build(window, cx)
+                });
+            }
+
+            if is_active {
+                tab_row = tab_row.child(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .right_0()
+                        .bottom_0()
+                        .h(px(2.))
+                        .bg(underline),
+                );
+            }
+
+            tab_row
         });
-        TabBar::new("app-tabs")
-            .underline()
-            .selected_index(self.active.unwrap_or(0).min(count.saturating_sub(1)))
+
+        h_flex()
+            .id("app-tabs")
+            .w_full()
+            .items_end()
+            .gap(px(4.))
+            .overflow_x_scroll()
+            .border_b_1()
+            .border_color(border)
             .children(tabs)
     }
 }

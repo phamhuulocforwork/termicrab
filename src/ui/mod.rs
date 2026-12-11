@@ -1,4 +1,6 @@
+pub mod command_palette;
 pub mod editor_actions;
+pub mod macro_runner;
 pub mod editor_caret;
 pub mod editor_line;
 pub mod editor_view;
@@ -9,6 +11,7 @@ pub mod file_popup;
 pub mod host_dialog;
 pub mod host_list;
 pub mod root;
+pub mod settings_view;
 pub mod sftp_view;
 pub mod sidebar;
 pub mod tabs;
@@ -54,7 +57,9 @@ mod tests {
             IconName::FileVideoCamera,
             IconName::Folder,
             IconName::FolderOpen,
+            IconName::GripVertical,
             IconName::Moon,
+            IconName::Palette,
             IconName::Plus,
             IconName::Replace,
             IconName::Search,

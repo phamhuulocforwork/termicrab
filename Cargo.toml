@@ -2,6 +2,7 @@
 name = "termicrab"
 version = "0.1.0"
 edition = "2021"
+repository = "https://github.com/phamhuulocforwork/termicrab"
 
 [dependencies]
 # UI -- gpui-kit bundles GPUI, gpui-base and gpui-component (Button, Input,
@@ -19,7 +20,7 @@ aho-corasick = "1"
 log = "0.4"
 
 # Async runtime -- needed by gpui's cx.spawn() and by russh.
-tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "time", "fs", "macros"] }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "time", "fs", "macros", "sync"] }
 tokio-util = "0.7"
 
 # Native open/save dialogs for SFTP upload and download. xdg-portal keeps the
@@ -56,6 +57,9 @@ env_logger = "0.11.12"
 zeroize = { version = "1", features = ["serde"] }
 rust-embed = "8"
 image = { version = "0.25", default-features = false, features = ["png"] }
+
+# Self-update: GitHub releases API + asset download (no OpenSSL).
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
 
 
 [dev-dependencies]

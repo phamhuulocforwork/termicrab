@@ -121,6 +121,19 @@ impl TerminalEngine {
     pub fn selected_text(&self) -> Option<String> {
         self.term.lock().selection_to_string()
     }
+
+    /// Visible grid cells as plain text (for macro prompt detection).
+    pub fn visible_text(&self) -> String {
+        let term = self.term.lock();
+        let mut out = String::new();
+        for indexed in term.grid().display_iter() {
+            if indexed.point.column.0 == 0 && !out.is_empty() {
+                out.push('\n');
+            }
+            out.push(indexed.cell.c);
+        }
+        out
+    }
 }
 
 /// Convert a viewport cell into the buffer point alacritty stores selections in.

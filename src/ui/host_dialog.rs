@@ -1,13 +1,14 @@
 //! Add/edit host dialog.
 
 use gpui_kit::gpui::prelude::*;
-use gpui_kit::gpui::{Context, Entity, EventEmitter, FocusHandle, Window, div, px};
+use gpui_kit::gpui::{Context, Entity, EventEmitter, FocusHandle, Window, div, px, rgb};
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{ActiveTheme, Icon, IconName, h_flex, v_flex};
 use uuid::Uuid;
 
-use crate::host::{AuthMethod, Host};
+use crate::host::{AuthMethod, Host, HostTag, TagColor};
 use crate::secret::SecretString;
 
 pub fn validate(name: &str, address: &str, port: u16, username: &str) -> Result<(), String> {
@@ -47,12 +48,36 @@ pub fn resolve_passphrase(entered: &str, original: Option<&SecretString>) -> Opt
     }
 }
 
+/// Parse the comma-separated tag field. The first tag takes `first_color`;
+/// other tags keep the color they already had (matched by name) or default.
+pub fn parse_tags(raw: &str, first_color: TagColor, existing: &[HostTag]) -> Vec<HostTag> {
+    raw.split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .enumerate()
+        .map(|(i, name)| {
+            let color = if i == 0 {
+                first_color
+            } else {
+                existing
+                    .iter()
+                    .find(|t| t.name == name)
+                    .map(|t| t.color)
+                    .unwrap_or_default()
+            };
+            HostTag::new(name, color)
+        })
+        .collect()
+}
+
 #[derive(Clone, Copy, Debug)]
 pub enum HostDialogMode {
     Add,
     Edit(Uuid),
 }
 
+// `Host` grew with macros/cwds; boxing would change the event API consumed by workspace.rs.
+#[allow(clippy::large_enum_variant)]
 pub enum HostDialogEvent {
     Save(Host),
     Cancel,
@@ -70,6 +95,11 @@ pub struct HostDialog {
     key_path: Entity<InputState>,
     key_passphrase: Entity<InputState>,
     tags: Entity<InputState>,
+    first_tag_color: TagColor,
+    read_only: bool,
+    /// Host being edited; fields without a form control (cwds, macros, tag
+    /// colors) are carried over on save.
+    original: Option<Host>,
     error: Option<String>,
     original_passphrase: Option<SecretString>,
     _focus: FocusHandle,
@@ -87,6 +117,9 @@ impl HostDialog {
             key_path: cx.new(|cx| InputState::new(window, cx).placeholder("~/.ssh/id_ed25519")),
             key_passphrase: cx.new(|cx| InputState::new(window, cx).placeholder("Key passphrase (optional)").masked(true)),
             tags: cx.new(|cx| InputState::new(window, cx).placeholder("prod, web")),
+            first_tag_color: TagColor::default(),
+            read_only: false,
+            original: None,
             error: None,
             original_passphrase: None,
             _focus: cx.focus_handle(),
@@ -115,7 +148,12 @@ impl HostDialog {
         self.password.update(cx, |i, cx| i.set_value(pass, window, cx));
         self.key_path.update(cx, |i, cx| i.set_value(key_path, window, cx));
         self.key_passphrase.update(cx, |i, cx| i.set_value(String::new(), window, cx));
-        self.tags.update(cx, |i, cx| i.set_value(host.tags.join(", "), window, cx));
+        let tags = host.tags.iter().map(|t| t.name.as_str()).collect::<Vec<_>>().join(", ");
+        self.tags.update(cx, |i, cx| i.set_value(tags, window, cx));
+        self.first_tag_color = host.tags.first().map(|t| t.color).unwrap_or_default();
+        self.read_only = host.read_only;
+        self.original = Some(host.clone());
+        cx.notify();
     }
 
     /// Surface a failure that happened outside the dialog (for example the
@@ -156,27 +194,21 @@ impl HostDialog {
                 passphrase: resolve_passphrase(&pass, self.original_passphrase.as_ref()),
             }
         };
-        let tags = self
-            .tags
-            .read(cx)
-            .value()
-            .split(',')
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .collect();
+        let existing = self.original.as_ref().map(|h| h.tags.as_slice()).unwrap_or(&[]);
+        let tags = parse_tags(&self.tags.read(cx).value(), self.first_tag_color, existing);
         let id = match self.mode {
             HostDialogMode::Add => Uuid::new_v4(),
             HostDialogMode::Edit(id) => id,
         };
-        let host = Host {
-            id,
-            name,
-            address,
-            port,
-            username,
-            auth,
-            tags,
-        };
+        let mut host = Host::new(name, address, port, username, auth);
+        host.id = id;
+        host.tags = tags;
+        host.read_only = self.read_only;
+        if let Some(original) = &self.original {
+            host.terminal_cwd = original.terminal_cwd.clone();
+            host.sftp_cwd = original.sftp_cwd.clone();
+            host.macros = original.macros.clone();
+        }
         cx.emit(HostDialogEvent::Save(host));
         cx.notify();
         let _ = window;
@@ -188,6 +220,26 @@ impl gpui_kit::gpui::Render for HostDialog {
         let error = self.error.clone().unwrap_or_default();
         let muted = cx.theme().muted_foreground;
         let danger = cx.theme().danger;
+        let selected_border = cx.theme().foreground;
+        let first_tag_color = self.first_tag_color;
+        let swatches = TagColor::ALL.into_iter().map(|color| {
+            div()
+                .id(("tag-color", color as usize))
+                .size(px(16.))
+                .rounded_full()
+                .cursor_pointer()
+                .bg(rgb(color.rgb()))
+                .border_2()
+                .border_color(if color == first_tag_color {
+                    selected_border
+                } else {
+                    gpui_kit::gpui::transparent_black()
+                })
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.first_tag_color = color;
+                    cx.notify();
+                }))
+        });
         let field = |label: &'static str, input: &Entity<InputState>| {
             v_flex()
                 .gap(px(4.))
@@ -210,6 +262,21 @@ impl gpui_kit::gpui::Render for HostDialog {
             .child(field("Key path", &self.key_path))
             .child(field("Key passphrase", &self.key_passphrase))
             .child(field("Tags (comma-separated)", &self.tags))
+            .child(
+                v_flex()
+                    .gap(px(4.))
+                    .child(div().text_sm().text_color(muted).child("First tag color"))
+                    .child(h_flex().gap(px(6.)).children(swatches)),
+            )
+            .child(
+                Switch::new("host-read-only")
+                    .label("Read-only")
+                    .checked(self.read_only)
+                    .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                        this.read_only = *checked;
+                        cx.notify();
+                    })),
+            )
             .child(if error.is_empty() {
                 div().into_any()
             } else {
@@ -252,7 +319,8 @@ impl gpui_kit::gpui::Render for HostDialog {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_port, resolve_passphrase, validate};
+    use super::{parse_port, parse_tags, resolve_passphrase, validate};
+    use crate::host::{HostTag, TagColor};
     use crate::secret::SecretString;
 
     #[test]
@@ -348,6 +416,20 @@ mod tests {
         assert!(
             cx.debug_bounds("#dialog-error").is_none(),
             "a successful save must clear the previous error"
+        );
+    }
+
+    #[test]
+    fn parse_tags_colors_first_and_preserves_others() {
+        let existing = [HostTag::new("web", TagColor::Blue)];
+        let tags = parse_tags(" prod, web ,, new", TagColor::Red, &existing);
+        assert_eq!(
+            tags,
+            vec![
+                HostTag::new("prod", TagColor::Red),
+                HostTag::new("web", TagColor::Blue),
+                HostTag::new("new", TagColor::Gray),
+            ]
         );
     }
 

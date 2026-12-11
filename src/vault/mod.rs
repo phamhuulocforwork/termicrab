@@ -132,6 +132,31 @@ impl Vault {
         self.data.hosts.retain(|h| h.id != id);
         self.save()
     }
+
+    /// Persist a new sidebar order. `ordered_ids` must list every host exactly
+    /// once, in the desired order.
+    pub fn reorder_hosts(&mut self, ordered_ids: &[Uuid]) -> Result<()> {
+        if ordered_ids.len() != self.data.hosts.len() {
+            return Err(anyhow!(
+                "reorder expected {} ids, got {}",
+                self.data.hosts.len(),
+                ordered_ids.len()
+            ));
+        }
+        let mut reordered = Vec::with_capacity(ordered_ids.len());
+        for id in ordered_ids {
+            let host = self
+                .data
+                .hosts
+                .iter()
+                .find(|h| h.id == *id)
+                .cloned()
+                .ok_or_else(|| anyhow!("host {id} not found"))?;
+            reordered.push(host);
+        }
+        self.data.hosts = reordered;
+        self.save()
+    }
 }
 
 #[cfg(test)]
@@ -226,6 +251,22 @@ mod tests {
             }
             AuthMethod::Password(_) => panic!("expected private key auth"),
         }
+    }
+
+    #[test]
+    fn reorder_hosts_persists() {
+        let tmp = TempVault::new();
+        let mut vault = Vault::create_at(tmp.path(), "correct horse").unwrap();
+        vault.add_host(sample_host("first")).unwrap();
+        vault.add_host(sample_host("second")).unwrap();
+        vault.add_host(sample_host("third")).unwrap();
+        let order: Vec<_> = vault.hosts().iter().map(|h| h.id).collect();
+        let mut reversed = order.clone();
+        reversed.reverse();
+        vault.reorder_hosts(&reversed).unwrap();
+        let opened = Vault::unlock_at(tmp.path(), "correct horse").unwrap();
+        let names: Vec<_> = opened.hosts().iter().map(|h| h.name.as_str()).collect();
+        assert_eq!(names, vec!["third", "second", "first"]);
     }
 
     #[test]
