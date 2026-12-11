@@ -725,6 +725,8 @@ impl Render for SettingsView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let muted = cx.theme().muted_foreground;
         let danger = cx.theme().danger;
+        let card_background = cx.theme().background;
+        let card_radius = cx.theme().radius_lg;
         let version = env!("CARGO_PKG_VERSION");
         let update_label = match &self.update_state {
             UpdateUiState::Checking => "Checking for updates…".to_string(),
@@ -1013,207 +1015,227 @@ impl Render for SettingsView {
                 }))
         });
 
+        let card = || {
+            v_flex()
+                .gap(px(12.))
+                .p(px(16.))
+                .bg(card_background)
+                .border_1()
+                .border_color(border)
+                .rounded(card_radius)
+        };
+
         let scroll_page = v_flex()
-            .gap(px(24.))
+            .gap(px(16.))
             .pb(px(24.))
             .child(
-                div()
-                    .id("settings-section-version")
-                    .anchor_scroll(Some(version_anchor.clone()))
-                    .child(section_title("Version", muted)),
-            )
-            .child(Separator::horizontal())
-            .child(
-                h_flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(12.))
-                    .child(div().text_sm().child(format!("Termicrab {version}")))
+                card()
+                    .child(
+                        div()
+                            .id("settings-section-version")
+                            .anchor_scroll(Some(version_anchor.clone()))
+                            .child(section_title("Version", muted)),
+                    )
                     .child(
                         h_flex()
-                            .gap(px(8.))
                             .items_center()
-                            .child(div().text_xs().text_color(muted).child(update_label))
-                            .child(
-                                Button::new("settings-update")
-                                    .label("Update")
-                                    .primary()
-                                    .compact()
-                                    .disabled(!update_btn_enabled)
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.install_update(cx);
-                                    })),
-                            ),
-                    ),
-            )
-            .child(
-                div()
-                    .id("settings-section-appearance")
-                    .anchor_scroll(Some(appearance_anchor.clone()))
-                    .child(section_title("Appearance", muted)),
-            )
-            .child(Separator::horizontal())
-            .child(
-                v_flex()
-                    .gap(px(6.))
-                    .child(div().text_xs().text_color(muted).child("Color theme"))
-                    .child(Select::new(&self.theme_select).w_full()),
-            )
-            .child(Separator::horizontal())
-            .child(section_title("Application UI", muted))
-            .child(
-                h_flex()
-                    .gap(px(12.))
-                    .child(
-                        div().flex_1().child(number_field(
-                            "Font size",
-                            &self.ui_font_size,
-                            None,
-                        )),
-                    )
-                    .child(
-                        div().flex_1().child(
-                            v_flex()
-                                .gap(px(4.))
-                                .child(div().text_xs().text_color(muted).child("Font family"))
-                                .child(Select::new(&self.ui_font_select).w_full()),
-                        ),
-                    ),
-            )
-            .child(number_field(
-                "Font weight",
-                &self.ui_font_weight,
-                Some(ui_weight_hint),
-            ))
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(muted)
-                    .child(
-                        "Read-only mode is configured per host in the host dialog \
-                         (Edit host → Read-only).",
-                    ),
-            )
-            .child(
-                div()
-                    .id("settings-section-terminal")
-                    .anchor_scroll(Some(terminal_anchor.clone()))
-                    .child(section_title("Terminal", muted)),
-            )
-            .child(Separator::horizontal())
-            .child(
-                h_flex()
-                    .gap(px(12.))
-                    .child(
-                        div().flex_1().child(number_field(
-                            "Font size",
-                            &self.terminal_font_size,
-                            None,
-                        )),
-                    )
-                    .child(
-                        div().flex_1().child(
-                            v_flex()
-                                .gap(px(4.))
-                                .child(div().text_xs().text_color(muted).child("Font family"))
-                                .child(Select::new(&self.terminal_font_select).w_full()),
-                        ),
-                    ),
-            )
-            .child(number_field(
-                "Font weight",
-                &self.terminal_font_weight,
-                Some(term_weight_hint),
-            ))
-            .child(
-                div()
-                    .id("settings-section-palette")
-                    .anchor_scroll(Some(palette_anchor.clone()))
-                    .child(section_title("Command palette", muted)),
-            )
-            .child(Separator::horizontal())
-            .child(field(
-                "Open shortcut (e.g. ctrl-k)",
-                &self.palette_shortcut,
-            ))
-            .child(Separator::horizontal())
-            .child(
-                v_flex()
-                    .gap(px(6.))
-                    .child(div().text_xs().text_color(muted).child("Enabled actions"))
-                    .children(palette_toggles),
-            )
-            .child(
-                div()
-                    .id("settings-section-host")
-                    .anchor_scroll(Some(host_anchor.clone()))
-                    .child(section_title("Host defaults", muted)),
-            )
-            .child(Separator::horizontal())
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(muted)
-                    .child(
-                        "Terminal and SFTP start paths plus macros are stored in the vault \
-                         for the selected host.",
-                    ),
-            )
-            .child(
-                h_flex()
-                    .w_full()
-                    .items_end()
-                    .gap(px(4.))
-                    .border_b_1()
-                    .border_color(border)
-                    .children(host_tabs),
-            )
-            .child(field("Default terminal path", &self.host_terminal_cwd))
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(muted)
-                    .child(
-                        "Leave empty to open in the home directory. When set, Termicrab will \
-                         cd there after connecting and remove the command from shell history.",
-                    ),
-            )
-            .child(field("Default SFTP path", &self.host_sftp_cwd))
-            .child(Separator::horizontal())
-            .child(
-                v_flex()
-                    .gap(px(8.))
-                    .child(
-                        h_flex()
                             .justify_between()
-                            .items_center()
-                            .child(div().text_xs().text_color(muted).child("Macros"))
+                            .gap(px(12.))
+                            .child(div().text_sm().child(format!("Termicrab {version}")))
                             .child(
-                                Button::new("add-macro")
-                                    .label("Add macro")
-                                    .icon(IconName::Plus)
-                                    .compact()
-                                    .ghost()
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.add_macro(window, cx);
-                                    })),
+                                h_flex()
+                                    .gap(px(8.))
+                                    .items_center()
+                                    .child(div().text_xs().text_color(muted).child(update_label))
+                                    .child(
+                                        Button::new("settings-update")
+                                            .label("Update")
+                                            .primary()
+                                            .compact()
+                                            .disabled(!update_btn_enabled)
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.install_update(cx);
+                                            })),
+                                    ),
                             ),
-                    )
-                    .children(macro_blocks),
+                    ),
             )
             .child(
-                Button::new("save-host-settings")
-                    .label("Save host settings")
-                    .cursor_pointer()
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        match this.save_host_settings(window, cx) {
-                            Ok(()) => this.error = None,
-                            Err(message) => this.error = Some(message),
-                        }
-                        cx.notify();
-                    })),
+                card()
+                    .child(
+                        div()
+                            .id("settings-section-appearance")
+                            .anchor_scroll(Some(appearance_anchor.clone()))
+                            .child(section_title("Appearance", muted)),
+                    )
+                    .child(
+                        v_flex()
+                            .gap(px(6.))
+                            .child(div().text_xs().text_color(muted).child("Color theme"))
+                            .child(Select::new(&self.theme_select).w_full()),
+                    )
+                    .child(Separator::horizontal())
+                    .child(section_title("Application UI", muted))
+                    .child(
+                        h_flex()
+                            .gap(px(12.))
+                            .child(
+                                div().flex_1().child(number_field(
+                                    "Font size",
+                                    &self.ui_font_size,
+                                    None,
+                                )),
+                            )
+                            .child(
+                                div().flex_1().child(
+                                    v_flex()
+                                        .gap(px(4.))
+                                        .child(div().text_xs().text_color(muted).child("Font family"))
+                                        .child(Select::new(&self.ui_font_select).w_full()),
+                                ),
+                            ),
+                    )
+                    .child(number_field(
+                        "Font weight",
+                        &self.ui_font_weight,
+                        Some(ui_weight_hint),
+                    ))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(muted)
+                            .child(
+                                "Read-only mode is configured per host in the host dialog \
+                                 (Edit host → Read-only).",
+                            ),
+                    ),
+            )
+            .child(
+                card()
+                    .child(
+                        div()
+                            .id("settings-section-terminal")
+                            .anchor_scroll(Some(terminal_anchor.clone()))
+                            .child(section_title("Terminal", muted)),
+                    )
+                    .child(
+                        h_flex()
+                            .gap(px(12.))
+                            .child(
+                                div().flex_1().child(number_field(
+                                    "Font size",
+                                    &self.terminal_font_size,
+                                    None,
+                                )),
+                            )
+                            .child(
+                                div().flex_1().child(
+                                    v_flex()
+                                        .gap(px(4.))
+                                        .child(div().text_xs().text_color(muted).child("Font family"))
+                                        .child(Select::new(&self.terminal_font_select).w_full()),
+                                ),
+                            ),
+                    )
+                    .child(number_field(
+                        "Font weight",
+                        &self.terminal_font_weight,
+                        Some(term_weight_hint),
+                    )),
+            )
+            .child(
+                card()
+                    .child(
+                        div()
+                            .id("settings-section-palette")
+                            .anchor_scroll(Some(palette_anchor.clone()))
+                            .child(section_title("Command palette", muted)),
+                    )
+                    .child(field(
+                        "Open shortcut (e.g. ctrl-k)",
+                        &self.palette_shortcut,
+                    ))
+                    .child(Separator::horizontal())
+                    .child(
+                        v_flex()
+                            .gap(px(6.))
+                            .child(div().text_xs().text_color(muted).child("Enabled actions"))
+                            .children(palette_toggles),
+                    ),
+            )
+            .child(
+                card()
+                    .child(
+                        div()
+                            .id("settings-section-host")
+                            .anchor_scroll(Some(host_anchor.clone()))
+                            .child(section_title("Host defaults", muted)),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(muted)
+                            .child(
+                                "Terminal and SFTP start paths plus macros are stored in the vault \
+                                 for the selected host.",
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .items_end()
+                            .gap(px(4.))
+                            .border_b_1()
+                            .border_color(border)
+                            .children(host_tabs),
+                    )
+                    .child(field("Default terminal path", &self.host_terminal_cwd))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(muted)
+                            .child(
+                                "Leave empty to open in the home directory. When set, Termicrab will \
+                                 cd there after connecting and remove the command from shell history.",
+                            ),
+                    )
+                    .child(field("Default SFTP path", &self.host_sftp_cwd))
+                    .child(Separator::horizontal())
+                    .child(
+                        v_flex()
+                            .gap(px(8.))
+                            .child(
+                                h_flex()
+                                    .justify_between()
+                                    .items_center()
+                                    .child(div().text_xs().text_color(muted).child("Macros"))
+                                    .child(
+                                        Button::new("add-macro")
+                                            .label("Add macro")
+                                            .icon(IconName::Plus)
+                                            .compact()
+                                            .ghost()
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.add_macro(window, cx);
+                                            })),
+                                    ),
+                            )
+                            .children(macro_blocks),
+                    )
+                    .child(
+                        Button::new("save-host-settings")
+                            .label("Save host settings")
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                match this.save_host_settings(window, cx) {
+                                    Ok(()) => this.error = None,
+                                    Err(message) => this.error = Some(message),
+                                }
+                                cx.notify();
+                            })),
+                    ),
             );
 
         v_flex()
