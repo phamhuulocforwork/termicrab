@@ -99,7 +99,7 @@ impl HostTag {
 }
 
 /// One step of a host macro.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum MacroStep {
     TypeCommand {
         command: String,
@@ -112,10 +112,53 @@ pub enum MacroStep {
     },
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// Where a macro can be used. `Global` covers every host, including hosts
+/// created later; `Hosts` lists the hosts it was explicitly applied to.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MacroScope {
+    #[default]
+    Global,
+    Hosts(Vec<Uuid>),
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Macro {
+    /// Stable identity; palette entries and host links refer to this, not to
+    /// the (non-unique) macro name.
+    #[serde(default)]
+    pub id: Uuid,
     pub name: String,
+    #[serde(default)]
+    pub description: String,
     pub steps: Vec<MacroStep>,
+    #[serde(default)]
+    pub scope: MacroScope,
+}
+
+impl Macro {
+    pub fn new(name: impl Into<String>, steps: Vec<MacroStep>) -> Self {
+        Self {
+            id: Uuid::new_v4(),
+            name: name.into(),
+            description: String::new(),
+            steps,
+            scope: MacroScope::Global,
+        }
+    }
+
+    pub fn applies_to(&self, host_id: Uuid) -> bool {
+        match &self.scope {
+            MacroScope::Global => true,
+            MacroScope::Hosts(hosts) => hosts.contains(&host_id),
+        }
+    }
+
+    /// Same name and same executable content. Used by the vault migration to
+    /// merge duplicates without ever rewriting commands or secrets.
+    pub fn same_definition(&self, other: &Self) -> bool {
+        self.name == other.name && self.steps == other.steps
+    }
 }
 
 /// Legacy vaults stored tags as plain strings; accept either form per element.
@@ -156,8 +199,25 @@ pub struct Host {
     pub terminal_cwd: Option<String>,
     #[serde(default)]
     pub sftp_cwd: Option<String>,
-    #[serde(default)]
+    /// Show the terminal action for this host.
+    #[serde(default = "terminal_enabled_by_default")]
+    pub terminal_enabled: bool,
+    /// Show the SFTP action for this host.
+    #[serde(default = "sftp_enabled_by_default")]
+    pub sftp_enabled: bool,
+    /// Legacy per-host macros. The vault migration moves these into the
+    /// single macro list and clears this field; it is kept only so older
+    /// vaults still deserialize.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub macros: Vec<Macro>,
+}
+
+fn terminal_enabled_by_default() -> bool {
+    true
+}
+
+fn sftp_enabled_by_default() -> bool {
+    true
 }
 
 impl Host {
@@ -179,6 +239,8 @@ impl Host {
             read_only: true,
             terminal_cwd: None,
             sftp_cwd: None,
+            terminal_enabled: false,
+            sftp_enabled: true,
             macros: Vec::new(),
         }
     }
@@ -207,7 +269,24 @@ mod tests {
         );
         assert!(!host.read_only);
         assert!(host.terminal_cwd.is_none() && host.sftp_cwd.is_none());
+        assert!(host.terminal_enabled);
+        assert!(host.sftp_enabled);
         assert!(host.macros.is_empty());
+    }
+
+    #[test]
+    fn missing_terminal_enabled_deserializes_true() {
+        let host: Host = serde_json::from_str(&host_json("[]")).unwrap();
+        assert!(host.terminal_enabled);
+    }
+
+    #[test]
+    fn explicit_terminal_disabled_deserializes_false() {
+        let mut host: Host = serde_json::from_str(&host_json("[]")).unwrap();
+        host.terminal_enabled = false;
+        let json = serde_json::to_string(&host).unwrap();
+        let back: Host = serde_json::from_str(&json).unwrap();
+        assert!(!back.terminal_enabled);
     }
 
     #[test]
@@ -220,6 +299,8 @@ mod tests {
             AuthMethod::Password(SecretString::new("p")),
         );
         assert!(host.read_only);
+        assert!(!host.terminal_enabled);
+        assert!(host.sftp_enabled);
     }
 
     #[test]
@@ -237,19 +318,16 @@ mod tests {
             prompt: "Password:".into(),
             secret: SecretString::new("hunter2"),
         };
-        let m = Macro {
-            name: "sudo".into(),
-            steps: vec![step],
-        };
+        let m = Macro::new("sudo", vec![step]);
         assert!(!format!("{m:?}").contains("hunter2"));
     }
 
     #[test]
     fn macros_round_trip() {
         let mut host: Host = serde_json::from_str(&host_json("[]")).unwrap();
-        host.macros.push(Macro {
-            name: "m".into(),
-            steps: vec![
+        host.macros.push(Macro::new(
+            "m",
+            vec![
                 MacroStep::TypeCommand {
                     command: "sudo -i".into(),
                 },
@@ -258,7 +336,7 @@ mod tests {
                     secret: SecretString::new("s3"),
                 },
             ],
-        });
+        ));
         let back: Host = serde_json::from_str(&serde_json::to_string(&host).unwrap()).unwrap();
         assert_eq!(back.macros.len(), 1);
         match &back.macros[0].steps[1] {

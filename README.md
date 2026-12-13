@@ -91,7 +91,10 @@ on Linux).
 ### Shortcuts
 - `Ctrl+Shift+C` / `Ctrl+Shift+V`: copy / paste in the terminal.
 - `Ctrl+,`: open settings.
-- Command palette: configurable shortcut (see Settings).
+- Command palette: configurable shortcut (see Settings). Type `>` to list
+  commands; `Run macro` shows the macros that apply to the active host.
+- Macros are managed in Settings and stored in the vault. Each macro applies
+  either globally (every host, including new ones) or to selected hosts.
 - Double-click a file in SFTP to open it in the viewer.
 
 ## Development

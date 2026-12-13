@@ -207,7 +207,8 @@ impl HostDialog {
         if let Some(original) = &self.original {
             host.terminal_cwd = original.terminal_cwd.clone();
             host.sftp_cwd = original.sftp_cwd.clone();
-            host.macros = original.macros.clone();
+            host.terminal_enabled = original.terminal_enabled;
+            host.sftp_enabled = original.sftp_enabled;
         }
         cx.emit(HostDialogEvent::Save(host));
         cx.notify();

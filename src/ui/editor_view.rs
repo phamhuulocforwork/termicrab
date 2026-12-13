@@ -725,9 +725,8 @@ impl EditorView {
     }
 
     fn handle_caret_key(&mut self, stroke: &Keystroke, cx: &mut Context<Self>) -> bool {
-        if self.read_only {
-            return false;
-        }
+        // Navigation is always allowed: read-only only forbids changing the
+        // document content, and this view has no editing path.
         let extend = stroke.modifiers.shift;
         let mac = cx.platform_info().is_mac();
         let control = stroke.modifiers.control;
@@ -942,6 +941,14 @@ impl Render for EditorView {
                         .child(label),
                 );
             }
+        }
+        if self.read_only {
+            toolbar = toolbar.child(
+                div()
+                    .text_xs()
+                    .text_color(muted)
+                    .child("Read-only"),
+            );
         }
         toolbar = toolbar
             .child(

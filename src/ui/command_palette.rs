@@ -1,8 +1,9 @@
 //! Generic command palette: filterable list of registered actions.
 
+use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::scroll::ScrollableElement;
-use gpui_kit::component::{ActiveTheme, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme, Icon, h_flex, v_flex};
 use gpui_kit::Focusable;
 use gpui_kit::gpui::prelude::*;
 use gpui_kit::gpui::{
@@ -10,21 +11,36 @@ use gpui_kit::gpui::{
 };
 
 /// One row in the palette list.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct CommandPaletteEntry {
     pub id: String,
     pub label: String,
+    pub icon: Option<IconName>,
+    /// Optional right-aligned hint, e.g. the macro scope ("Global", host name).
+    pub detail: Option<String>,
     pub enabled: bool,
+}
+
+/// What the palette is currently listing.
+///
+/// `Commands` is the Zed-style default: actions stay hidden until the query
+/// starts with `>`. `Entries` is a plain filterable list (macros after
+/// selecting "Run macro").
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PaletteMode {
+    Commands,
+    Entries,
 }
 
 /// Registered command-palette actions. Settings can disable entries by id.
 pub const PALETTE_ACTION_REGISTRY: &[(&str, &str)] = &[("run-macro", "Run macro")];
 
 /// Registered workspace action (handler wired in `WorkspaceView`).
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct PaletteAction {
     pub id: &'static str,
     pub label: &'static str,
+    pub icon: Option<IconName>,
     pub enabled: bool,
 }
 
@@ -33,6 +49,8 @@ impl PaletteAction {
         CommandPaletteEntry {
             id: self.id.to_string(),
             label: self.label.to_string(),
+            icon: self.icon,
+            detail: None,
             enabled: self.enabled,
         }
     }
@@ -48,9 +66,19 @@ impl EventEmitter<CommandPaletteEvent> for CommandPalette {}
 pub struct CommandPalette {
     entries: Vec<CommandPaletteEntry>,
     query_input: Entity<InputState>,
-    /// Index into the filtered, selectable list.
+    /// Index into the filtered list (disabled rows included, so arrows always move).
     selected: usize,
     focus: FocusHandle,
+    mode: PaletteMode,
+}
+
+/// Query used to match entries. In `Commands` mode actions are hidden until
+/// the query starts with `>`; the marker itself is not matched.
+fn effective_query(mode: PaletteMode, query: &str) -> Option<String> {
+    match mode {
+        PaletteMode::Commands => query.strip_prefix('>').map(|rest| rest.trim().to_string()),
+        PaletteMode::Entries => Some(query.to_string()),
+    }
 }
 
 /// Substring or ordered-subsequence match (light fuzzy filter).
@@ -78,13 +106,12 @@ pub fn fuzzy_match(query: &str, label: &str) -> bool {
 
 impl CommandPalette {
     pub fn new(
-        title: impl Into<String>,
+        _title: impl Into<String>,
         entries: Vec<CommandPaletteEntry>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let title: String = title.into();
-        let placeholder = format!("Filter {}…", title.to_lowercase());
+        let placeholder = "Type > for commands…".to_string();
         let query_input =
             cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
         let focus = cx.focus_handle();
@@ -103,6 +130,7 @@ impl CommandPalette {
             query_input,
             selected: 0,
             focus,
+            mode: PaletteMode::Commands,
         }
     }
 
@@ -123,6 +151,7 @@ impl CommandPalette {
         let title: String = title.into();
         self.entries = entries;
         self.selected = 0;
+        self.mode = PaletteMode::Entries;
         self.query_input.update(cx, |input, cx| {
             input.set_value("", window, cx);
             input.set_placeholder(format!("Filter {}…", title.to_lowercase()), window, cx);
@@ -132,6 +161,9 @@ impl CommandPalette {
 
     fn filtered_indices(&self, cx: &Context<Self>) -> Vec<usize> {
         let query = self.query_input.read(cx).value();
+        let Some(query) = effective_query(self.mode, &query) else {
+            return Vec::new();
+        };
         self.entries
             .iter()
             .enumerate()
@@ -140,39 +172,31 @@ impl CommandPalette {
             .collect()
     }
 
-    fn selectable_indices(&self, cx: &Context<Self>) -> Vec<usize> {
-        self.filtered_indices(cx)
-            .into_iter()
-            .filter(|&index| self.entries[index].enabled)
-            .collect()
-    }
-
     fn clamp_selected(&mut self, cx: &Context<Self>) {
-        let selectable = self.selectable_indices(cx);
-        if selectable.is_empty() {
+        let filtered = self.filtered_indices(cx);
+        if filtered.is_empty() {
             self.selected = 0;
-        } else if self.selected >= selectable.len() {
-            self.selected = selectable.len() - 1;
+        } else if self.selected >= filtered.len() {
+            self.selected = filtered.len() - 1;
         }
     }
 
     fn move_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
-        let selectable = self.selectable_indices(cx);
-        if selectable.is_empty() {
+        let filtered = self.filtered_indices(cx);
+        if filtered.is_empty() {
             return;
         }
-        let len = selectable.len() as isize;
+        let len = filtered.len() as isize;
         self.selected = (self.selected as isize + delta).rem_euclid(len) as usize;
         cx.notify();
     }
 
     fn activate_selected(&mut self, cx: &mut Context<Self>) {
-        let selectable = self.selectable_indices(cx);
-        let Some(&entry_index) = selectable.get(self.selected) else {
+        let filtered = self.filtered_indices(cx);
+        let Some(&entry_index) = filtered.get(self.selected) else {
             return;
         };
-        let id = self.entries[entry_index].id.clone();
-        cx.emit(CommandPaletteEvent::Selected { id });
+        self.activate_index(entry_index, cx);
     }
 
     fn activate_index(&mut self, entry_index: usize, cx: &mut Context<Self>) {
@@ -189,27 +213,34 @@ impl Render for CommandPalette {
         self.clamp_selected(cx);
         let query = self.query_input.read(cx).value();
         let filtered = self.filtered_indices(cx);
-        let selectable = self.selectable_indices(cx);
-        let highlighted_entry = selectable.get(self.selected).copied();
+        let highlighted_entry = filtered.get(self.selected).copied();
 
         let muted = cx.theme().muted_foreground;
         let foreground = cx.theme().foreground;
-        let accent = cx.theme().accent;
+        let active_background = cx.theme().secondary;
+
+        let empty_hint: Option<&'static str> = if filtered.is_empty() {
+            match self.mode {
+                PaletteMode::Commands if !query.trim_start().starts_with('>') => {
+                    Some("Type > for commands")
+                }
+                PaletteMode::Commands => Some("No matching commands"),
+                PaletteMode::Entries if self.entries.is_empty() => Some("No macros available"),
+                PaletteMode::Entries => Some("No matching macros"),
+            }
+        } else {
+            None
+        };
 
         let rows = filtered.into_iter().map(|index| {
             let entry = &self.entries[index];
             let active = highlighted_entry == Some(index);
-            let text_color = if entry.enabled {
-                if active {
-                    accent
-                } else {
-                    foreground
-                }
-            } else {
-                muted
-            };
-            div()
+            let text_color = if entry.enabled { foreground } else { muted };
+            h_flex()
                 .id(("palette-row", index))
+                .items_center()
+                .justify_between()
+                .gap(px(12.))
                 .px(px(10.))
                 .py(px(6.))
                 .rounded(cx.theme().radius_lg)
@@ -219,10 +250,21 @@ impl Render for CommandPalette {
                         this.activate_index(index, cx);
                     }))
                 })
-                .when(active, |row| row.bg(muted.opacity(0.18)))
+                .when(active, |row| row.bg(active_background))
                 .text_sm()
                 .text_color(text_color)
-                .child(entry.label.clone())
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .when_some(entry.icon, |row, icon| {
+                            row.child(Icon::new(icon).size(px(14.)).text_color(text_color))
+                        })
+                        .child(entry.label.clone()),
+                )
+                .when_some(entry.detail.clone(), |row, detail| {
+                    row.child(div().text_xs().text_color(muted).child(detail))
+                })
                 .into_any_element()
         });
 
@@ -230,15 +272,14 @@ impl Render for CommandPalette {
             .id("command-palette")
             .debug_selector(|| "#command-palette".to_string())
             .w_full()
-            .gap(px(6.))
-            .p(px(8.))
             .bg(cx.theme().popover)
             .border_1()
             .border_color(cx.theme().border)
             .rounded(cx.theme().radius_lg)
             .shadow_lg()
+            .overflow_hidden()
             .track_focus(&self.focus)
-            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
                 match event.keystroke.key.as_str() {
                     "up" => {
                         this.move_selection(-1, cx);
@@ -255,25 +296,33 @@ impl Render for CommandPalette {
                     _ => {}
                 }
             }))
-            .child(Input::new(&self.query_input))
+            .child(div().px(px(12.)).py(px(10.)).child(Input::new(&self.query_input)))
+            .child(div().h(px(1.)).bg(cx.theme().border))
             .child(
                 v_flex()
+                    .p(px(6.))
                     .gap(px(2.))
-                    .max_h(px(280.))
+                    .max_h(px(320.))
                     .overflow_y_scrollbar()
                     .children(rows)
-                    .when(query.is_empty() && self.entries.is_empty(), |list| {
+                    .when_some(empty_hint, |list, hint| {
                         list.child(
                             div()
+                                .px(px(10.))
+                                .py(px(8.))
                                 .text_sm()
                                 .text_color(muted)
-                                .child("No commands available"),
+                                .child(hint),
                         )
                     }),
             )
             .child(
                 h_flex()
                     .justify_end()
+                    .px(px(12.))
+                    .py(px(6.))
+                    .border_t_1()
+                    .border_color(cx.theme().border)
                     .child(
                         div()
                             .text_xs()
@@ -294,5 +343,22 @@ mod tests {
         assert!(fuzzy_match("rm", "Run macro"));
         assert!(!fuzzy_match("zzz", "Run macro"));
         assert!(fuzzy_match("", "anything"));
+    }
+
+    #[test]
+    fn commands_need_gt_prefix() {
+        assert_eq!(effective_query(PaletteMode::Commands, "run"), None);
+        assert_eq!(
+            effective_query(PaletteMode::Commands, ">run").as_deref(),
+            Some("run")
+        );
+        assert_eq!(
+            effective_query(PaletteMode::Commands, ">").as_deref(),
+            Some("")
+        );
+        assert_eq!(
+            effective_query(PaletteMode::Entries, "run").as_deref(),
+            Some("run")
+        );
     }
 }

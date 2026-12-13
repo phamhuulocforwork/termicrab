@@ -206,48 +206,52 @@ impl Render for SidebarView {
                 let actions = h_flex()
                     .gap(px(4.))
                     .justify_end()
-                    .child(
-                        div()
-                            .debug_selector(move || format!("#host-action-terminal-{i}"))
-                            .child(
-                                Button::new(("term", i))
-                                    .icon(AssetIconName::SquareTerminal)
-                                    .tooltip("Open terminal")
-                                    .ghost()
-                                    .cursor_pointer()
-                                    .compact()
-                                    .on_click(cx.listener({
-                                        let host = host.clone();
-                                        move |this, _, _, cx| {
-                                            this.emit_host(
-                                                SidebarEvent::OpenTerminal(host.clone()),
-                                                cx,
-                                            )
-                                        }
-                                    })),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .debug_selector(move || format!("#host-action-sftp-{i}"))
-                            .child(
-                                Button::new(("sftp", i))
-                                    .icon(AssetIconName::FolderOpen)
-                                    .tooltip("Browse SFTP")
-                                    .ghost()
-                                    .cursor_pointer()
-                                    .compact()
-                                    .on_click(cx.listener({
-                                        let host = host.clone();
-                                        move |this, _, _, cx| {
-                                            this.emit_host(
-                                                SidebarEvent::OpenSftp(host.clone()),
-                                                cx,
-                                            )
-                                        }
-                                    })),
-                            ),
-                    )
+                    .when(host.terminal_enabled, |row| {
+                        row.child(
+                            div()
+                                .debug_selector(move || format!("#host-action-terminal-{i}"))
+                                .child(
+                                    Button::new(("term", i))
+                                        .icon(AssetIconName::SquareTerminal)
+                                        .tooltip("Open terminal")
+                                        .ghost()
+                                        .cursor_pointer()
+                                        .compact()
+                                        .on_click(cx.listener({
+                                            let host = host.clone();
+                                            move |this, _, _, cx| {
+                                                this.emit_host(
+                                                    SidebarEvent::OpenTerminal(host.clone()),
+                                                    cx,
+                                                )
+                                            }
+                                        })),
+                                ),
+                        )
+                    })
+                    .when(host.sftp_enabled, |row| {
+                        row.child(
+                            div()
+                                .debug_selector(move || format!("#host-action-sftp-{i}"))
+                                .child(
+                                    Button::new(("sftp", i))
+                                        .icon(AssetIconName::FolderOpen)
+                                        .tooltip("Browse SFTP")
+                                        .ghost()
+                                        .cursor_pointer()
+                                        .compact()
+                                        .on_click(cx.listener({
+                                            let host = host.clone();
+                                            move |this, _, _, cx| {
+                                                this.emit_host(
+                                                    SidebarEvent::OpenSftp(host.clone()),
+                                                    cx,
+                                                )
+                                            }
+                                        })),
+                                ),
+                        )
+                    })
                     .child(
                         div()
                             .debug_selector(move || format!("#host-action-edit-{i}"))

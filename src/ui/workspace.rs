@@ -2,8 +2,8 @@
 
 use std::{collections::HashMap, sync::Arc};
 
-use gpui_kit::gpui::prelude::*;
-use gpui_kit::gpui::{
+use gpui_kit::assets::IconName as AssetIconName;
+use gpui_kit::gpui::prelude::*;use gpui_kit::gpui::{
     Context, Entity, FocusHandle, InteractiveElement, KeyBinding, ObjectFit, Render, StyledImage,
     Window, div, img, px,
 };
@@ -17,7 +17,7 @@ use uuid::Uuid;
 
 use crate::{
     assets::splash_logo,
-    host::{Host, Macro},
+    host::{Host, Macro, MacroScope},
     settings::{Settings, ThemeId},
     ssh::{
         known_hosts::{host_key_changed_message, known_hosts_path},
@@ -168,20 +168,24 @@ impl WorkspaceView {
                 SidebarEvent::Add => this.open_add_dialog(window, cx),
                 SidebarEvent::Settings => this.open_settings(window, cx),
                 SidebarEvent::Edit(host) => {
-                    this.settings_panel = None;
-                    this.open_edit_dialog(host.clone(), window, cx)
+                    if this.dismiss_settings_panel(cx) {
+                        this.open_edit_dialog(host.clone(), window, cx);
+                    }
                 }
                 SidebarEvent::Delete(host) => {
-                    this.settings_panel = None;
-                    this.confirm_delete_host(host.clone(), window, cx)
+                    if this.dismiss_settings_panel(cx) {
+                        this.confirm_delete_host(host.clone(), window, cx);
+                    }
                 }
                 SidebarEvent::OpenTerminal(host) => {
-                    this.settings_panel = None;
-                    this.open_host_terminal(host.clone(), cx)
+                    if this.dismiss_settings_panel(cx) {
+                        this.open_host_terminal(host.clone(), cx);
+                    }
                 }
                 SidebarEvent::OpenSftp(host) => {
-                    this.settings_panel = None;
-                    this.open_host_sftp(host.clone(), cx)
+                    if this.dismiss_settings_panel(cx) {
+                        this.open_host_sftp(host.clone(), cx);
+                    }
                 }
                 SidebarEvent::Reorder(order) => {
                     if let Err(err) = this.vault.reorder_hosts(&order) {
@@ -402,15 +406,23 @@ impl WorkspaceView {
         }
     }
 
+    /// Terminal used for macro actions: the active terminal when one is
+    /// focused, otherwise the first terminal tab (host macros follow it).
+    fn macro_target_tab(&self) -> Option<(Uuid, Entity<TerminalView>)> {
+        if let Some(target) = self.active_terminal_tab() {
+            return Some(target);
+        }
+        self.tabs.iter().find_map(|tab| match &tab.kind {
+            TabKind::Terminal(view) => Some((tab.host_id, view.clone())),
+            _ => None,
+        })
+    }
+
     fn run_macro_enabled(&self) -> bool {
-        let Some((host_id, _)) = self.active_terminal_tab() else {
+        let Some((host_id, _)) = self.macro_target_tab() else {
             return false;
         };
-        self.vault
-            .hosts()
-            .iter()
-            .find(|host| host.id == host_id)
-            .is_some_and(|host| !host.macros.is_empty())
+        self.vault.macros_for_host(host_id).next().is_some()
     }
 
     fn bind_shell_keys(&self, cx: &mut Context<Self>) {
@@ -433,20 +445,46 @@ impl WorkspaceView {
         vec![PaletteAction {
             id: "run-macro",
             label: "Run macro",
+            icon: Some(AssetIconName::Play),
             enabled: self.run_macro_enabled() && settings.palette_action_enabled("run-macro"),
         }]
     }
 
-    fn macros_for_host(&self, host_id: Uuid) -> Vec<Macro> {
-        self.vault
+    /// Macros that apply to the host owning the active terminal.
+    fn macro_palette_entries(&self) -> Vec<CommandPaletteEntry> {
+        let Some((host_id, _)) = self.macro_target_tab() else {
+            return Vec::new();
+        };
+        let host_name = self
+            .vault
             .hosts()
             .iter()
             .find(|host| host.id == host_id)
-            .map(|host| host.macros.clone())
-            .unwrap_or_default()
+            .map(|host| host.name.clone())
+            .unwrap_or_default();
+        self.vault
+            .macros_for_host(host_id)
+            .map(|macro_def| {
+                let (icon, detail) = match &macro_def.scope {
+                    MacroScope::Global => (AssetIconName::Globe, "Global".to_string()),
+                    MacroScope::Hosts(_) => (AssetIconName::Terminal, host_name.clone()),
+                };
+                CommandPaletteEntry {
+                    id: format!("macro:{}", macro_def.id),
+                    label: macro_def.name.clone(),
+                    icon: Some(icon),
+                    detail: Some(detail),
+                    enabled: true,
+                }
+            })
+            .collect()
     }
 
     fn open_command_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // The palette hosts macro actions; there is nothing to run without a terminal tab.
+        if self.macro_target_tab().is_none() {
+            return;
+        }
         if let Some(existing) = &self.command_palette {
             let existing = existing.clone();
             cx.defer_in(window, move |_, window, cx| {
@@ -470,35 +508,46 @@ impl WorkspaceView {
                 }
                 CommandPaletteEvent::Selected { id } => {
                     if id == "run-macro" {
-                        let Some((host_id, _)) = this.active_terminal_tab() else {
+                        let Some((_, _)) = this.macro_target_tab() else {
                             this.command_palette = None;
                             this.focus_after_palette(window, cx);
                             cx.notify();
                             return;
                         };
-                        let macro_entries: Vec<CommandPaletteEntry> = this
-                            .macros_for_host(host_id)
-                            .into_iter()
-                            .map(|macro_def| CommandPaletteEntry {
-                                id: format!("macro:{}", macro_def.name),
-                                label: macro_def.name,
-                                enabled: true,
-                            })
-                            .collect();
+                        let macro_entries = this.macro_palette_entries();
                         palette_handle.update(cx, |palette, cx| {
                             palette.configure("Run macro", macro_entries, window, cx);
                         });
                         return;
                     }
-                    if let Some(macro_name) = id.strip_prefix("macro:") {
-                        let Some((host_id, terminal)) = this.active_terminal_tab() else {
+                    if let Some(raw_id) = id.strip_prefix("macro:") {
+                        let Ok(macro_id) = Uuid::parse_str(raw_id) else {
+                            return;
+                        };
+                        let Some((host_id, terminal)) = this.macro_target_tab() else {
                             this.command_palette = None;
                             this.focus_after_palette(window, cx);
                             cx.notify();
                             return;
                         };
+                        let macro_def = this
+                            .vault
+                            .macros()
+                            .iter()
+                            .find(|m| m.id == macro_id && m.applies_to(host_id))
+                            .cloned();
+                        let Some(macro_def) = macro_def else {
+                            return;
+                        };
+                        let host_name = this
+                            .vault
+                            .hosts()
+                            .iter()
+                            .find(|h| h.id == host_id)
+                            .map(|h| h.name.clone())
+                            .unwrap_or_default();
                         this.command_palette = None;
-                        this.confirm_run_macro(host_id, macro_name, terminal, window, cx);
+                        this.confirm_run_macro(host_name, macro_def, terminal, window, cx);
                         cx.notify();
                     }
                 }
@@ -520,6 +569,19 @@ impl WorkspaceView {
         } else {
             self.shell_focus.focus(window, cx);
         }
+    }
+
+    /// Flush pending settings edits and close the panel unless a disk save failed.
+    fn dismiss_settings_panel(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(settings) = self.settings_panel.clone() else {
+            return true;
+        };
+        let ok = settings.update(cx, |view, cx| view.prepare_dismiss(cx));
+        if ok {
+            self.settings_panel = None;
+            cx.notify();
+        }
+        ok
     }
 
     fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -546,6 +608,12 @@ impl WorkspaceView {
                     log::warn!("could not persist host settings: {error}");
                 }
                 this.refresh_hosts(cx);
+                cx.notify();
+            }
+            SettingsViewEvent::MacrosSaved(macros) => {
+                if let Err(error) = this.vault.set_macros(macros.clone()) {
+                    log::warn!("could not persist macros: {error}");
+                }
                 cx.notify();
             }
         })
@@ -583,24 +651,18 @@ impl WorkspaceView {
 
     fn confirm_run_macro(
         &mut self,
-        host_id: Uuid,
-        macro_name: &str,
+        host_name: String,
+        macro_def: Macro,
         terminal: Entity<TerminalView>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(host) = self.vault.hosts().iter().find(|h| h.id == host_id) else {
-            return;
-        };
-        let Some(macro_def) = host.macros.iter().find(|m| m.name == macro_name) else {
-            return;
-        };
         let steps = macro_def.steps.clone();
-        let name = macro_name.to_string();
-        let host_name = host.name.clone();
+        let name = macro_def.name.clone();
         let terminal_weak = terminal.downgrade();
         let workspace = cx.entity().downgrade();
         window.open_alert_dialog(cx, move |alert, _, _| {
+            let workspace_close = workspace.clone();
             alert
                 .title("Run macro?")
                 .description(format!(
@@ -622,6 +684,13 @@ impl WorkspaceView {
                             .ok();
                         true
                     }
+                })
+                .on_close(move |_, _, cx| {
+                    // The dialog keeps focus while it is open; hand it back to
+                    // the terminal once it closes (Run or Cancel).
+                    workspace_close
+                        .update(cx, |this, cx| this.request_content_focus(cx))
+                        .ok();
                 })
         });
     }
@@ -1181,6 +1250,7 @@ impl Render for WorkspaceView {
         let mut root = v_flex()
             .track_focus(&shell_focus)
             .size_full()
+            .relative()
             .p(px(12.))
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
@@ -1295,13 +1365,22 @@ impl Render for WorkspaceView {
                     .child(settings),
             );
         }
+        root = root.child(
+            h_flex()
+                .flex_1()
+                .min_h_0()
+                .child(self.sidebar.clone())
+                .child(content_column),
+        );
+        // The palette is anchored to the whole window (not the content column)
+        // so it stays centered over the app, Zed-style.
         if let Some(palette) = self.command_palette.clone() {
-            content_column = content_column.child(
+            root = root.child(
                 v_flex()
                     .absolute()
                     .inset_0()
                     .items_center()
-                    .occlude()
+                    .pt(px(96.))
                     .child(
                         div()
                             .id("command-palette-backdrop")
@@ -1313,16 +1392,9 @@ impl Render for WorkspaceView {
                                 cx.notify();
                             })),
                     )
-                    .child(v_flex().mt(px(72.)).w(px(600.)).occlude().child(palette)),
+                    .child(v_flex().w(px(640.)).occlude().child(palette)),
             );
         }
-        root = root.child(
-            h_flex()
-                .flex_1()
-                .min_h_0()
-                .child(self.sidebar.clone())
-                .child(content_column),
-        );
 
         // Overlays must be added *after* the main content: GPUI paints children
         // in insertion order, so adding them earlier buries the dialog under it.
@@ -1683,6 +1755,25 @@ mod tests {
         let (view, cx) = open_workspace(&mut cx, vault);
 
         assert!(cx.debug_bounds("#command-palette").is_none());
+        // The palette only hosts macro actions: without a terminal tab it stays closed.
+        view.update_in(cx, |this, window, cx| this.open_command_palette(window, cx));
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds("#command-palette").is_none(),
+            "the palette must not open without a terminal tab"
+        );
+
+        view.update(cx, |this, cx| {
+            let terminal = cx.new(|cx| TerminalView::new(TerminalEngine::new(80, 24), cx));
+            this.tabs.push(AppTab {
+                host_id: Uuid::new_v4(),
+                title: "test".into(),
+                accent_rgb: None,
+                kind: TabKind::Terminal(terminal),
+            });
+            this.active = Some(0);
+            cx.notify();
+        });
         view.update_in(cx, |this, window, cx| this.open_command_palette(window, cx));
         cx.run_until_parked();
 

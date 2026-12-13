@@ -1,15 +1,23 @@
 mod crypto;
 
-use crate::host::Host;
+use crate::host::{Host, Macro, MacroScope};
 use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
+use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
 #[derive(Default, Clone, Serialize, Deserialize)]
 struct VaultData {
     hosts: Vec<Host>,
+    /// Legacy macros shared by every host. Migrated into `macros` on open;
+    /// kept so older vaults still deserialize.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    global_macros: Vec<Macro>,
+    /// Every macro, each carrying its own scope.
+    #[serde(default)]
+    macros: Vec<Macro>,
 }
 
 /// An unlocked vault, held only in memory. `key` never touches disk; what's
@@ -88,12 +96,74 @@ impl Vault {
         let plaintext = Zeroizing::new(crypto::decrypt(&key, ciphertext)?);
         let data: VaultData = serde_json::from_slice(plaintext.as_ref())?;
 
-        Ok(Self {
+        let mut vault = Self {
             path,
             salt,
             key,
             data,
-        })
+        };
+        vault.migrate_legacy_macros()?;
+        Ok(vault)
+    }
+
+    /// Move macros out of the legacy `global_macros` / `Host.macros` fields
+    /// into the single scoped list. Duplicates are merged only when both the
+    /// name and the executable steps are identical; the legacy fields are
+    /// emptied, so a second run is a no-op.
+    fn migrate_legacy_macros(&mut self) -> Result<()> {
+        let has_legacy = !self.data.global_macros.is_empty()
+            || self.data.hosts.iter().any(|host| !host.macros.is_empty());
+        if !has_legacy {
+            return Ok(());
+        }
+
+        let mut merged = std::mem::take(&mut self.data.macros);
+        for macro_def in std::mem::take(&mut self.data.global_macros) {
+            merge_legacy_macro(&mut merged, macro_def, None);
+        }
+        for host in &mut self.data.hosts {
+            let host_id = host.id;
+            for macro_def in std::mem::take(&mut host.macros) {
+                merge_legacy_macro(&mut merged, macro_def, Some(host_id));
+            }
+        }
+
+        for (index, macro_def) in merged.iter().enumerate() {
+            if merged[..index]
+                .iter()
+                .any(|previous| previous.name == macro_def.name)
+            {
+                log::warn!(
+                    "macro migration: {:?} has multiple definitions with different content; \
+                     keeping them as separate macros",
+                    macro_def.name
+                );
+            }
+        }
+
+        self.data.macros = merged;
+        self.backup()?;
+        self.save()
+    }
+
+    /// Copy the vault file aside before a migration rewrites it. The original
+    /// stays untouched until `save` atomically replaces it.
+    fn backup(&self) -> Result<()> {
+        if !self.path.exists() {
+            return Ok(());
+        }
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_millis())
+            .unwrap_or(0);
+        let name = self
+            .path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("vault.bin");
+        let backup = self.path.with_file_name(format!("{name}.bak-{stamp}"));
+        std::fs::copy(&self.path, backup)?;
+        Ok(())
     }
 
     fn save(&self) -> Result<()> {
@@ -115,6 +185,22 @@ impl Vault {
         &self.data.hosts
     }
 
+    pub fn macros(&self) -> &[Macro] {
+        &self.data.macros
+    }
+
+    pub fn macros_for_host(&self, host_id: Uuid) -> impl Iterator<Item = &Macro> {
+        self.data
+            .macros
+            .iter()
+            .filter(move |macro_def| macro_def.applies_to(host_id))
+    }
+
+    pub fn set_macros(&mut self, macros: Vec<Macro>) -> Result<()> {
+        self.data.macros = macros;
+        self.save()
+    }
+
     pub fn add_host(&mut self, host: Host) -> Result<()> {
         self.data.hosts.push(host);
         self.save()
@@ -130,6 +216,11 @@ impl Vault {
 
     pub fn remove_host(&mut self, id: Uuid) -> Result<()> {
         self.data.hosts.retain(|h| h.id != id);
+        for macro_def in &mut self.data.macros {
+            if let MacroScope::Hosts(hosts) = &mut macro_def.scope {
+                hosts.retain(|host_id| *host_id != id);
+            }
+        }
         self.save()
     }
 
@@ -159,10 +250,40 @@ impl Vault {
     }
 }
 
+fn merge_legacy_macro(macros: &mut Vec<Macro>, mut incoming: Macro, host_id: Option<Uuid>) {
+    if let Some(existing) = macros.iter_mut().find(|m| m.same_definition(&incoming)) {
+        match (host_id, &mut existing.scope) {
+            (None, scope) => *scope = MacroScope::Global,
+            (Some(host_id), MacroScope::Hosts(hosts)) => {
+                if !hosts.contains(&host_id) {
+                    hosts.push(host_id);
+                }
+            }
+            (Some(_), MacroScope::Global) => {}
+        }
+        if existing.description.is_empty() {
+            existing.description = incoming.description;
+        }
+        if existing.id.is_nil() {
+            existing.id = Uuid::new_v4();
+        }
+        return;
+    }
+
+    if incoming.id.is_nil() {
+        incoming.id = Uuid::new_v4();
+    }
+    incoming.scope = match host_id {
+        Some(host_id) => MacroScope::Hosts(vec![host_id]),
+        None => MacroScope::Global,
+    };
+    macros.push(incoming);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::host::{AuthMethod, Host};
+    use crate::host::{AuthMethod, Host, Macro, MacroStep};
     use crate::secret::SecretString;
 
     struct TempVault {
@@ -267,6 +388,95 @@ mod tests {
         let opened = Vault::unlock_at(tmp.path(), "correct horse").unwrap();
         let names: Vec<_> = opened.hosts().iter().map(|h| h.name.as_str()).collect();
         assert_eq!(names, vec!["third", "second", "first"]);
+    }
+
+    #[test]
+    fn macros_persist() {
+        let tmp = TempVault::new();
+        let mut vault = Vault::create_at(tmp.path(), "correct horse").unwrap();
+        vault
+            .set_macros(vec![Macro::new(
+                "login",
+                vec![MacroStep::TypeCommand {
+                    command: "whoami".into(),
+                }],
+            )])
+            .unwrap();
+
+        let opened = Vault::unlock_at(tmp.path(), "correct horse").unwrap();
+        assert_eq!(opened.macros().len(), 1);
+        assert_eq!(opened.macros()[0].name, "login");
+    }
+
+    fn command_step(command: &str) -> MacroStep {
+        MacroStep::TypeCommand {
+            command: command.into(),
+        }
+    }
+
+    #[test]
+    fn legacy_macros_migrate_and_merge() {
+        let tmp = TempVault::new();
+        let mut vault = Vault::create_at(tmp.path(), "correct horse").unwrap();
+        let mut first = sample_host("first");
+        let mut second = sample_host("second");
+        let first_id = first.id;
+        let second_id = second.id;
+
+        // Same name and content on both hosts plus a global copy: one macro
+        // with Global scope.
+        first
+            .macros
+            .push(Macro::new("login", vec![command_step("whoami")]));
+        second
+            .macros
+            .push(Macro::new("login", vec![command_step("whoami")]));
+        vault
+            .data
+            .global_macros
+            .push(Macro::new("login", vec![command_step("whoami")]));
+
+        // Same name, different content: kept separate and linked to its host.
+        first
+            .macros
+            .push(Macro::new("deploy", vec![command_step("make deploy")]));
+        second
+            .macros
+            .push(Macro::new("deploy", vec![command_step("make release")]));
+
+        vault.data.hosts.push(first);
+        vault.data.hosts.push(second);
+        vault.save().unwrap();
+
+        let opened = Vault::unlock_at(tmp.path(), "correct horse").unwrap();
+        assert_eq!(opened.macros().len(), 3);
+
+        let login = opened
+            .macros()
+            .iter()
+            .find(|m| m.name == "login")
+            .unwrap();
+        assert_eq!(login.scope, crate::host::MacroScope::Global);
+
+        let deploy: Vec<_> = opened
+            .macros()
+            .iter()
+            .filter(|m| m.name == "deploy")
+            .collect();
+        assert_eq!(deploy.len(), 2);
+        assert!(deploy.iter().any(|m| m.applies_to(first_id)));
+        assert!(deploy.iter().any(|m| m.applies_to(second_id)));
+        assert!(!deploy[0].applies_to(Uuid::new_v4()));
+
+        // The backup exists and a second open does not duplicate anything.
+        let backups = std::fs::read_dir(&tmp.dir)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| entry.file_name().to_string_lossy().contains(".bak-"))
+            .count();
+        assert_eq!(backups, 1);
+        let reopened = Vault::unlock_at(tmp.path(), "correct horse").unwrap();
+        assert_eq!(reopened.macros().len(), 3);
     }
 
     #[test]
