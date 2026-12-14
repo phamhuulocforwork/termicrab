@@ -42,7 +42,9 @@ use super::{
     editor_view::EditorView,
     json_view::JsonView,
     terminal_view::{TerminalEvent, TerminalView},
-    workspace_actions::{CloseActiveTab, NextTab, OpenCommandPalette, OpenSettings, PrevTab},
+    workspace_actions::{
+        CloseActiveTab, NextTab, OpenCommandPalette, OpenSettings, PrevTab, ToggleSidebar,
+    },
 };
 
 fn file_tab_title(name: &str, editor: &Entity<EditorView>, cx: &gpui_kit::gpui::App) -> String {
@@ -396,6 +398,10 @@ impl WorkspaceView {
             }
         });
         let Some(focus) = focus else {
+            let shell = self.shell_focus.clone();
+            cx.defer_in(window, move |_, window, cx| {
+                shell.focus(window, cx);
+            });
             return;
         };
         cx.defer_in(window, move |_, window, cx| {
@@ -492,6 +498,7 @@ impl WorkspaceView {
             Box::leak(Settings::load().normalized_palette_shortcut().into_boxed_str());
         cx.bind_keys([
             KeyBinding::new("ctrl-w", CloseActiveTab, None),
+            KeyBinding::new("ctrl-b", ToggleSidebar, None),
             KeyBinding::new("ctrl-tab", NextTab, None),
             KeyBinding::new("ctrl-shift-tab", PrevTab, None),
             KeyBinding::new("ctrl-pagedown", NextTab, None),
@@ -1488,7 +1495,7 @@ impl Render for WorkspaceView {
             );
         }
         let sidebar_close = Button::new("sidebar-close")
-            .icon(Icon::default().data(include_bytes!("../../assets/icons/panel-left-close.svg")))
+            .icon(IconName::ChevronLeft)
             .tooltip("Hide sidebar")
             .ghost()
             .compact()
@@ -1518,7 +1525,7 @@ impl Render for WorkspaceView {
                     row.child(
                         div()
                             .absolute()
-                            .top(px(8.))
+                            .top(px(92.))
                             .left(px(308.))
                             .w(px(24.))
                             .h(px(24.))
@@ -1656,6 +1663,10 @@ impl Render for WorkspaceView {
         }))
         .on_action(cx.listener(|this, _: &NextTab, window, cx| {
             this.select_relative_tab(1, window, cx);
+        }))
+        .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| {
+            this.sidebar_collapsed = !this.sidebar_collapsed;
+            cx.notify();
         }))
         .on_action(cx.listener(|this, _: &PrevTab, window, cx| {
             this.select_relative_tab(-1, window, cx);
