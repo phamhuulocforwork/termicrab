@@ -1,12 +1,13 @@
 //! Host list sidebar.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::time::Duration;
 
 use gpui_kit::assets::IconName as AssetIconName;
 use gpui_kit::gpui::prelude::*;
 use gpui_kit::gpui::{
-    Context, Entity, EventEmitter, FocusHandle, Render, StatefulInteractiveElement, Window, div,
-    px,
+    Animation, AnimationExt, Context, Entity, EventEmitter, FocusHandle, Render,
+    StatefulInteractiveElement, Window, div, px,
 };
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Input, InputState};
@@ -28,6 +29,16 @@ pub enum SidebarEvent {
 
 impl EventEmitter<SidebarEvent> for SidebarView {}
 
+/// Connection state shown as a dot on a host card.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum HostStatus {
+    #[default]
+    Unknown,
+    Connecting,
+    Online,
+    Offline,
+}
+
 #[derive(Clone)]
 struct HostCardDrag {
     host_id: Uuid,
@@ -44,6 +55,7 @@ pub struct SidebarView {
     query: Entity<InputState>,
     hosts: Vec<Host>,
     active_host_id: Option<Uuid>,
+    host_statuses: HashMap<Uuid, HostStatus>,
     /// Per-card toggle to show full IPv4 (in-memory only).
     reveal_address: HashSet<Uuid>,
     _focus: FocusHandle,
@@ -55,6 +67,7 @@ impl SidebarView {
             query: cx.new(|cx| InputState::new(window, cx).placeholder("Search hosts...")),
             hosts: Vec::new(),
             active_host_id: None,
+            host_statuses: HashMap::new(),
             reveal_address: HashSet::new(),
             _focus: cx.focus_handle(),
         }
@@ -68,6 +81,17 @@ impl SidebarView {
     pub fn set_active_host(&mut self, host_id: Option<Uuid>, cx: &mut Context<Self>) {
         if self.active_host_id != host_id {
             self.active_host_id = host_id;
+            cx.notify();
+        }
+    }
+
+    pub fn set_host_statuses(
+        &mut self,
+        statuses: HashMap<Uuid, HostStatus>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.host_statuses != statuses {
+            self.host_statuses = statuses;
             cx.notify();
         }
     }
@@ -149,6 +173,9 @@ impl Render for SidebarView {
         let surface = cx.theme().sidebar;
         let surface_alt = cx.theme().secondary;
         let accent_border = cx.theme().primary;
+        let success = cx.theme().success;
+        let danger = cx.theme().danger;
+        let primary = cx.theme().primary;
 
         let items = hosts
             .into_iter()
@@ -160,6 +187,17 @@ impl Render for SidebarView {
                 let is_active = self.active_host_id == Some(host_id);
                 let first_tag = host.tags.first();
                 let drop_target = host_id;
+                let status = self
+                    .host_statuses
+                    .get(&host_id)
+                    .copied()
+                    .unwrap_or_default();
+                let status_color = match status {
+                    HostStatus::Online => success,
+                    HostStatus::Offline => danger,
+                    HostStatus::Connecting => primary,
+                    HostStatus::Unknown => muted.opacity(0.4),
+                };
 
                 let name_row = h_flex()
                     .gap(px(6.))
@@ -169,13 +207,43 @@ impl Render for SidebarView {
                     .when_some(first_tag, |this, tag| this.child(tag_badge(tag)))
                     .child(
                         div()
+                            .flex_1()
                             .min_w_0()
                             .truncate()
                             .text_sm()
                             .font_weight(gpui_kit::gpui::FontWeight::MEDIUM)
                             .text_color(foreground)
                             .child(host.name.clone()),
-                    );
+                    )
+                    .child({
+                        let ping = matches!(
+                            status,
+                            HostStatus::Online | HostStatus::Connecting
+                        );
+                        div()
+                            .id(("host-status", i))
+                            .relative()
+                            .size(px(8.))
+                            .flex_shrink_0()
+                            .when(ping, |dot| {
+                                dot.child(
+                                    div().absolute().rounded_full().bg(status_color).with_animation(
+                                        ("host-status-ping", i),
+                                        Animation::new(Duration::from_secs(1))
+                                            .repeat()
+                                            .with_easing(gpui_kit::gpui::ease_out_quint()),
+                                        move |ring, delta| {
+                                            let size = 8.0 + 8.0 * delta;
+                                            ring.size(px(size))
+                                                .left(px((8.0 - size) / 2.0))
+                                                .top(px((8.0 - size) / 2.0))
+                                                .bg(status_color.opacity(1.0 - delta))
+                                        },
+                                    ),
+                                )
+                            })
+                            .child(div().size(px(8.)).rounded_full().bg(status_color))
+                    });
 
                 let endpoint = format_endpoint(host, reveal);
                 let eye = is_ipv4.then(|| {

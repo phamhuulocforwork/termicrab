@@ -18,11 +18,11 @@ use gpui_kit::component::{ActiveTheme, Icon, IconName, h_flex, v_flex};
 use serde_json::Value;
 
 use super::editor_actions::{
-    EditorCopySelection, EditorPageDown, EditorPageUp, ToggleSoftWrap,
+    EditorCopySelection, EditorPageDown, EditorPageUp, EditorSelectAll, ToggleSoftWrap,
 };
 use super::editor_caret::{
     CaretSelection, TextPoint, caret_head_for_keystroke, caret_offset_on_line, clamp_offset,
-    copy_between, selection_range_on_line, word_range_at,
+    copy_between, move_document_end, move_document_start, selection_range_on_line, word_range_at,
 };
 use super::editor_line::{EditorLineText, EditorPointerState};
 use crate::editor::{Document, FoldRange, HighlightColors, JsonToken, format_json};
@@ -159,6 +159,8 @@ impl JsonView {
             KeyBinding::new("pagedown", EditorPageDown, Some("Editor")),
             KeyBinding::new("ctrl-c", EditorCopySelection, Some("Editor")),
             KeyBinding::new("cmd-c", EditorCopySelection, Some("Editor")),
+            KeyBinding::new("ctrl-a", EditorSelectAll, Some("Editor")),
+            KeyBinding::new("cmd-a", EditorSelectAll, Some("Editor")),
             KeyBinding::new("alt-z", ToggleSoftWrap, Some("Editor")),
         ]);
         view
@@ -505,6 +507,18 @@ impl JsonView {
         };
         cx.write_to_clipboard(ClipboardItem::new_string(text));
         true
+    }
+
+    fn select_all(&mut self, cx: &mut Context<Self>) {
+        let Some(document) = self.document.as_ref() else {
+            return;
+        };
+        let anchor = move_document_start();
+        let head = move_document_end(document);
+        self.caret = Some(CaretSelection { anchor, head });
+        self.preferred_column = head.offset;
+        self.scroll_to_doc_line(head.line, ScrollStrategy::Center);
+        cx.notify();
     }
 
     fn indent_width(&self) -> usize {
@@ -981,6 +995,7 @@ impl Render for JsonView {
                     cx.propagate();
                 }
             }))
+            .on_action(cx.listener(|this, _: &EditorSelectAll, _, cx| this.select_all(cx)))
             .on_action(cx.listener(|this, _: &ToggleSoftWrap, _, cx| {
                 this.toggle_soft_wrap(cx);
             }))

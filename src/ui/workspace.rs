@@ -1,10 +1,14 @@
 //! Main application shell: host list, tabs, sessions and connection prompts.
 
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use gpui_kit::assets::IconName as AssetIconName;
 use gpui_kit::gpui::prelude::*;use gpui_kit::gpui::{
-    Context, Entity, FocusHandle, InteractiveElement, KeyBinding, ObjectFit, Render, StyledImage,
+    Context, Entity, FocusHandle, Hsla, InteractiveElement, KeyBinding, ObjectFit, Render, StyledImage,
     Window, div, img, px,
 };
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants};
@@ -21,7 +25,7 @@ use crate::{
     settings::{Settings, ThemeId},
     ssh::{
         known_hosts::{host_key_changed_message, known_hosts_path},
-        HostKeyChanged, KeyPrompt, Pty, SftpClient, SshSession,
+        HostKeyChanged, HostStats, KeyPrompt, Pty, SftpClient, SshSession,
     },
     terminal::TerminalEngine,
     theme,
@@ -35,8 +39,8 @@ use super::{
     host_dialog::{HostDialog, HostDialogEvent, HostDialogMode},
     macro_runner,
     settings_view::{SettingsView, SettingsViewEvent},
-    sftp_view::{SftpEvent, SftpView},
-    sidebar::{SidebarEvent, SidebarView},
+    sftp_view::{SftpEvent, SftpView, format_size},
+    sidebar::{HostStatus, SidebarEvent, SidebarView},
     tabs::{AppTab, TabKind, TabStrip, TabsEvent},
     editor_actions::OpenJsonPreview,
     editor_view::EditorView,
@@ -121,6 +125,50 @@ pub struct WorkspaceView {
     settings_panel: Option<Entity<SettingsView>>,
     command_palette: Option<Entity<CommandPalette>>,
     sidebar_collapsed: bool,
+    /// Latest resource sample per connected host, shown in the header.
+    host_stats: HashMap<Uuid, HostStats>,
+    /// Hosts with a stats command in flight, to avoid overlapping samples.
+    stats_in_flight: HashSet<Uuid>,
+    /// Hosts with a connection attempt in flight.
+    connecting: HashSet<Uuid>,
+    /// Last TCP probe result per host without a session.
+    host_ping: HashMap<Uuid, bool>,
+    ping_in_flight: HashSet<Uuid>,
+    host_probe_at: HashMap<Uuid, Instant>,
+}
+
+fn stats_chip(
+    label: &'static str,
+    icon: &'static [u8],
+    value: Option<f32>,
+    detail: Option<String>,
+    muted: Hsla,
+    danger: Hsla,
+) -> impl IntoElement {
+    let over = value.is_some_and(|value| value > 90.0);
+    h_flex()
+        .items_center()
+        .gap(px(4.))
+        .text_xs()
+        .text_color(if over { danger } else { muted })
+        .child(Icon::default().data(icon).size(px(12.)))
+        .child(label)
+        .child(match value {
+            Some(value) => match detail {
+                Some(detail) => format!("{value:.0}% ({detail})"),
+                None => format!("{value:.0}%"),
+            },
+            None => "-".to_string(),
+        })
+}
+
+/// Small dot separating two header stats.
+fn stats_dot(muted: Hsla) -> impl IntoElement {
+    div()
+        .size(px(3.))
+        .flex_shrink_0()
+        .rounded_full()
+        .bg(muted.opacity(0.4))
 }
 
 impl WorkspaceView {
@@ -164,10 +212,19 @@ impl WorkspaceView {
             settings_panel: None,
             command_palette: None,
             sidebar_collapsed: false,
+            host_stats: HashMap::new(),
+            stats_in_flight: HashSet::new(),
+            connecting: HashSet::new(),
+            host_ping: HashMap::new(),
+            ping_in_flight: HashSet::new(),
+            host_probe_at: HashMap::new(),
         };
         this.bind_shell_keys(cx);
         this.refresh_hosts(cx);
         this.watch_connections(cx);
+        this.watch_host_stats(cx);
+        this.watch_host_ping(cx);
+        this.sync_sidebar_statuses(cx);
 
         cx.subscribe_in(&this.sidebar, window, |this, _, event, window, cx| {
             match event {
@@ -449,6 +506,7 @@ impl WorkspaceView {
         err: anyhow::Error,
         cx: &mut Context<Self>,
     ) {
+        self.connecting.remove(&host_id);
         self.mark_disconnected(host_id);
         if let Some(changed) = err.downcast_ref::<HostKeyChanged>() {
             let path = known_hosts_path()
@@ -831,6 +889,7 @@ impl WorkspaceView {
                     }
                     cx.notify();
                 }
+                this.sync_sidebar_statuses(cx);
             });
             if updated.is_err() {
                 break;
@@ -839,7 +898,126 @@ impl WorkspaceView {
         .detach();
     }
 
+    /// Sample RAM/CPU/DISK for every host with an open session.
+    fn watch_host_stats(&self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| loop {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            let jobs: Vec<(Uuid, Arc<SshSession>)> = match this.update(cx, |this, _| {
+                let mut jobs = Vec::new();
+                for (host_id, session) in &this.sessions {
+                    if this.stats_in_flight.insert(*host_id) {
+                        jobs.push((*host_id, session.clone()));
+                    }
+                }
+                jobs
+            }) {
+                Ok(jobs) => jobs,
+                Err(_) => break,
+            };
+            for (host_id, session) in jobs {
+                let stats = tokio::time::timeout(
+                    Duration::from_secs(5),
+                    crate::ssh::stats::fetch(&session),
+                )
+                .await
+                .ok()
+                .and_then(|result| result.ok());
+                if this
+                    .update(cx, |this, cx| {
+                        this.stats_in_flight.remove(&host_id);
+                        if let Some(stats) = stats {
+                            this.host_stats.insert(host_id, stats);
+                            cx.notify();
+                        }
+                    })
+                    .is_err()
+                {
+                    return;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Probe hosts without a session so their cards show a reachable dot.
+    fn watch_host_ping(&self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| loop {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            let probes: Vec<(Uuid, String, u16)> = match this.update(cx, |this, _| {
+                let now = Instant::now();
+                let mut probes = Vec::new();
+                for host in this.vault.hosts() {
+                    if this.sessions.contains_key(&host.id)
+                        || this.ping_in_flight.contains(&host.id)
+                    {
+                        continue;
+                    }
+                    let due = this
+                        .host_probe_at
+                        .get(&host.id)
+                        .is_none_or(|at| now.duration_since(*at) >= Duration::from_secs(30));
+                    if due {
+                        this.host_probe_at.insert(host.id, now);
+                        this.ping_in_flight.insert(host.id);
+                        probes.push((host.id, host.address.clone(), host.port));
+                    }
+                }
+                this.host_ping.retain(|id, _| !this.sessions.contains_key(id));
+                probes
+            }) {
+                Ok(probes) => probes,
+                Err(_) => break,
+            };
+            for (host_id, address, port) in probes {
+                let online = tokio::time::timeout(
+                    Duration::from_secs(2),
+                    tokio::net::TcpStream::connect((address.as_str(), port)),
+                )
+                .await
+                .is_ok_and(|result| result.is_ok());
+                if this
+                    .update(cx, |this, _| {
+                        this.ping_in_flight.remove(&host_id);
+                        this.host_ping.insert(host_id, online);
+                    })
+                    .is_err()
+                {
+                    return;
+                }
+            }
+            let _ = this.update(cx, |this, cx| this.sync_sidebar_statuses(cx));
+        })
+        .detach();
+    }
+
+    /// Mirror session/probe state into the dots on the sidebar cards.
+    fn sync_sidebar_statuses(&mut self, cx: &mut Context<Self>) {
+        let mut statuses = HashMap::new();
+        for host in self.vault.hosts() {
+            let status = if self.sessions.contains_key(&host.id) {
+                HostStatus::Online
+            } else if self.disconnected.contains(&host.id) {
+                HostStatus::Offline
+            } else if self.connecting.contains(&host.id) {
+                HostStatus::Connecting
+            } else if let Some(online) = self.host_ping.get(&host.id) {
+                if *online {
+                    HostStatus::Online
+                } else {
+                    HostStatus::Offline
+                }
+            } else {
+                HostStatus::Unknown
+            };
+            statuses.insert(host.id, status);
+        }
+        self.sidebar
+            .update(cx, |sidebar, cx| sidebar.set_host_statuses(statuses, cx));
+    }
+
     fn mark_disconnected(&mut self, host_id: Uuid) {
+        self.host_stats.remove(&host_id);
+        self.connecting.remove(&host_id);
         if !self.disconnected.contains(&host_id) {
             self.disconnected.push(host_id);
         }
@@ -1039,6 +1217,8 @@ impl WorkspaceView {
             self.push_terminal_tab(&host, session, cx);
             return;
         }
+        self.connecting.insert(host.id);
+        self.sync_sidebar_statuses(cx);
         cx.spawn(async move |this, cx| {
             let session = match Self::connect_session_static(&host, sessions, notice).await {
                 Ok(session) => session,
@@ -1061,6 +1241,7 @@ impl WorkspaceView {
                 }
             };
             let _ = this.update(cx, |this, cx| {
+                this.connecting.remove(&host.id);
                 this.sessions.insert(host.id, session);
                 this.disconnected.retain(|id| *id != host.id);
                 this.reconnect_attempts.remove(&host.id);
@@ -1192,6 +1373,8 @@ impl WorkspaceView {
         let host_id = host.id;
         let sessions = self.sessions.clone();
         let notice = self.notice_tx.clone();
+        self.connecting.insert(host_id);
+        self.sync_sidebar_statuses(cx);
         cx.spawn(async move |this, cx| {
             let session = match Self::connect_session_static(&host, sessions, notice).await {
                 Ok(session) => session,
@@ -1206,6 +1389,7 @@ impl WorkspaceView {
                 Ok(client) => client,
                 Err(err) => {
                     let _ = this.update(cx, |this, cx| {
+                        this.connecting.remove(&host_id);
                         this.mark_disconnected(host_id);
                         this.notify_error(format!("{name}: {err}"), cx);
                     });
@@ -1213,6 +1397,7 @@ impl WorkspaceView {
                 }
             };
             let _ = this.update(cx, |this, cx| {
+                this.connecting.remove(&host_id);
                 this.sessions.insert(host_id, session);
                 this.disconnected.retain(|x| *x != host_id);
                 this.reconnect_attempts.remove(&host_id);
@@ -1377,6 +1562,9 @@ impl Render for WorkspaceView {
             .and_then(|index| self.tabs.get(index))
             .map(|tab| tab.host_id)
             .filter(|host_id| self.sessions.contains_key(host_id));
+        let host_stats = connected_host.and_then(|host_id| self.host_stats.get(&host_id).copied());
+        let muted = cx.theme().muted_foreground;
+        let danger = cx.theme().danger;
         let current_theme = Settings::load().theme;
         let theme_toggle = if current_theme.is_light() {
             Button::new("theme-dark")
@@ -1432,7 +1620,41 @@ impl Render for WorkspaceView {
                     .flex_1()
                     .flex()
                     .items_center()
-                    .when(sidebar_collapsed, |row| row.child(sidebar_expand)),
+                    .gap(px(10.))
+                    .when(sidebar_collapsed, |row| row.child(sidebar_expand))
+                    .when_some(host_stats, |row, stats| {
+                        row.child(stats_chip(
+                            "CPU",
+                            include_bytes!("../../assets/icons/cpu.svg"),
+                            Some(stats.cpu),
+                            None,
+                            muted,
+                            danger,
+                        ))
+                        .child(stats_dot(muted))
+                        .child(stats_chip(
+                            "RAM",
+                            include_bytes!("../../assets/icons/memory-stick.svg"),
+                            Some(stats.mem),
+                            None,
+                            muted,
+                            danger,
+                        ))
+                        .child(stats_dot(muted))
+                        .child(stats_chip(
+                            "DISK",
+                            include_bytes!("../../assets/icons/hard-drive.svg"),
+                            stats.disk,
+                            stats
+                                .disk_used
+                                .zip(stats.disk_total)
+                                .map(|(used, total)| {
+                                    format!("{}/{}", format_size(used), format_size(total))
+                                }),
+                            muted,
+                            danger,
+                        ))
+                    }),
             )
             .child(header_actions);
         let tab_row = h_flex()
@@ -1525,7 +1747,7 @@ impl Render for WorkspaceView {
                     row.child(
                         div()
                             .absolute()
-                            .top(px(92.))
+                            .top(px(86.))
                             .left(px(308.))
                             .w(px(24.))
                             .h(px(24.))

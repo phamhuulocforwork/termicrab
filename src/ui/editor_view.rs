@@ -27,11 +27,11 @@ use tokio_util::sync::CancellationToken;
 
 use super::editor_actions::{
     EditorClearSearch, EditorCopySelection, EditorFocusSearch, EditorPageDown, EditorPageUp,
-    OpenJsonPreview, ToggleSoftWrap,
+    EditorSelectAll, OpenJsonPreview, ToggleSoftWrap,
 };
 use super::editor_caret::{
     CaretSelection, TextPoint, caret_head_for_keystroke, caret_offset_on_line, clamp_offset,
-    copy_between, selection_range_on_line,
+    copy_between, move_document_end, move_document_start, selection_range_on_line,
 };
 use super::editor_line::{EditorLineText, EditorPointerState};
 use crate::{
@@ -370,6 +370,8 @@ impl EditorView {
             KeyBinding::new("pagedown", EditorPageDown, Some("Editor")),
             KeyBinding::new("ctrl-c", EditorCopySelection, Some("Editor")),
             KeyBinding::new("cmd-c", EditorCopySelection, Some("Editor")),
+            KeyBinding::new("ctrl-a", EditorSelectAll, Some("Editor")),
+            KeyBinding::new("cmd-a", EditorSelectAll, Some("Editor")),
             KeyBinding::new("alt-z", ToggleSoftWrap, Some("Editor")),
         ]);
         let pane_focus = cx.focus_handle();
@@ -961,6 +963,15 @@ impl EditorView {
         true
     }
 
+    fn select_all(&mut self, cx: &mut Context<Self>) {
+        let anchor = move_document_start();
+        let head = move_document_end(&self.document);
+        self.caret = Some(CaretSelection { anchor, head });
+        self.preferred_column = head.offset;
+        self.scroll_to_caret();
+        cx.notify();
+    }
+
     fn download(&mut self, cx: &mut Context<Self>) {
         let client = self.client.clone();
         let path = self.document.path.clone();
@@ -1299,6 +1310,7 @@ impl Render for EditorView {
                     cx.propagate();
                 }
             }))
+            .on_action(cx.listener(|this, _: &EditorSelectAll, _, cx| this.select_all(cx)))
             .on_action(cx.listener(|this, _: &ToggleSoftWrap, _, cx| this.toggle_soft_wrap(cx)))
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
                 if this.handle_caret_key(&event.keystroke, cx) {

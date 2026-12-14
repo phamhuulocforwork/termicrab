@@ -225,4 +225,35 @@ impl SshSession {
             .await
             .map_err(|e| anyhow!("could not open SSH channel: {e}"))
     }
+
+    /// Run `command` on a fresh session channel and return its stdout.
+    pub async fn exec(&self, command: &str) -> Result<String> {
+        let mut channel = self.open_channel().await?;
+        channel
+            .exec(true, command)
+            .await
+            .map_err(|e| anyhow!("could not run remote command: {e}"))?;
+        let mut output = String::new();
+        let mut status = None;
+        loop {
+            match channel.wait().await {
+                Some(russh::ChannelMsg::Data { data }) => {
+                    output.push_str(&String::from_utf8_lossy(&data));
+                }
+                Some(russh::ChannelMsg::ExitStatus { exit_status }) => {
+                    status = Some(exit_status);
+                }
+                Some(russh::ChannelMsg::Eof) | Some(russh::ChannelMsg::Close) | None => break,
+                Some(_) => {}
+            }
+        }
+        let _ = channel.close().await;
+        match status {
+            Some(status) if status != 0 => {
+                return Err(anyhow!("remote command exited with status {status}"));
+            }
+            _ => {}
+        }
+        Ok(output)
+    }
 }

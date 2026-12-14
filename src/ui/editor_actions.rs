@@ -10,6 +10,7 @@ gpui_kit::gpui::actions!(
         EditorPageUp,
         EditorPageDown,
         EditorCopySelection,
+        EditorSelectAll,
         ToggleSoftWrap,
     ]
 );
