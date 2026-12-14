@@ -7,16 +7,32 @@ use std::sync::{
 };
 
 use gpui_kit::gpui::{
-    App, BorderStyle, Bounds, Corners, DispatchPhase, Edges, Element, ElementId, GlobalElementId,
-    HighlightStyle, Hitbox, HitboxBehavior, Hsla, InspectorElementId, LayoutId,
+    App, BorderStyle, Bounds, Corners, CursorStyle, DispatchPhase, Edges, Element, ElementId,
+    GlobalElementId, HighlightStyle, Hitbox, HitboxBehavior, Hsla, InspectorElementId, LayoutId,
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point,
-    SharedString, StyledText, Window, transparent_black,
+    SharedString, StyledText, Window, point, px, size, transparent_black,
 };
 
 /// Shared across visible rows so drag state is coherent between lines.
 #[derive(Clone, Default)]
 pub struct EditorPointerState {
     pub dragging: Arc<AtomicBool>,
+}
+
+/// Vertical rules marking each indentation level of a line.
+#[derive(Clone, Copy)]
+pub struct IndentGuides {
+    /// Columns per indentation level.
+    pub width: usize,
+    pub color: Hsla,
+    /// Leading columns of the original line, when the text handed to the
+    /// element was stripped of its indentation (soft wrap).
+    pub leading: Option<usize>,
+    /// Columns stripped from the text before layout. Guides left of the
+    /// layout bounds are placed inside the caller-provided left margin.
+    pub offset: usize,
+    /// Advance of one stripped column, used to place guides in the margin.
+    pub space_width: Pixels,
 }
 
 pub struct EditorLineText {
@@ -28,10 +44,14 @@ pub struct EditorLineText {
     caret_at: Option<usize>,
     selection_color: Hsla,
     caret_color: Hsla,
+    link_range: Option<Range<usize>>,
+    link_color: Hsla,
+    indent_guides: Option<IndentGuides>,
     pointer: EditorPointerState,
-    on_press: Rc<dyn Fn(usize, usize, bool, &mut Window, &mut App)>,
+    on_press: Rc<dyn Fn(usize, usize, usize, bool, bool, &mut Window, &mut App)>,
     on_drag: Rc<dyn Fn(usize, usize, &mut Window, &mut App)>,
     on_release: Rc<dyn Fn(&mut App)>,
+    on_hover: Option<Rc<dyn Fn(usize, usize, &mut Window, &mut App)>>,
 }
 
 impl EditorLineText {
@@ -40,7 +60,7 @@ impl EditorLineText {
         line_ix: usize,
         text: impl Into<SharedString>,
         pointer: EditorPointerState,
-        on_press: impl Fn(usize, usize, bool, &mut Window, &mut App) + 'static,
+        on_press: impl Fn(usize, usize, usize, bool, bool, &mut Window, &mut App) + 'static,
         on_drag: impl Fn(usize, usize, &mut Window, &mut App) + 'static,
         on_release: impl Fn(&mut App) + 'static,
     ) -> Self {
@@ -53,10 +73,14 @@ impl EditorLineText {
             caret_at: None,
             selection_color: transparent_black(),
             caret_color: transparent_black(),
+            link_range: None,
+            link_color: transparent_black(),
+            indent_guides: None,
             pointer,
             on_press: Rc::new(on_press),
             on_drag: Rc::new(on_drag),
             on_release: Rc::new(on_release),
+            on_hover: None,
         }
     }
 
@@ -82,6 +106,50 @@ impl EditorLineText {
 
     pub fn caret_color(mut self, color: Hsla) -> Self {
         self.caret_color = color;
+        self
+    }
+
+    pub fn link_range(mut self, range: Option<Range<usize>>, color: Hsla) -> Self {
+        self.link_range = range;
+        self.link_color = color;
+        self
+    }
+
+    pub fn indent_guides(mut self, width: usize, color: Hsla) -> Self {
+        self.indent_guides = Some(IndentGuides {
+            width,
+            color,
+            leading: None,
+            offset: 0,
+            space_width: px(0.),
+        });
+        self
+    }
+
+    /// Guides for a line whose leading indentation was stripped and rendered as
+    /// a margin before this element.
+    pub fn indent_guides_stripped(
+        mut self,
+        width: usize,
+        color: Hsla,
+        leading: usize,
+        space_width: Pixels,
+    ) -> Self {
+        self.indent_guides = Some(IndentGuides {
+            width,
+            color,
+            leading: Some(leading),
+            offset: leading,
+            space_width,
+        });
+        self
+    }
+
+    pub fn on_hover(
+        mut self,
+        handler: impl Fn(usize, usize, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_hover = Some(Rc::new(handler));
         self
     }
 
@@ -174,6 +242,40 @@ fn offset_at(layout: &gpui_kit::gpui::TextLayout, event_position: Point<Pixels>)
         .unwrap_or_else(|index| index)
 }
 
+fn paint_indent_guides(
+    layout: &gpui_kit::gpui::TextLayout,
+    text_leading: usize,
+    guides: IndentGuides,
+    window: &mut Window,
+) {
+    if guides.width == 0 {
+        return;
+    }
+    let bounds = layout.bounds();
+    let leading = guides.leading.unwrap_or(text_leading);
+    let mut level = 1;
+    while level * guides.width < leading {
+        let column = level * guides.width;
+        let x = if column >= guides.offset {
+            match layout.position_for_index(column - guides.offset) {
+                Some(position) => position.x,
+                None => break,
+            }
+        } else {
+            bounds.left() - guides.space_width * (guides.offset - column) as f32
+        };
+        window.paint_quad(PaintQuad {
+            bounds: Bounds::new(point(x, bounds.top()), size(px(1.), bounds.size.height)),
+            background: guides.color.into(),
+            corner_radii: Corners::default(),
+            border_widths: Edges::default(),
+            border_color: transparent_black(),
+            border_style: BorderStyle::default(),
+        });
+        level += 1;
+    }
+}
+
 impl Element for EditorLineText {
     /// Same `StyledText` through layout, prepaint, and paint so `with_highlights`
     /// runs are not dropped when `request_layout` consumes them.
@@ -242,13 +344,22 @@ impl Element for EditorLineText {
         if let Some(offset) = self.caret_at {
             paint_caret(&layout, offset, self.caret_color, window);
         }
+        if let Some(range) = self.link_range.clone() {
+            paint_selection(&layout, range, self.link_color, window);
+            window.set_cursor_style(CursorStyle::PointingHand, hitbox);
+        }
+        if let Some(guides) = self.indent_guides {
+            let leading = self.text.len() - self.text.trim_start().len();
+            paint_indent_guides(&layout, leading, guides, window);
+        }
 
         let layout_press = layout.clone();
-        let layout_drag = layout;
+        let layout_drag = layout.clone();
         let line_ix = self.line_ix;
         let on_press = self.on_press.clone();
         let on_drag = self.on_drag.clone();
         let on_release = self.on_release.clone();
+        let on_hover = self.on_hover.clone();
         let dragging_down = self.pointer.dragging.clone();
         let dragging_move = self.pointer.dragging.clone();
         let dragging_up = self.pointer.dragging.clone();
@@ -265,15 +376,34 @@ impl Element for EditorLineText {
                 }
                 dragging_down.store(true, Ordering::Release);
                 let offset = offset_at(&layout_press, event.position);
-                on_press(line_ix, offset, event.modifiers.shift, window, cx);
+                let secondary = event.modifiers.secondary(cx);
+                on_press(
+                    line_ix,
+                    offset,
+                    event.click_count,
+                    event.modifiers.shift,
+                    secondary,
+                    window,
+                    cx,
+                );
                 window.refresh();
             }
         });
 
         window.on_mouse_event({
             let hitbox = hitbox.clone();
+            let layout_hover = layout.clone();
             move |event: &MouseMoveEvent, phase, window, cx| {
-                if phase != DispatchPhase::Bubble || !dragging_move.load(Ordering::Acquire) {
+                if phase != DispatchPhase::Bubble {
+                    return;
+                }
+                if event.pressed_button.is_none() && hitbox.is_hovered(window) {
+                    if let Some(handler) = on_hover.as_ref() {
+                        let offset = offset_at(&layout_hover, event.position);
+                        handler(line_ix, offset, window, cx);
+                    }
+                }
+                if !dragging_move.load(Ordering::Acquire) {
                     return;
                 }
                 if event.pressed_button != Some(MouseButton::Left) {

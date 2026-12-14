@@ -2,6 +2,8 @@
 
 use std::ops::Range;
 
+use gpui_kit::gpui::Keystroke;
+
 use crate::editor::Document;
 
 /// A byte offset into a specific document line (UTF-8).
@@ -120,6 +122,37 @@ pub fn next_word_offset(line: &str, offset: usize) -> usize {
     index
 }
 
+/// Byte range of the word at `offset`; falls back to the character under the
+/// cursor when it sits on punctuation or whitespace.
+pub fn word_range_at(line: &str, offset: usize) -> Range<usize> {
+    let offset = offset.min(line.len());
+    let is_word = |c: char| c.is_alphanumeric() || c == '_';
+    let mut start = offset;
+    while let Some((ix, c)) = line[..start].char_indices().next_back() {
+        if !is_word(c) {
+            break;
+        }
+        start = ix;
+    }
+    let mut end = offset;
+    while let Some(c) = line[end..].chars().next() {
+        if !is_word(c) {
+            break;
+        }
+        end += c.len_utf8();
+    }
+    if start < end {
+        return start..end;
+    }
+    if let Some(c) = line[offset..].chars().next() {
+        return offset..offset + c.len_utf8();
+    }
+    match line[..offset].chars().next_back() {
+        Some(c) => offset - c.len_utf8()..offset,
+        None => offset..offset,
+    }
+}
+
 pub fn move_left(document: &Document, head: TextPoint) -> TextPoint {
     if head.offset > 0 {
         return TextPoint {
@@ -214,6 +247,44 @@ pub fn preferred_column(selection: CaretSelection) -> usize {
     selection.head.offset
 }
 
+/// Maps editor navigation keys to a new caret head, or `None` if unhandled.
+pub fn caret_head_for_keystroke(
+    document: &Document,
+    stroke: &Keystroke,
+    head: TextPoint,
+    preferred_column: usize,
+    is_mac: bool,
+) -> Option<TextPoint> {
+    let control = stroke.modifiers.control;
+    let word = if is_mac {
+        stroke.modifiers.alt
+    } else {
+        control
+    };
+
+    let line_text = |line: usize| document.line_str(line).unwrap_or_default();
+
+    Some(match stroke.key.as_str() {
+        "left" if word => TextPoint {
+            line: head.line,
+            offset: previous_word_offset(&line_text(head.line), head.offset),
+        },
+        "right" if word => TextPoint {
+            line: head.line,
+            offset: next_word_offset(&line_text(head.line), head.offset),
+        },
+        "left" => move_left(document, head),
+        "right" => move_right(document, head),
+        "up" => move_up(document, head, preferred_column),
+        "down" => move_down(document, head, preferred_column),
+        "home" if control => move_document_start(),
+        "end" if control => move_document_end(document),
+        "home" => move_line_start(head),
+        "end" => move_line_end(document, head),
+        _ => return None,
+    })
+}
+
 /// Extract UTF-8 text between anchor and head, newline-separated across lines.
 pub fn copy_between(document: &Document, selection: CaretSelection) -> Option<String> {
     if selection.is_collapsed() {
@@ -253,6 +324,18 @@ mod tests {
         assert_eq!(previous_word_offset(line, 7), 0);
         assert_eq!(next_word_offset(line, 0), 7);
         assert_eq!(next_word_offset(line, 4), 7);
+    }
+
+    #[test]
+    fn word_range_selects_the_word_under_the_cursor() {
+        let line = "  \"id\": \"abc_def\",";
+        assert_eq!(word_range_at(line, 4), 3..5);
+        assert_eq!(word_range_at(line, 9), 9..16);
+        // On punctuation: select that character.
+        assert_eq!(word_range_at(line, 6), 6..7);
+        // Multi-byte characters stay on char boundaries (CJK counts as alphanumeric).
+        let text = "\"雪敵\"";
+        assert_eq!(word_range_at(text, 1), 1..7);
     }
 
     #[test]

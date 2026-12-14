@@ -173,6 +173,33 @@ fn default_dark_theme() -> ThemeId {
     ThemeId::DefaultDark
 }
 
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum JsonIndent {
+    #[default]
+    Two,
+    Four,
+    Tab,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct JsonPreviewSettings {
+    pub indent: JsonIndent,
+    pub sort_keys: bool,
+    pub url_decode: bool,
+}
+
+impl Default for JsonPreviewSettings {
+    fn default() -> Self {
+        Self {
+            indent: JsonIndent::Two,
+            sort_keys: false,
+            url_decode: true,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Settings {
@@ -190,6 +217,9 @@ pub struct Settings {
     pub command_palette_shortcut: String,
     /// When a palette action id is missing, it is treated as enabled.
     pub palette_actions_enabled: HashMap<String, bool>,
+    pub json_preview: JsonPreviewSettings,
+    /// Soft-wrap long lines in text views (editor, JSON preview).
+    pub soft_wrap: bool,
 }
 
 impl Default for Settings {
@@ -205,6 +235,8 @@ impl Default for Settings {
             terminal_font_family: DEFAULT_TERMINAL_FONT_FAMILY.to_string(),
             command_palette_shortcut: DEFAULT_COMMAND_PALETTE_SHORTCUT.to_string(),
             palette_actions_enabled: HashMap::new(),
+            json_preview: JsonPreviewSettings::default(),
+            soft_wrap: false,
         }
     }
 }
@@ -342,6 +374,12 @@ mod tests {
             .unwrap();
             assert_eq!(serde_json::from_str::<Settings>(&json).unwrap().theme, id);
         }
+    }
+
+    #[test]
+    fn json_preview_defaults_without_field() {
+        let settings: Settings = serde_json::from_str(r#"{}"#).unwrap();
+        assert_eq!(settings.json_preview, JsonPreviewSettings::default());
     }
 
     #[test]

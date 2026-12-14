@@ -8,11 +8,14 @@ use std::sync::LazyLock;
 use gpui_kit::gpui::prelude::*;
 use gpui_kit::gpui::{Hsla, SharedString, rgb, svg, px};
 
+use crate::editor::document::MAX_MEMORY;
+
 #[path = "zed_icon_data.rs"]
 mod zed_icon_data;
 
-/// Files above this size are never handed to the text viewer, so an unknown
-/// extension cannot pull a huge binary over SFTP line by line.
+/// Cap for files whose extension is unknown: they might be binary, so they are
+/// never handed to the text viewer above this size and cannot be pulled over
+/// SFTP line by line.
 pub const MAX_TEXT_PREVIEW: u64 = 8 * 1024 * 1024;
 
 /// Coarse categories: enough to pick an icon and a preview strategy.
@@ -228,20 +231,22 @@ fn tint(hex: u32) -> Hsla {
     rgb(hex).into()
 }
 
-/// Whether the text viewer can show this file. Only text-like categories, and
-/// only up to [`MAX_TEXT_PREVIEW`].
+/// Whether the text viewer can show this file. Known text-like categories are
+/// bound by the viewer's own memory ceiling ([`MAX_MEMORY`]: it loads in 1 MB
+/// ranges and keeps only the tail of larger files); unknown extensions keep the
+/// small [`MAX_TEXT_PREVIEW`] cap.
 pub fn is_text_previewable(name: &str, len: u64) -> bool {
     let kind = file_kind(name, false);
-    let text_like = matches!(
-        kind,
+    let limit = match kind {
         FileKind::Text
-            | FileKind::Code
-            | FileKind::Data
-            | FileKind::Config
-            | FileKind::Spreadsheet
-            | FileKind::Unknown
-    );
-    text_like && len <= MAX_TEXT_PREVIEW
+        | FileKind::Code
+        | FileKind::Data
+        | FileKind::Config
+        | FileKind::Spreadsheet => MAX_MEMORY,
+        FileKind::Unknown => MAX_TEXT_PREVIEW,
+        _ => return false,
+    };
+    len <= limit
 }
 
 #[cfg(test)]
@@ -294,6 +299,13 @@ mod tests {
         assert!(is_text_previewable("notes", 2048));
         assert!(!is_text_previewable("photo.png", 1024));
         assert!(!is_text_previewable("bundle.zip", 1024));
-        assert!(!is_text_previewable("large.log", MAX_TEXT_PREVIEW + 1));
+        // Known text-like files may exceed the small cap: the document loads
+        // them in ranges and bounds its own memory.
+        assert!(is_text_previewable("big.log", 20 * 1024 * 1024));
+        assert!(is_text_previewable("large.log", MAX_MEMORY));
+        assert!(!is_text_previewable("large.log", MAX_MEMORY + 1));
+        // Unknown extensions keep the small cap.
+        assert!(is_text_previewable("weird.xyzzy", MAX_TEXT_PREVIEW));
+        assert!(!is_text_previewable("weird.xyzzy", MAX_TEXT_PREVIEW + 1));
     }
 }

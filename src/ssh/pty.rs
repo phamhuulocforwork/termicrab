@@ -23,6 +23,8 @@ trait ChunkReader: Send {
 trait ChunkWriter: Send {
     async fn write_chunk(&mut self, data: &[u8]) -> Result<()>;
     async fn resize(&mut self, cols: u16, rows: u16) -> Result<()>;
+    /// Ask the server to close the channel, ending the remote shell.
+    async fn close_channel(&mut self) -> Result<()>;
 }
 
 #[async_trait]
@@ -51,6 +53,12 @@ impl ChunkWriter for ChannelWriteHalf<client::Msg> {
             .await
             .map_err(|e| anyhow!("could not resize PTY: {e}"))
     }
+
+    async fn close_channel(&mut self) -> Result<()> {
+        self.close()
+            .await
+            .map_err(|e| anyhow!("could not close PTY channel: {e}"))
+    }
 }
 
 pub struct Pty {
@@ -60,18 +68,24 @@ pub struct Pty {
 
 impl Pty {
     pub async fn open(handle: &Handle<ClientHandler>, cols: u16, rows: u16) -> Result<Self> {
-        let channel = handle
-            .channel_open_session()
-            .await
-            .map_err(|e| anyhow!("could not open PTY channel: {e}"))?;
-        channel
+        let channel = handle.channel_open_session().await.map_err(|e| {
+            anyhow!(
+                "could not open PTY channel: {e} \
+                 (the server may have reached its session limit, e.g. OpenSSH MaxSessions; \
+                 close unused tabs)"
+            )
+        })?;
+        if let Err(e) = channel
             .request_pty(true, "xterm-256color", cols as u32, rows as u32, 0, 0, &[])
             .await
-            .map_err(|e| anyhow!("PTY request failed: {e}"))?;
-        channel
-            .request_shell(true)
-            .await
-            .map_err(|e| anyhow!("shell request failed: {e}"))?;
+        {
+            let _ = channel.close().await;
+            return Err(anyhow!("PTY request failed: {e}"));
+        }
+        if let Err(e) = channel.request_shell(true).await {
+            let _ = channel.close().await;
+            return Err(anyhow!("shell request failed: {e}"));
+        }
         let (reader, writer) = channel.split();
         Ok(Self::from_halves(reader, writer))
     }
@@ -93,6 +107,12 @@ impl Pty {
 
     pub async fn resize(&self, cols: u16, rows: u16) -> Result<()> {
         self.writer.lock().await.resize(cols, rows).await
+    }
+
+    /// Close the channel so the server-side shell exits. The PTY is unusable
+    /// afterwards and a pending [`recv`](Self::recv) returns `None`.
+    pub async fn close(&self) -> Result<()> {
+        self.writer.lock().await.close_channel().await
     }
 
     /// One chunk of raw server output, or `None` when the shell is gone.
@@ -136,6 +156,10 @@ mod tests {
         async fn resize(&mut self, _cols: u16, _rows: u16) -> Result<()> {
             Ok(())
         }
+
+        async fn close_channel(&mut self) -> Result<()> {
+            self.0.shutdown().await.map_err(|e| anyhow!("{e}"))
+        }
     }
 
     /// A read pending on an idle PTY holds the reader lock only; a write must
@@ -172,5 +196,23 @@ mod tests {
             .expect("recv did not wake after server data")
             .unwrap();
         assert_eq!(chunk.as_slice(), b"pong");
+    }
+
+    /// Closing the PTY must shut the channel down, not just drop our handle:
+    /// the server has to see EOF so the remote shell exits.
+    #[tokio::test]
+    async fn close_shuts_down_the_channel() {
+        let (client, mut server) = tokio::io::duplex(64);
+        let (reader, writer) = tokio::io::split(client);
+        let pty = Pty::from_halves(DuplexReader(reader), DuplexWriter(writer));
+
+        pty.close().await.unwrap();
+
+        let mut buf = [0u8; 8];
+        let n = tokio::time::timeout(Duration::from_secs(1), server.read(&mut buf))
+            .await
+            .expect("server read did not finish after close")
+            .unwrap();
+        assert_eq!(n, 0, "server must see EOF after the channel is closed");
     }
 }

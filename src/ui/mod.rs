@@ -4,6 +4,7 @@ pub mod macro_runner;
 pub mod editor_caret;
 pub mod editor_line;
 pub mod editor_view;
+pub mod json_view;
 pub mod file_icons;
 pub mod sftp_actions;
 pub mod sftp_search;

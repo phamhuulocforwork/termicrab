@@ -38,7 +38,9 @@ use super::{
     sftp_view::{SftpEvent, SftpView},
     sidebar::{SidebarEvent, SidebarView},
     tabs::{AppTab, TabKind, TabStrip, TabsEvent},
+    editor_actions::OpenJsonPreview,
     editor_view::EditorView,
+    json_view::JsonView,
     terminal_view::{TerminalEvent, TerminalView},
     workspace_actions::{CloseActiveTab, NextTab, OpenCommandPalette, OpenSettings, PrevTab},
 };
@@ -210,6 +212,7 @@ impl WorkspaceView {
             }
             TabsEvent::Close(index) => {
                 if *index < this.tabs.len() {
+                    this.close_tab_pty(*index, cx);
                     this.tabs.remove(*index);
                     this.requests.remove(*index);
                     this.active = if this.tabs.is_empty() {
@@ -251,6 +254,7 @@ impl WorkspaceView {
             return;
         };
         if index < self.tabs.len() {
+            self.close_tab_pty(index, cx);
             self.tabs.remove(index);
             self.requests.remove(index);
             self.active = if self.tabs.is_empty() {
@@ -307,6 +311,16 @@ impl WorkspaceView {
         .detach();
     }
 
+    /// Close the SSH channel behind a terminal tab before removing it, so the
+    /// remote shell exits instead of leaking a server-side session (OpenSSH
+    /// allows only `MaxSessions`, 10 by default, per connection).
+    fn close_tab_pty(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(TabKind::Terminal(view)) = self.tabs.get(index).map(|tab| &tab.kind) else {
+            return;
+        };
+        view.update(cx, |view, cx| view.close_pty(cx));
+    }
+
     fn close_terminal_tab_at(&mut self, index: usize, cx: &mut Context<Self>) {
         if index >= self.tabs.len() {
             return;
@@ -314,6 +328,7 @@ impl WorkspaceView {
         if !matches!(self.tabs[index].kind, TabKind::Terminal(_)) {
             return;
         }
+        self.close_tab_pty(index, cx);
         self.tabs.remove(index);
         self.requests.remove(index);
         self.active = if self.tabs.is_empty() {
@@ -325,12 +340,57 @@ impl WorkspaceView {
         self.request_content_focus(cx);
     }
 
+    fn open_json_tab(
+        &mut self,
+        action: &OpenJsonPreview,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(host_id) = self
+            .active
+            .and_then(|index| self.tabs.get(index))
+            .map(|tab| tab.host_id)
+        else {
+            return;
+        };
+        self.push_json_tab(
+            host_id,
+            action.title.to_string(),
+            action.source.clone(),
+            window,
+            cx,
+        );
+    }
+
+    /// Add a JSON preview tab for `host_id` and focus it.
+    fn push_json_tab(
+        &mut self,
+        host_id: Uuid,
+        title: String,
+        source: Arc<str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let view = cx.new(|cx| JsonView::new(source, window, cx));
+        self.tabs.push(AppTab {
+            host_id,
+            title,
+            accent_rgb: self.host_accent_rgb(host_id),
+            kind: TabKind::Json(view),
+        });
+        self.requests.push(TabRequest::File);
+        self.active = Some(self.tabs.len() - 1);
+        self.sync_tabs(cx);
+        self.focus_active_tab_content(window, cx);
+    }
+
     fn focus_active_tab_content(&self, window: &mut Window, cx: &mut Context<Self>) {
         let focus = self.active.and_then(|index| self.tabs.get(index)).map(|tab| {
             match &tab.kind {
                 TabKind::Terminal(view) => view.read(cx).pane_focus(),
                 TabKind::Sftp(view) => view.read(cx).pane_focus(),
                 TabKind::File(view) => view.read(cx).pane_focus(),
+                TabKind::Json(view) => view.read(cx).pane_focus(),
             }
         });
         let Some(focus) = focus else {
@@ -865,6 +925,7 @@ impl WorkspaceView {
                     TabKind::Terminal(view) => TabKind::Terminal(view.clone()),
                     TabKind::Sftp(view) => TabKind::Sftp(view.clone()),
                     TabKind::File(view) => TabKind::File(view.clone()),
+                    TabKind::Json(view) => TabKind::Json(view.clone()),
                 },
             })
             .collect();
@@ -958,6 +1019,7 @@ impl WorkspaceView {
                 Ok(pty) => pty,
                 Err(err) => {
                     let _ = this.update(cx, |this, cx| {
+                        this.sessions.remove(&host.id);
                         this.mark_disconnected(host.id);
                         this.notify_error(format!("{}: {}", host.name, err), cx);
                     });
@@ -1013,6 +1075,7 @@ impl WorkspaceView {
                 Ok(pty) => pty,
                 Err(err) => {
                     let _ = this.update(cx, |this, cx| {
+                        this.sessions.remove(&id);
                         this.mark_disconnected(id);
                         this.notify_error(format!("{name}: {err}"), cx);
                     });
@@ -1072,6 +1135,7 @@ impl WorkspaceView {
             .filter(|i| self.tabs[*i].host_id == host_id)
             .collect();
         for index in indices.into_iter().rev() {
+            self.close_tab_pty(index, cx);
             self.tabs.remove(index);
             self.requests.remove(index);
         }
@@ -1166,6 +1230,9 @@ impl WorkspaceView {
                     this.sync_tabs(cx);
                     this.focus_active_tab_content(window, cx);
                 }
+                SftpEvent::OpenJsonInTab { title, source } => {
+                    this.push_json_tab(host_id, title.clone(), source.clone(), window, cx);
+                }
             }
         })
         .detach();
@@ -1243,6 +1310,12 @@ impl Render for WorkspaceView {
             TabKind::Terminal(view) => div().size_full().child(view.clone()),
             TabKind::Sftp(view) => div().size_full().child(view.clone()),
             TabKind::File(view) => div().size_full().child(view.clone()),
+            TabKind::Json(view) => div()
+                .size_full()
+                .min_h_0()
+                .flex_1()
+                .overflow_hidden()
+                .child(view.clone()),
         });
 
         let shell_focus = self.shell_focus.clone();
@@ -1504,6 +1577,9 @@ impl Render for WorkspaceView {
         }))
         .on_action(cx.listener(|this, _: &OpenSettings, window, cx| {
             this.open_settings(window, cx);
+        }))
+        .on_action(cx.listener(|this, action: &OpenJsonPreview, window, cx| {
+            this.open_json_tab(action, window, cx);
         }))
     }
 }

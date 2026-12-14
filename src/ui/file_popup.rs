@@ -19,8 +19,10 @@ use gpui_kit::gpui::{
 
 use crate::editor::LogHighlighter;
 use crate::ssh::{FileMeta, SftpClient};
+use crate::ui::editor_actions::OpenJsonPreview;
 use crate::ui::editor_view::EditorView;
 use crate::ui::file_icons::{file_icon, file_kind, icon_color, icon_path, is_text_previewable};
+use crate::ui::json_view::JsonView;
 use crate::ui::sftp_view::{SftpView, format_size};
 
 /// Default and minimum sizes, in pixels.
@@ -52,6 +54,7 @@ impl Render for PopupGhost {
 
 pub enum PopupBody {
     Text(Entity<EditorView>),
+    Json(Entity<JsonView>),
     Binary,
 }
 
@@ -165,7 +168,7 @@ impl FilePopup {
     pub fn take_editor(&mut self) -> Option<Entity<EditorView>> {
         match std::mem::replace(&mut self.body, PopupBody::Binary) {
             PopupBody::Text(editor) => Some(editor),
-            PopupBody::Binary => None,
+            _ => None,
         }
     }
 
@@ -185,12 +188,28 @@ impl FilePopup {
                     .cursor_pointer()
                     .compact()
                     .on_click(cx.listener(|this: &mut Self, _, _, cx| {
-                        let Some(editor) = this.take_editor() else {
-                            return;
-                        };
                         let owner = this.owner.clone();
-                        let entry = this.entry.clone();
-                        owner.update(cx, |this, cx| this.open_preview_in_tab(entry, editor, cx));
+                        let title = this.entry.name.clone();
+                        match &this.body {
+                            PopupBody::Text(_) => {
+                                let Some(editor) = this.take_editor() else {
+                                    return;
+                                };
+                                let entry = this.entry.clone();
+                                owner.update(cx, |this, cx| {
+                                    this.open_preview_in_tab(entry, editor, cx)
+                                });
+                            }
+                            PopupBody::Json(view) => {
+                                let view = view.clone();
+                                let source = view.read(cx).source();
+                                this.body = PopupBody::Binary;
+                                owner.update(cx, |this, cx| {
+                                    this.open_json_in_tab(title, source, cx)
+                                });
+                            }
+                            PopupBody::Binary => {}
+                        }
                     })),
             );
         }
@@ -275,7 +294,15 @@ pub(crate) fn popup_body_for<C: 'static>(
     window: &mut Window,
     cx: &mut Context<C>,
 ) -> PopupBody {
-    if is_text_previewable(&entry.name, entry.len) {
+    if is_json_file(&entry.name)
+        && entry.len <= crate::ui::json_view::JSON_PREVIEW_MAX
+        && is_text_previewable(&entry.name, entry.len)
+    {
+        let view = cx.new(|cx| {
+            JsonView::from_client(client, entry.path.clone().into(), window, cx)
+        });
+        PopupBody::Json(view)
+    } else if is_text_previewable(&entry.name, entry.len) {
         let editor = cx.new(|cx| {
             EditorView::new(
                 client,
@@ -290,6 +317,11 @@ pub(crate) fn popup_body_for<C: 'static>(
     } else {
         PopupBody::Binary
     }
+}
+
+fn is_json_file(name: &str) -> bool {
+    name.rsplit_once('.')
+        .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("json"))
 }
 
 fn placement_of(
@@ -339,7 +371,7 @@ impl Render for FilePopup {
         let tint = icon_color(kind, foreground, muted);
         let icon = icon_path(&self.entry.name, false, false);
         let (_, size) = self.placement();
-        let previewable = matches!(self.body, PopupBody::Text(_));
+        let previewable = matches!(self.body, PopupBody::Text(_) | PopupBody::Json(_));
 
         let header = h_flex()
             .id("file-popup-title")
@@ -379,6 +411,7 @@ impl Render for FilePopup {
 
         let inner: gpui_kit::gpui::AnyElement = match &self.body {
             PopupBody::Text(editor) => editor.clone().into_any_element(),
+            PopupBody::Json(view) => view.clone().into_any_element(),
             PopupBody::Binary => {
                 let owner = self.owner.clone();
                 let entry = self.entry.clone();
@@ -457,6 +490,22 @@ impl Render for FilePopup {
             // Clicks, hover and wheel inside the popup must not reach the tree
             // drawn behind it (`HitboxBehavior::BlockMouse`).
             .occlude()
+            // The JSON span action is normally handled by the workspace, but
+            // this popup is drawn deferred: take it here, hand the tab request
+            // to the browser, and stop it so the workspace does not open a
+            // second tab.
+            .on_action(cx.listener(
+                |this: &mut Self, action: &OpenJsonPreview, _window, cx| {
+                    let owner = this.owner.clone();
+                    let title = action.title.to_string();
+                    let source = action.source.clone();
+                    cx.stop_propagation();
+                    owner.update(cx, |this, cx| {
+                        this.open_json_in_tab(title, source, cx);
+                        this.close_preview(cx);
+                    });
+                },
+            ))
             .child(header)
             .child(body);
         if !self.maximized {

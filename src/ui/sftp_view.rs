@@ -48,6 +48,9 @@ pub enum SftpEvent {
         name: String,
         editor: Entity<EditorView>,
     },
+    /// A JSON span was opened from the preview window; only the workspace can
+    /// create the JSON tab.
+    OpenJsonInTab { title: String, source: Arc<str> },
 }
 
 impl EventEmitter<SftpEvent> for SftpView {}
@@ -724,6 +727,17 @@ impl SftpView {
             editor,
         });
         cx.notify();
+    }
+
+    /// Called by the preview window when a JSON span is opened: the workspace
+    /// owns the JSON tab, so the browser only forwards the request.
+    pub(crate) fn open_json_in_tab(
+        &mut self,
+        title: String,
+        source: Arc<str>,
+        cx: &mut Context<Self>,
+    ) {
+        cx.emit(SftpEvent::OpenJsonInTab { title, source });
     }
 
     fn watch_progress(&self, cx: &mut Context<Self>) {

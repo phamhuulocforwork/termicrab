@@ -10,6 +10,7 @@ use gpui_kit::component::{ActiveTheme, Icon, IconName, h_flex};
 use uuid::Uuid;
 
 use super::editor_view::EditorView;
+use super::json_view::JsonView;
 use super::sftp_view::SftpView;
 use super::terminal_view::TerminalView;
 
@@ -18,6 +19,7 @@ pub enum TabKind {
     Sftp(Entity<SftpView>),
     /// A preview opened from the SFTP browser as a full tab.
     File(Entity<EditorView>),
+    Json(Entity<JsonView>),
 }
 
 pub struct AppTab {
@@ -86,10 +88,13 @@ impl Render for TabStrip {
         let foreground = cx.theme().foreground;
 
         let tabs = self.tabs.iter().enumerate().map(|(i, tab)| {
-            let icon = match &tab.kind {
-                TabKind::Terminal(_) => IconName::SquareTerminal,
-                TabKind::Sftp(_) => IconName::Folder,
-                TabKind::File(_) => IconName::FileText,
+            let tab_icon = match &tab.kind {
+                TabKind::Terminal(_) => Icon::new(IconName::SquareTerminal),
+                TabKind::Sftp(_) => Icon::new(IconName::Folder),
+                TabKind::File(_) => Icon::new(IconName::FileText),
+                TabKind::Json(_) => Icon::default().data(include_bytes!(
+                    "../../assets/icons/braces.svg"
+                )),
             };
             let is_active = active_ix == Some(i);
             let underline = tab
@@ -129,7 +134,7 @@ impl Render for TabStrip {
                 .cursor_pointer()
                 .text_sm()
                 .text_color(if is_active { foreground } else { muted })
-                .child(Icon::new(icon))
+                .child(tab_icon)
                 .child(
                     div()
                         .max_w(px(180.))

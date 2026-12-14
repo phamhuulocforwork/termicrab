@@ -120,6 +120,19 @@ impl TerminalView {
         self.pump_events(pty, cx);
     }
 
+    /// Close the SSH channel behind this terminal and stop sending to it.
+    /// Called when the tab is removed so the remote shell exits instead of
+    /// leaking a server-side session.
+    pub fn close_pty(&mut self, cx: &mut Context<Self>) {
+        let Some(pty) = self.pty.take() else {
+            return;
+        };
+        cx.spawn(async move |_this, _cx| {
+            let _ = pty.close().await;
+        })
+        .detach();
+    }
+
     pub fn title(&self) -> String {
         self.title.clone()
     }

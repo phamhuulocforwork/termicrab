@@ -1,7 +1,7 @@
 //! Read-only, virtualized log viewer tab.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     ops::Range,
     sync::{
         atomic::{AtomicU64, Ordering},
@@ -13,9 +13,9 @@ use gpui_kit::base::{Scrollbar, ScrollbarMode};
 use gpui_kit::Focusable;
 use gpui_kit::gpui::prelude::*;
 use gpui_kit::gpui::{
-    ClipboardItem, Context, Entity, EventEmitter, HighlightStyle, Hsla, KeyBinding,
-    KeyDownEvent, Keystroke, Render, ScrollDelta, ScrollStrategy, ScrollEvent,
-    UniformListScrollHandle, Window, div, px, transparent_black,
+    AnyElement, ClipboardItem, Context, Entity, EventEmitter, HighlightStyle, Hsla, KeyBinding,
+    KeyDownEvent, Keystroke, ListAlignment, ListState, ModifiersChangedEvent, Render, ScrollDelta,
+    ScrollStrategy, ScrollEvent, UniformListScrollHandle, Window, div, list, px, transparent_black,
 };
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -27,20 +27,21 @@ use tokio_util::sync::CancellationToken;
 
 use super::editor_actions::{
     EditorClearSearch, EditorCopySelection, EditorFocusSearch, EditorPageDown, EditorPageUp,
+    OpenJsonPreview, ToggleSoftWrap,
 };
 use super::editor_caret::{
-    CaretSelection, TextPoint, caret_offset_on_line, clamp_offset, copy_between, move_document_end,
-    move_document_start, move_down, move_left, move_line_end, move_line_start, move_right, move_up,
-    next_word_offset, previous_word_offset, selection_range_on_line,
+    CaretSelection, TextPoint, caret_head_for_keystroke, caret_offset_on_line, clamp_offset,
+    copy_between, selection_range_on_line,
 };
 use super::editor_line::{EditorLineText, EditorPointerState};
 use crate::{
     editor::{
         Document, HighlightColors, HighlightContext, LineHighlighter, LogLevel, SearchMatch,
-        TailAction, compile_search_pattern,
+        TailAction,         compile_search_pattern,
         document::{LOAD_CONCURRENCY, plan_tail_action, ranges_for},
-        find_matches, line_level,
+        find_json_spans, find_matches, line_level,
     },
+    settings::Settings,
     ssh::{SftpClient, sftp::TransferProgress},
 };
 
@@ -51,6 +52,9 @@ const MAX_WIDTH_ITEM: usize = 20_000;
 const SEARCH_CAP: usize = 10_000;
 /// Default page size before the list reports an item height.
 const DEFAULT_PAGE_LINES: usize = 24;
+const JSON_SPAN_CACHE_CAP: usize = 2_048;
+const JSON_LINK_WASH_DARK: f32 = 0.35;
+const JSON_LINK_WASH_LIGHT: f32 = 0.22;
 
 /// One painted row. Highlighting happens here, per row, because the list decides
 /// which rows are on screen: a window precomputed from the previous scroll
@@ -159,6 +163,9 @@ fn line_row(
     warning: Hsla,
     info: Hsla,
     is_dark: bool,
+    json_hover_span: Option<Range<usize>>,
+    link_color: Hsla,
+    wrap: bool,
     _reveal_match: Option<Range<usize>>,
 ) -> impl IntoElement {
     let text = document.line_str(ix).unwrap_or_default();
@@ -185,9 +192,9 @@ fn line_row(
         pointer,
         {
             let editor = editor.clone();
-            move |line, offset, shift, window, cx| {
+            move |line, offset, _click_count, shift, secondary, window, cx| {
                 let _ = editor.update(cx, |view, cx| {
-                    view.on_line_press(line, offset, shift, window, cx)
+                    view.on_line_press(line, offset, shift, secondary, window, cx)
                 });
             }
         },
@@ -199,22 +206,32 @@ fn line_row(
                 });
             }
         },
-        move |cx| {
-            let _ = editor.update(cx, |view, _| view.on_line_release());
+        {
+            let editor = editor.clone();
+            move |cx| {
+                let _ = editor.update(cx, |view, _| view.on_line_release());
+            }
         },
     )
+    .on_hover({
+        let editor = editor.clone();
+        move |line, offset, _window, cx| {
+            let _ = editor.update(cx, |view, cx| view.on_line_hover(line, offset, cx));
+        }
+    })
     .highlights(spans)
+    .link_range(json_hover_span, link_color)
     .selection_range(line_selection)
     .caret_at(caret_at)
     .selection_color(selection_color)
     .caret_color(caret_color);
     let (row_bg, accent) = row_tint(level, danger, warning, info, muted, is_dark);
-    let mut row = h_flex()
-        .w_full()
-        .gap(px(12.))
-        .px(px(12.))
-        .items_center()
-        .bg(row_bg);
+    let mut row = h_flex().w_full().gap(px(12.)).px(px(12.)).bg(row_bg);
+    row = if wrap {
+        row.items_start()
+    } else {
+        row.items_center()
+    };
     if let Some(color) = accent {
         row = row.border_l(px(3.)).border_color(color);
     }
@@ -229,11 +246,18 @@ fn line_row(
     )
     .child(
         div()
-            .overflow_hidden()
-            .whitespace_nowrap()
+            .when(wrap, |d| d.flex_1().min_w_0().whitespace_normal())
+            .when(!wrap, |d| d.overflow_hidden().whitespace_nowrap())
             .cursor_text()
             .child(line),
     )
+}
+
+fn span_at_offset(spans: &[Range<usize>], offset: usize) -> Option<Range<usize>> {
+    spans
+        .iter()
+        .find(|span| span.start <= offset && offset < span.end)
+        .cloned()
 }
 
 fn follow_after_scroll(follow: bool, lines: i32) -> bool {
@@ -292,6 +316,9 @@ pub struct EditorView {
     load_generation: u64,
     loaded: bool,
     scroll: UniformListScrollHandle,
+    /// Wrapped mode uses a measured list instead of the uniform one.
+    list_state: ListState,
+    soft_wrap: bool,
     follow: bool,
     pane_focus: gpui_kit::gpui::FocusHandle,
     scroll_top_line: usize,
@@ -300,6 +327,12 @@ pub struct EditorView {
     preferred_column: usize,
     pointer: EditorPointerState,
     read_only: bool,
+    json_spans: HashMap<usize, Arc<[Range<usize>]>>,
+    json_pending: HashSet<usize>,
+    json_epoch: u64,
+    json_modifier: bool,
+    hover: Option<TextPoint>,
+    pending_json_open: Option<(usize, Range<usize>)>,
 }
 
 impl EditorView {
@@ -337,6 +370,7 @@ impl EditorView {
             KeyBinding::new("pagedown", EditorPageDown, Some("Editor")),
             KeyBinding::new("ctrl-c", EditorCopySelection, Some("Editor")),
             KeyBinding::new("cmd-c", EditorCopySelection, Some("Editor")),
+            KeyBinding::new("alt-z", ToggleSoftWrap, Some("Editor")),
         ]);
         let pane_focus = cx.focus_handle();
         let mut this = Self {
@@ -354,6 +388,8 @@ impl EditorView {
             load_generation: 0,
             loaded: false,
             scroll: UniformListScrollHandle::new(),
+            list_state: ListState::new(0, ListAlignment::Top, px(600.)),
+            soft_wrap: Settings::load().soft_wrap,
             follow: false,
             pane_focus,
             scroll_top_line: 0,
@@ -362,6 +398,12 @@ impl EditorView {
             preferred_column: 0,
             pointer: EditorPointerState::default(),
             read_only,
+            json_spans: HashMap::new(),
+            json_pending: HashSet::new(),
+            json_epoch: 0,
+            json_modifier: false,
+            hover: None,
+            pending_json_open: None,
         };
         this.load(path, cx);
         this.start_tail(cx);
@@ -387,8 +429,136 @@ impl EditorView {
 
     fn scroll_to_last(&self) {
         let count = self.document.line_count();
-        self.scroll
-            .scroll_to_item(count.saturating_sub(1), ScrollStrategy::Bottom);
+        if self.soft_wrap {
+            self.list_state.scroll_to_end();
+        } else {
+            self.scroll
+                .scroll_to_item(count.saturating_sub(1), ScrollStrategy::Bottom);
+        }
+    }
+
+    /// Reveal a document line in whichever list mode is active.
+    fn scroll_to_line(&self, line: usize, strategy: ScrollStrategy) {
+        if self.soft_wrap {
+            self.list_state.scroll_to_reveal_item(line);
+        } else {
+            self.scroll.scroll_to_item(line, strategy);
+        }
+    }
+
+    fn toggle_soft_wrap(&mut self, cx: &mut Context<Self>) {
+        self.soft_wrap = !self.soft_wrap;
+        let mut settings = Settings::load();
+        settings.soft_wrap = self.soft_wrap;
+        let _ = settings.save();
+        // The wrapped list measures items itself; reset so heights are fresh.
+        self.list_state.reset(self.document.line_count());
+        cx.notify();
+    }
+
+    fn invalidate_json_cache(&mut self) {
+        self.json_spans.clear();
+        self.json_pending.clear();
+        self.json_epoch = self.json_epoch.wrapping_add(1);
+    }
+
+    fn invalidate_json_line(&mut self, line: usize) {
+        self.json_spans.remove(&line);
+        self.json_pending.remove(&line);
+    }
+
+    fn ensure_json_spans(&mut self, line: usize, cx: &mut Context<Self>) {
+        if self.json_spans.contains_key(&line) || self.json_pending.contains(&line) {
+            return;
+        }
+        if self.json_spans.len() >= JSON_SPAN_CACHE_CAP {
+            self.json_spans.clear();
+        }
+        self.json_pending.insert(line);
+        let epoch = self.json_epoch;
+        let text = self.document.line_str(line).unwrap_or_default();
+        cx.spawn(async move |this, cx| {
+            let result = tokio::task::spawn_blocking(move || find_json_spans(&text)).await;
+            let _ = this.update(cx, |this, cx| {
+                this.json_pending.remove(&line);
+                if this.json_epoch != epoch {
+                    return;
+                }
+                if let Ok(spans) = result {
+                    this.json_spans.insert(line, Arc::from(spans));
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn json_title(&self, line: usize) -> String {
+        let path = self.document.path.clone();
+        let name = path
+            .trim_end_matches('/')
+            .rsplit('/')
+            .next()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("log");
+        format!("{name}:{line} · JSON")
+    }
+
+    fn open_json_span(
+        &mut self,
+        line: usize,
+        span: Range<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(text) = self.document.line_str(line) else {
+            return;
+        };
+        let Some(slice) = text.get(span.clone()) else {
+            return;
+        };
+        let title = self.json_title(line);
+        let source: Arc<str> = Arc::from(slice);
+        self.pane_focus.dispatch_action(
+            &OpenJsonPreview { title: title.into(), source },
+            window,
+            cx,
+        );
+    }
+
+    fn try_open_json_at(
+        &mut self,
+        line: usize,
+        offset: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(spans) = self.json_spans.get(&line) {
+            if let Some(span) = span_at_offset(spans, offset) {
+                self.open_json_span(line, span, window, cx);
+                return;
+            }
+        }
+        let epoch = self.json_epoch;
+        let text = self.document.line_str(line).unwrap_or_default();
+        cx.spawn(async move |this, cx| {
+            let spans =
+                tokio::task::spawn_blocking(move || find_json_spans(&text))
+                    .await
+                    .unwrap_or_default();
+            let _ = this.update(cx, |this, cx| {
+                if this.json_epoch != epoch {
+                    return;
+                }
+                let hit = span_at_offset(&spans, offset);
+                this.json_spans.insert(line, Arc::from(spans));
+                if let Some(span) = hit {
+                    this.pending_json_open = Some((line, span));
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// Queue an error toast. The id is fixed, so a failing tail poll replaces
@@ -454,6 +624,7 @@ impl EditorView {
                         document.follow = this.follow;
                         this.document = Arc::new(document);
                         this.loaded = true;
+                        this.invalidate_json_cache();
                     }
                     Ok(Err(error)) => this.notify_error(error.to_string(), cx),
                     Err(error) => this.notify_error(error.to_string(), cx),
@@ -518,10 +689,13 @@ impl EditorView {
                             let mut document = document;
                             document.follow = this.follow;
                             this.document = Arc::new(document);
+                            this.invalidate_json_cache();
                             this.scroll_to_last();
                             cx.notify();
                         }
                         Ok(Ok(TailPoll::Appended { writes, total })) => {
+                            let last_line = this.document.line_count().saturating_sub(1);
+                            this.invalidate_json_line(last_line);
                             let document = Arc::make_mut(&mut this.document);
                             for (offset, bytes) in writes {
                                 document.append_chunk(offset, &bytes);
@@ -571,7 +745,7 @@ impl EditorView {
                     Ok(Ok(matches)) => {
                         this.current_match = (!matches.is_empty()).then_some(0);
                         if let Some(hit) = matches.first() {
-                            this.scroll.scroll_to_item(hit.line, ScrollStrategy::Center);
+                            this.scroll_to_line(hit.line, ScrollStrategy::Center);
                         }
                         this.matches = matches;
                     }
@@ -599,8 +773,7 @@ impl EditorView {
         let current = self.current_match.unwrap_or(0) as isize;
         let next = (current + delta).rem_euclid(self.matches.len() as isize) as usize;
         self.current_match = Some(next);
-        self.scroll
-            .scroll_to_item(self.matches[next].line, ScrollStrategy::Center);
+        self.scroll_to_line(self.matches[next].line, ScrollStrategy::Center);
         cx.notify();
     }
 
@@ -628,14 +801,20 @@ impl EditorView {
     fn scroll_by_page(&mut self, direction: isize, window: &Window, cx: &mut Context<Self>) {
         self.estimate_viewport_lines(window);
         let page = self.viewport_lines.max(1);
-        let max = self.document.line_count().saturating_sub(1);
-        let next = if direction < 0 {
-            self.scroll_top_line.saturating_sub(page)
+        if self.soft_wrap {
+            let distance = window.line_height() * page as f32 * direction as f32;
+            self.list_state.scroll_by(distance);
+            self.scroll_top_line = self.list_state.logical_scroll_top().item_ix;
         } else {
-            (self.scroll_top_line + page).min(max)
-        };
-        self.scroll_top_line = next;
-        self.scroll.scroll_to_item(next, ScrollStrategy::Top);
+            let max = self.document.line_count().saturating_sub(1);
+            let next = if direction < 0 {
+                self.scroll_top_line.saturating_sub(page)
+            } else {
+                (self.scroll_top_line + page).min(max)
+            };
+            self.scroll_top_line = next;
+            self.scroll.scroll_to_item(next, ScrollStrategy::Top);
+        }
         if direction < 0 {
             self.follow = follow_after_scroll(self.follow, -1);
             Arc::make_mut(&mut self.document).follow = self.follow;
@@ -648,9 +827,14 @@ impl EditorView {
         line: usize,
         offset: usize,
         shift: bool,
+        secondary: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if secondary {
+            self.try_open_json_at(line, offset, window, cx);
+            return;
+        }
         self.pane_focus.focus(window, cx);
         let head = clamp_offset(
             &self.document,
@@ -695,12 +879,30 @@ impl EditorView {
 
     fn on_line_release(&mut self) {}
 
+    fn on_line_hover(&mut self, line: usize, offset: usize, cx: &mut Context<Self>) {
+        let point = TextPoint { line, offset };
+        if self.hover == Some(point) {
+            return;
+        }
+        self.hover = Some(point);
+        if self.json_modifier {
+            self.ensure_json_spans(line, cx);
+        }
+        cx.notify();
+    }
+
+    fn clear_hover(&mut self, cx: &mut Context<Self>) {
+        if self.hover.is_some() {
+            self.hover = None;
+            cx.notify();
+        }
+    }
+
     fn scroll_to_caret(&self) {
         let Some(selection) = self.caret else {
             return;
         };
-        self.scroll
-            .scroll_to_item(selection.head.line, ScrollStrategy::Center);
+        self.scroll_to_line(selection.head.line, ScrollStrategy::Center);
     }
 
     fn move_caret(
@@ -728,13 +930,6 @@ impl EditorView {
         // Navigation is always allowed: read-only only forbids changing the
         // document content, and this view has no editing path.
         let extend = stroke.modifiers.shift;
-        let mac = cx.platform_info().is_mac();
-        let control = stroke.modifiers.control;
-        let word = if mac {
-            stroke.modifiers.alt
-        } else {
-            control
-        };
 
         let head = self
             .caret
@@ -744,27 +939,11 @@ impl EditorView {
                 offset: 0,
             });
         let column = self.preferred_column;
-
-        let line_text = |line: usize| self.document.line_str(line).unwrap_or_default();
-
-        let new_head = match stroke.key.as_str() {
-            "left" if word => TextPoint {
-                line: head.line,
-                offset: previous_word_offset(&line_text(head.line), head.offset),
-            },
-            "right" if word => TextPoint {
-                line: head.line,
-                offset: next_word_offset(&line_text(head.line), head.offset),
-            },
-            "left" => move_left(&self.document, head),
-            "right" => move_right(&self.document, head),
-            "up" => move_up(&self.document, head, column),
-            "down" => move_down(&self.document, head, column),
-            "home" if control => move_document_start(),
-            "end" if control => move_document_end(&self.document),
-            "home" => move_line_start(head),
-            "end" => move_line_end(&self.document, head),
-            _ => return false,
+        let is_mac = cx.platform_info().is_mac();
+        let Some(new_head) =
+            caret_head_for_keystroke(&self.document, stroke, head, column, is_mac)
+        else {
+            return false;
         };
 
         self.move_caret(extend, new_head, cx);
@@ -832,6 +1011,11 @@ impl Render for EditorView {
                 }
             });
         }
+        if let Some((line, span)) = self.pending_json_open.take() {
+            cx.defer_in(window, move |this, window, cx| {
+                this.open_json_span(line, span, window, cx);
+            });
+        }
         let line_count = self.document.line_count();
         let theme = cx.theme();
         let is_dark = theme.is_dark();
@@ -887,6 +1071,15 @@ impl Render for EditorView {
         let background = theme.background;
         let search_regex = self.search_regex;
         let follow = self.follow;
+        let soft_wrap = self.soft_wrap;
+        let json_modifier = self.json_modifier;
+        let hover = self.hover;
+        let json_spans = self.json_spans.clone();
+        let link_color = info.opacity(if is_dark {
+            JSON_LINK_WASH_DARK
+        } else {
+            JSON_LINK_WASH_LIGHT
+        });
 
         let mut toolbar = h_flex()
             .gap_2()
@@ -974,6 +1167,15 @@ impl Render for EditorView {
                     })),
             )
             .child(
+                Button::new("editor-wrap")
+                    .icon(Icon::default().data(include_bytes!("../../assets/icons/text-wrap.svg")))
+                    .tooltip("Toggle soft wrap (Alt+Z)")
+                    .when(!soft_wrap, |button| button.ghost())
+                    .cursor_pointer()
+                    .compact()
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_soft_wrap(cx))),
+            )
+            .child(
                 Button::new("editor-download")
                     .icon(gpui_kit::assets::IconName::Download)
                     .tooltip("Download")
@@ -983,32 +1185,52 @@ impl Render for EditorView {
                     .on_click(cx.listener(|this, _, _, cx| this.download(cx))),
             );
 
-        let mut list = gpui_kit::gpui::uniform_list("editor-lines", line_count, move |visible, _window, _cx| {
-            visible
-                .map(|ix| {
-                    let reveal_match = current_hit
-                        .filter(|hit| hit.line == ix)
-                        .map(|hit| hit.start..hit.end);
-                    line_row(
-                        ix,
-                        &document,
-                        highlighter.as_ref(),
-                        highlight_colors,
-                        &match_styles,
-                        caret,
-                        pointer.clone(),
-                        editor.clone(),
-                        selection_color,
-                        caret_color,
-                        muted,
-                        danger,
-                        warning,
-                        info,
-                        is_dark,
-                        reveal_match,
-                    )
+        let render_row = move |ix: usize| -> AnyElement {
+            let reveal_match = current_hit
+                .filter(|hit| hit.line == ix)
+                .map(|hit| hit.start..hit.end);
+            let json_hover_span = json_modifier
+                .then(|| {
+                    let point = hover?;
+                    if point.line != ix {
+                        return None;
+                    }
+                    json_spans
+                        .get(&ix)
+                        .and_then(|spans| span_at_offset(spans, point.offset))
                 })
-                .collect::<Vec<_>>()
+                .flatten();
+            line_row(
+                ix,
+                &document,
+                highlighter.as_ref(),
+                highlight_colors,
+                &match_styles,
+                caret,
+                pointer.clone(),
+                editor.clone(),
+                selection_color,
+                caret_color,
+                muted,
+                danger,
+                warning,
+                info,
+                is_dark,
+                json_hover_span,
+                link_color,
+                soft_wrap,
+                reveal_match,
+            )
+            .into_any_element()
+        };
+        let list: AnyElement = if soft_wrap {
+            let state = self.list_state.clone();
+            list(state, move |ix, _, _| render_row(ix))
+                .flex_1()
+                .into_any_element()
+        } else {
+        let mut list = gpui_kit::gpui::uniform_list("editor-lines", line_count, move |visible, _window, _cx| {
+            visible.map(&render_row).collect::<Vec<_>>()
         })
         .flex_1()
         .track_scroll(&scroll)
@@ -1024,7 +1246,7 @@ impl Render for EditorView {
                 .min(MAX_WIDTH_ITEM);
             list = list.with_width_from_item(Some(width_item));
         }
-        let list = list.on_scroll(cx.listener(|this, event: &ScrollEvent, window, cx| {
+        list.on_scroll(cx.listener(|this, event: &ScrollEvent, window, cx| {
             let lines = match event.delta {
                 ScrollDelta::Lines(lines) => lines.y,
                 ScrollDelta::Pixels(pixels) => {
@@ -1044,7 +1266,9 @@ impl Render for EditorView {
                 Arc::make_mut(&mut this.document).follow = this.follow;
                 cx.notify();
             }
-        }));
+        }))
+        .into_any_element()
+        };
 
         let mut root = v_flex()
             .id("editor-view")
@@ -1070,9 +1294,22 @@ impl Render for EditorView {
                     cx.propagate();
                 }
             }))
+            .on_action(cx.listener(|this, _: &ToggleSoftWrap, _, cx| this.toggle_soft_wrap(cx)))
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
                 if this.handle_caret_key(&event.keystroke, cx) {
                     cx.stop_propagation();
+                }
+            }))
+            .on_modifiers_changed(cx.listener(|this, event: &ModifiersChangedEvent, _, cx| {
+                let secondary = event.modifiers.secondary(cx);
+                if this.json_modifier != secondary {
+                    this.json_modifier = secondary;
+                    if secondary {
+                        if let Some(point) = this.hover {
+                            this.ensure_json_spans(point.line, cx);
+                        }
+                    }
+                    cx.notify();
                 }
             }))
             .child(toolbar)
@@ -1085,6 +1322,11 @@ impl Render for EditorView {
                     .min_h_0()
                     .overflow_hidden()
                     .bg(background)
+                    .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                        if !hovered {
+                            this.clear_hover(cx);
+                        }
+                    }))
                     .child(list)
                     .child(
                         div()
@@ -1093,17 +1335,30 @@ impl Render for EditorView {
                             .left_0()
                             .right_0()
                             .bottom_0()
-                            .child(Scrollbar::vertical(&self.scroll).mode(ScrollbarMode::Always)),
+                            .child(if soft_wrap {
+                                Scrollbar::vertical(&self.list_state)
+                                    .mode(ScrollbarMode::Always)
+                                    .into_any_element()
+                            } else {
+                                Scrollbar::vertical(&self.scroll)
+                                    .mode(ScrollbarMode::Always)
+                                    .into_any_element()
+                            }),
                     )
-                    .child(
-                        div()
-                            .absolute()
-                            .top_0()
-                            .left_0()
-                            .right_0()
-                            .bottom_0()
-                            .child(Scrollbar::horizontal(&self.scroll).mode(ScrollbarMode::Always)),
-                    ),
+                    .when(!soft_wrap, |this| {
+                        this.child(
+                            div()
+                                .absolute()
+                                .top_0()
+                                .left_0()
+                                .right_0()
+                                .bottom_0()
+                                .child(
+                                    Scrollbar::horizontal(&self.scroll)
+                                        .mode(ScrollbarMode::Always),
+                                ),
+                        )
+                    }),
             );
 
         if let Some(progress) = progress {
