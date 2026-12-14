@@ -1,1 +1,1 @@
-gpui_kit::gpui::actions!(sftp, [FocusFileSearch]);
+gpui_kit::gpui::actions!(sftp, [FocusFileSearch, RefreshFileList]);

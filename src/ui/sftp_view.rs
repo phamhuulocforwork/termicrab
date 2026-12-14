@@ -31,7 +31,7 @@ use crate::ssh::{FileMeta, SftpClient, join_remote};
 use crate::ui::editor_view::EditorView;
 use crate::ui::file_icons::{file_icon, file_kind, icon_color, icon_path, is_text_previewable};
 use crate::ui::file_popup::{FilePopup, PopupBody, popup_body_for};
-use crate::ui::sftp_actions::FocusFileSearch;
+use crate::ui::sftp_actions::{FocusFileSearch, RefreshFileList};
 use crate::ui::sftp_search::{
     SEARCH_LIMIT, compile_name_pattern, entry_matches, parse_extensions,
 };
@@ -258,7 +258,11 @@ impl SftpView {
         };
         watch_search(search_name_input.clone());
         watch_search(search_ext_input.clone());
-        cx.bind_keys([KeyBinding::new("ctrl-f", FocusFileSearch, None)]);
+        cx.bind_keys([
+            KeyBinding::new("ctrl-f", FocusFileSearch, None),
+            KeyBinding::new("ctrl-r", RefreshFileList, Some("Sftp")),
+            KeyBinding::new("f5", RefreshFileList, Some("Sftp")),
+        ]);
         let pane_focus = cx.focus_handle();
         let mut this = Self {
             client,
@@ -1204,6 +1208,9 @@ impl Render for SftpView {
                     .read(cx)
                     .focus_handle(cx)
                     .focus(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &RefreshFileList, _, cx| {
+                this.reload(cx);
             }))
             .child(
                 h_flex()

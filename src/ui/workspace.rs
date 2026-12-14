@@ -11,7 +11,7 @@ use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants};
 use gpui_kit::component::input::Escape;
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::WindowExt as _;
-use gpui_kit::component::{ActiveTheme, IconName, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme, Icon, IconName, h_flex, v_flex};
 use tokio::sync::{Mutex, mpsc};
 use uuid::Uuid;
 
@@ -118,6 +118,7 @@ pub struct WorkspaceView {
     pending_content_focus: bool,
     settings_panel: Option<Entity<SettingsView>>,
     command_palette: Option<Entity<CommandPalette>>,
+    sidebar_collapsed: bool,
 }
 
 impl WorkspaceView {
@@ -160,6 +161,7 @@ impl WorkspaceView {
             pending_content_focus: false,
             settings_panel: None,
             command_palette: None,
+            sidebar_collapsed: false,
         };
         this.bind_shell_keys(cx);
         this.refresh_hosts(cx);
@@ -522,22 +524,30 @@ impl WorkspaceView {
             .find(|host| host.id == host_id)
             .map(|host| host.name.clone())
             .unwrap_or_default();
-        self.vault
+        let mut entries: Vec<(u8, String, CommandPaletteEntry)> = self
+            .vault
             .macros_for_host(host_id)
             .map(|macro_def| {
-                let (icon, detail) = match &macro_def.scope {
-                    MacroScope::Global => (AssetIconName::Globe, "Global".to_string()),
-                    MacroScope::Hosts(_) => (AssetIconName::Terminal, host_name.clone()),
+                let (rank, icon, detail) = match &macro_def.scope {
+                    MacroScope::Global => (1, AssetIconName::Globe, "Global".to_string()),
+                    MacroScope::Hosts(_) => (0, AssetIconName::Terminal, host_name.clone()),
                 };
-                CommandPaletteEntry {
-                    id: format!("macro:{}", macro_def.id),
-                    label: macro_def.name.clone(),
-                    icon: Some(icon),
-                    detail: Some(detail),
-                    enabled: true,
-                }
+                (
+                    rank,
+                    macro_def.name.clone(),
+                    CommandPaletteEntry {
+                        id: format!("macro:{}", macro_def.id),
+                        label: macro_def.name.clone(),
+                        icon: Some(icon),
+                        detail: Some(detail),
+                        enabled: true,
+                    },
+                )
             })
-            .collect()
+            .collect();
+        // This host's macros first, then global ones; alphabetical within each group.
+        entries.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        entries.into_iter().map(|(_, _, entry)| entry).collect()
     }
 
     fn open_command_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -855,13 +865,30 @@ impl WorkspaceView {
                             .label("Reconnect")
                             .warning()
                             .cursor_pointer()
-                            .on_click(move |_, _, cx| {
-                                this_handle
+                            .on_click(move |_, window, cx| {
+                                window.remove_notification1::<WorkspaceView>(
+                                    format!("disconnect-{id}"),
+                                    cx,
+                                );
+                                if this_handle
                                     .update(cx, |this, cx| {
                                         this.reconnect_attempts.remove(&id);
-                                        this.reconnect_host(id, cx);
+                                        if this.tabs.iter().any(|tab| tab.host_id == id) {
+                                            this.reconnect_host(id, cx);
+                                        } else if let Some(host) = this
+                                            .vault
+                                            .hosts()
+                                            .iter()
+                                            .find(|host| host.id == id)
+                                            .cloned()
+                                        {
+                                            this.open_host_terminal(host, cx);
+                                        }
                                     })
-                                    .ok();
+                                    .is_err()
+                                {
+                                    log::warn!("reconnect click: workspace is gone");
+                                }
                             })
                     }
                 }),
@@ -1115,6 +1142,7 @@ impl WorkspaceView {
         let Some(host) = self.vault.hosts().iter().find(|h| h.id == host_id).cloned() else {
             return;
         };
+        log::debug!("reconnecting host {} ({})", host.name, host_id);
         // Preserve each SFTP tab's current directory before tearing it down.
         for (index, tab) in self.tabs.iter().enumerate() {
             if let TabKind::Sftp(view) = &tab.kind {
@@ -1245,6 +1273,10 @@ impl WorkspaceView {
         self.requests.push(TabRequest::Sftp(path));
         self.active = Some(self.tabs.len() - 1);
         self.sync_tabs(cx);
+        // Opening from the sidebar leaves focus on the sidebar (e.g. its
+        // search input, where Ctrl+W deletes a word), so move it into the
+        // new tab to make shell shortcuts like Ctrl+W close the tab.
+        self.focus_active_tab_content(window, cx);
     }
 
     fn dismiss_warning(&mut self, id: u64, cx: &mut Context<Self>) {
@@ -1368,16 +1400,33 @@ impl Render for WorkspaceView {
                     })),
             );
         }
+        let sidebar_collapsed = self.sidebar_collapsed;
+        let sidebar_expand = Button::new("sidebar-expand")
+            .icon(Icon::default().data(include_bytes!("../../assets/icons/panel-left-open.svg")))
+            .tooltip("Show sidebar")
+            .ghost()
+            .compact()
+            .cursor_pointer()
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.sidebar_collapsed = false;
+                cx.notify();
+            }));
         let header_top = h_flex()
             .debug_selector(|| "#workspace-header".to_string())
             .items_center()
-            .justify_end()
             .min_h(px(40.))
             .px(px(16.))
             .py(px(8.))
             .gap(px(8.))
             .border_b_1()
             .border_color(cx.theme().border)
+            .child(
+                div()
+                    .flex_1()
+                    .flex()
+                    .items_center()
+                    .when(sidebar_collapsed, |row| row.child(sidebar_expand)),
+            )
             .child(header_actions);
         let tab_row = h_flex()
             .debug_selector(|| "#tab-strip".to_string())
@@ -1438,12 +1487,51 @@ impl Render for WorkspaceView {
                     .child(settings),
             );
         }
+        let sidebar_close = Button::new("sidebar-close")
+            .icon(Icon::default().data(include_bytes!("../../assets/icons/panel-left-close.svg")))
+            .tooltip("Hide sidebar")
+            .ghost()
+            .compact()
+            .cursor_pointer()
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.sidebar_collapsed = true;
+                cx.notify();
+            }));
         root = root.child(
             h_flex()
                 .flex_1()
                 .min_h_0()
-                .child(self.sidebar.clone())
-                .child(content_column),
+                .relative()
+                .child(
+                    div()
+                        .h_full()
+                        .flex_shrink_0()
+                        .when(sidebar_collapsed, |lane| lane.w(px(28.)))
+                        .when(!sidebar_collapsed, |lane| {
+                            lane.w(px(320.)).child(self.sidebar.clone())
+                        }),
+                )
+                .child(content_column)
+                // Painted after the content column so the half of the toggle
+                // that sits on the content side still receives clicks.
+                .when(!sidebar_collapsed, |row| {
+                    row.child(
+                        div()
+                            .absolute()
+                            .top(px(8.))
+                            .left(px(308.))
+                            .w(px(24.))
+                            .h(px(24.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(6.))
+                            .bg(cx.theme().background)
+                            .border_1()
+                            .border_color(cx.theme().border)
+                            .child(sidebar_close),
+                    )
+                }),
         );
         // The palette is anchored to the whole window (not the content column)
         // so it stays centered over the app, Zed-style.
