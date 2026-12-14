@@ -173,6 +173,37 @@ fn default_dark_theme() -> ThemeId {
     ThemeId::DefaultDark
 }
 
+/// Editor line height preset. The factor multiplies the editor font size.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum LineHeightSetting {
+    /// Zed's default comfortable spacing.
+    #[default]
+    Comfortable,
+    Standard,
+    Compact,
+}
+
+impl LineHeightSetting {
+    pub const ALL: [Self; 3] = [Self::Comfortable, Self::Standard, Self::Compact];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Comfortable => "Comfortable",
+            Self::Standard => "Standard",
+            Self::Compact => "Compact",
+        }
+    }
+
+    pub fn factor(self) -> f32 {
+        match self {
+            Self::Comfortable => 1.618,
+            Self::Standard => 1.3,
+            Self::Compact => 1.2,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum JsonIndent {
@@ -214,6 +245,11 @@ pub struct Settings {
     pub terminal_font_size: f32,
     pub terminal_font_weight: FontWeightSetting,
     pub terminal_font_family: String,
+    pub editor_font_size: f32,
+    pub editor_font_weight: FontWeightSetting,
+    pub editor_font_family: String,
+    /// Line height preset for the editor text views (file and JSON previews).
+    pub editor_line_height: LineHeightSetting,
     pub command_palette_shortcut: String,
     /// When a palette action id is missing, it is treated as enabled.
     pub palette_actions_enabled: HashMap<String, bool>,
@@ -233,6 +269,10 @@ impl Default for Settings {
             terminal_font_size: DEFAULT_TERMINAL_FONT_SIZE,
             terminal_font_weight: FontWeightSetting::default(),
             terminal_font_family: DEFAULT_TERMINAL_FONT_FAMILY.to_string(),
+            editor_font_size: DEFAULT_TERMINAL_FONT_SIZE,
+            editor_font_weight: FontWeightSetting::default(),
+            editor_font_family: DEFAULT_TERMINAL_FONT_FAMILY.to_string(),
+            editor_line_height: LineHeightSetting::default(),
             command_palette_shortcut: DEFAULT_COMMAND_PALETTE_SHORTCUT.to_string(),
             palette_actions_enabled: HashMap::new(),
             json_preview: JsonPreviewSettings::default(),
@@ -289,6 +329,27 @@ impl Settings {
         } else {
             DEFAULT_UI_FONT_SIZE
         }
+    }
+
+    pub fn editor_font_family(&self) -> &str {
+        if self.editor_font_family.trim().is_empty() {
+            DEFAULT_TERMINAL_FONT_FAMILY
+        } else {
+            self.editor_font_family.trim()
+        }
+    }
+
+    pub fn editor_font_size_px(&self) -> f32 {
+        if self.editor_font_size > 0.0 {
+            self.editor_font_size
+        } else {
+            DEFAULT_TERMINAL_FONT_SIZE
+        }
+    }
+
+    /// Editor line height in pixels: the font size times the preset factor.
+    pub fn editor_line_height_px(&self) -> f32 {
+        self.editor_font_size_px() * self.editor_line_height.factor()
     }
 
     pub fn path() -> Result<PathBuf> {

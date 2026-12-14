@@ -691,7 +691,7 @@ impl LineRender {
             text,
             self.pointer.clone(),
             move |line, offset, click_count, shift, secondary, window, cx| {
-                let _ = press_entity.update(cx, |view, cx| {
+                press_entity.update(cx, |view, cx| {
                     view.on_line_press(
                         line,
                         offset + stripped,
@@ -704,8 +704,7 @@ impl LineRender {
                 });
             },
             move |line, offset, _window, cx| {
-                let _ = drag_entity
-                    .update(cx, |view, cx| view.on_line_drag(line, offset + stripped, cx));
+                drag_entity.update(cx, |view, cx| view.on_line_drag(line, offset + stripped, cx));
             },
             move |cx| {
                 let _ = cx;
@@ -754,7 +753,7 @@ impl LineRender {
                     )
                     .on_click(move |_, _, cx| {
                         let pointer = pointer.clone();
-                        let _ = entity.update(cx, |view, cx| view.toggle_fold(pointer, cx));
+                        entity.update(cx, |view, cx| view.toggle_fold(pointer, cx));
                     })
                     .into_any_element()
             }
@@ -960,10 +959,15 @@ impl Render for JsonView {
                 .into_any_element()
         };
 
+        let font_settings = Settings::load();
         v_flex()
             .id("json-view")
             .size_full()
             .min_h_0()
+            .font_family(font_settings.editor_font_family())
+            .text_size(px(font_settings.editor_font_size_px()))
+            .font_weight(font_settings.editor_font_weight.to_gpui())
+            .line_height(px(font_settings.editor_line_height_px()))
             .track_focus(&self.pane_focus)
             .key_context("Editor")
             .on_action(cx.listener(|this, _: &EditorPageUp, window, cx| {

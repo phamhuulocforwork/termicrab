@@ -1270,11 +1270,16 @@ impl Render for EditorView {
         .into_any_element()
         };
 
+        let font_settings = Settings::load();
         let mut root = v_flex()
             .id("editor-view")
             .debug_selector(|| "#editor-view".to_string())
             .size_full()
             .min_h_0()
+            .font_family(font_settings.editor_font_family())
+            .text_size(px(font_settings.editor_font_size_px()))
+            .font_weight(font_settings.editor_font_weight.to_gpui())
+            .line_height(px(font_settings.editor_line_height_px()))
             .track_focus(&self.pane_focus)
             .key_context("Editor")
             .on_action(cx.listener(|this, _: &EditorFocusSearch, window, cx| {

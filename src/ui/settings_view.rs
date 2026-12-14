@@ -22,7 +22,7 @@ use crate::host::{Host, Macro, MacroScope, MacroStep};
 use crate::secret::SecretString;
 use crate::settings::{
     DEFAULT_COMMAND_PALETTE_SHORTCUT, DEFAULT_TERMINAL_FONT_FAMILY, DEFAULT_TERMINAL_FONT_SIZE,
-    DEFAULT_UI_FONT_SIZE, FontWeightSetting, Settings, ThemeId,
+    DEFAULT_UI_FONT_SIZE, FontWeightSetting, LineHeightSetting, Settings, ThemeId,
 };
 use crate::theme;
 use crate::update::{self, UpdateError, UpdateInfo};
@@ -106,11 +106,15 @@ pub struct SettingsView {
     theme_select: Entity<SelectState<SearchableVec<String>>>,
     ui_font_select: Entity<SelectState<SearchableVec<String>>>,
     terminal_font_select: Entity<SelectState<SearchableVec<String>>>,
+    editor_font_select: Entity<SelectState<SearchableVec<String>>>,
+    editor_line_height_select: Entity<SelectState<SearchableVec<String>>>,
     host_select: Entity<SelectState<SearchableVec<String>>>,
     ui_font_size: Entity<InputState>,
     ui_font_weight: Entity<InputState>,
     terminal_font_size: Entity<InputState>,
     terminal_font_weight: Entity<InputState>,
+    editor_font_size: Entity<InputState>,
+    editor_font_weight: Entity<InputState>,
     palette_shortcut: String,
     recording_shortcut: bool,
     shortcut_focus: FocusHandle,
@@ -179,6 +183,18 @@ impl SettingsView {
             .position(|name| name == &term_display)
             .map(IndexPath::new);
 
+        let editor_family = settings.editor_font_family.trim();
+        let editor_display = if editor_family.is_empty() {
+            DEFAULT_TERMINAL_FONT_FAMILY.to_string()
+        } else {
+            editor_family.to_string()
+        };
+        let editor_font_labels = font_family_options(cx, editor_display.as_str(), false);
+        let editor_font_index = editor_font_labels
+            .iter()
+            .position(|name| name == &editor_display)
+            .map(IndexPath::new);
+
         let theme_select = cx.new(|cx| {
             SelectState::new(SearchableVec::new(theme_labels), theme_index, window, cx)
                 .searchable(true)
@@ -195,6 +211,31 @@ impl SettingsView {
                 cx,
             )
             .searchable(true)
+        });
+        let editor_font_select = cx.new(|cx| {
+            SelectState::new(
+                SearchableVec::new(editor_font_labels),
+                editor_font_index,
+                window,
+                cx,
+            )
+            .searchable(true)
+        });
+        let line_height_labels: Vec<String> = LineHeightSetting::ALL
+            .iter()
+            .map(|option| option.label().to_string())
+            .collect();
+        let line_height_index = line_height_labels
+            .iter()
+            .position(|label| label == settings.editor_line_height.label())
+            .map(IndexPath::new);
+        let editor_line_height_select = cx.new(|cx| {
+            SelectState::new(
+                SearchableVec::new(line_height_labels),
+                line_height_index,
+                window,
+                cx,
+            )
         });
         let host_labels: Vec<String> = vault
             .hosts()
@@ -241,6 +282,8 @@ impl SettingsView {
             theme_select,
             ui_font_select,
             terminal_font_select,
+            editor_font_select,
+            editor_line_height_select,
             ui_font_size: cx.new(|cx| {
                 InputState::new(window, cx)
                     .placeholder("14")
@@ -269,6 +312,21 @@ impl SettingsView {
                     .default_value(
                         font_weight_value(settings.terminal_font_weight).to_string(),
                     )
+                    .step(100.)
+                    .min(400.)
+                    .max(700.)
+            }),
+            editor_font_size: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder(DEFAULT_TERMINAL_FONT_SIZE.to_string())
+                    .default_value(font_size_text(settings.editor_font_size_px()))
+                    .step(1.)
+                    .min(1.)
+                    .max(96.)
+            }),
+            editor_font_weight: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .default_value(font_weight_value(settings.editor_font_weight).to_string())
                     .step(100.)
                     .min(400.)
                     .max(700.)
@@ -303,6 +361,8 @@ impl SettingsView {
             this.ui_font_weight.clone(),
             this.terminal_font_size.clone(),
             this.terminal_font_weight.clone(),
+            this.editor_font_size.clone(),
+            this.editor_font_weight.clone(),
             this.host_terminal_cwd.clone(),
             this.host_sftp_cwd.clone(),
         ] {
@@ -315,6 +375,18 @@ impl SettingsView {
         })
         .detach();
         cx.subscribe(&this.terminal_font_select, |this, _, event, cx| {
+            if matches!(event, SelectEvent::Confirm(_)) {
+                this.schedule_save(cx);
+            }
+        })
+        .detach();
+        cx.subscribe(&this.editor_font_select, |this, _, event, cx| {
+            if matches!(event, SelectEvent::Confirm(_)) {
+                this.schedule_save(cx);
+            }
+        })
+        .detach();
+        cx.subscribe(&this.editor_line_height_select, |this, _, event, cx| {
             if matches!(event, SelectEvent::Confirm(_)) {
                 this.schedule_save(cx);
             }
@@ -807,6 +879,28 @@ impl SettingsView {
         let ui_weight = parse_font_weight_input(&self.ui_font_weight.read(cx).value())?;
         let terminal_weight =
             parse_font_weight_input(&self.terminal_font_weight.read(cx).value())?;
+        let editor_size = parse_font_size(
+            &self.editor_font_size.read(cx).value(),
+            DEFAULT_TERMINAL_FONT_SIZE,
+        )?;
+        let editor_weight = parse_font_weight_input(&self.editor_font_weight.read(cx).value())?;
+        let editor_line_height = self
+            .editor_line_height_select
+            .read(cx)
+            .selected_value()
+            .and_then(|label| {
+                LineHeightSetting::ALL
+                    .into_iter()
+                    .find(|option| option.label() == label.as_str())
+            })
+            .unwrap_or_default();
+        let editor_font = self
+            .editor_font_select
+            .read(cx)
+            .selected_value()
+            .map(|s| s.as_str())
+            .map(terminal_font_storage_name)
+            .unwrap_or_else(|| DEFAULT_TERMINAL_FONT_FAMILY.to_string());
         let ui_font = self
             .ui_font_select
             .read(cx)
@@ -828,6 +922,10 @@ impl SettingsView {
         settings.terminal_font_size = terminal_size;
         settings.terminal_font_family = terminal_font;
         settings.terminal_font_weight = terminal_weight;
+        settings.editor_font_size = editor_size;
+        settings.editor_font_family = editor_font;
+        settings.editor_font_weight = editor_weight;
+        settings.editor_line_height = editor_line_height;
         settings.command_palette_shortcut = self.palette_shortcut.trim().to_string();
         settings.palette_actions_enabled = self.palette_enabled.clone();
         settings.theme = self.selected_theme;
@@ -1258,6 +1356,7 @@ impl Render for SettingsView {
         let primary = cx.theme().primary;
         let ui_weight_hint = font_weight_hint(&self.ui_font_weight.read(cx).value());
         let term_weight_hint = font_weight_hint(&self.terminal_font_weight.read(cx).value());
+        let editor_weight_hint = font_weight_hint(&self.editor_font_weight.read(cx).value());
 
         let step_field = |label: &'static str, input: &Entity<InputState>| {
             v_flex()
@@ -1869,6 +1968,50 @@ impl Render for SettingsView {
                         div()
                             .w(px(140.))
                             .child(NumberInput::new(&self.terminal_font_weight))
+                            .into_any_element(),
+                    )),
+            )
+            .child(
+                card()
+                    .child(
+                        div()
+                            .id("settings-section-editor")
+                            .child(section_title("Editor", muted)),
+                    )
+                    .child(setting_row(
+                        "Font family",
+                        Some("Font family for file and JSON previews.".to_string()),
+                        div().w(px(200.)).flex_shrink_0().child(Select::new(&self.editor_font_select))
+                            .w(px(200.))
+                            .into_any_element(),
+                    ))
+                    .child(Separator::horizontal())
+                    .child(setting_row(
+                        "Font size",
+                        None,
+                        div()
+                            .w(px(140.))
+                            .child(NumberInput::new(&self.editor_font_size))
+                            .into_any_element(),
+                    ))
+                    .child(Separator::horizontal())
+                    .child(setting_row(
+                        "Font weight",
+                        Some(editor_weight_hint),
+                        div()
+                            .w(px(140.))
+                            .child(NumberInput::new(&self.editor_font_weight))
+                            .into_any_element(),
+                    ))
+                    .child(Separator::horizontal())
+                    .child(setting_row(
+                        "Line height",
+                        Some("Line spacing of the file and JSON previews.".to_string()),
+                        div()
+                            .w(px(200.))
+                            .flex_shrink_0()
+                            .child(Select::new(&self.editor_line_height_select))
+                            .w(px(200.))
                             .into_any_element(),
                     )),
             )
