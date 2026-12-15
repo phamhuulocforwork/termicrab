@@ -273,15 +273,18 @@ fn sibling(exe: &Path, ext: &str) -> PathBuf {
 }
 
 /// `exe` -> `exe.old`, `exe.new` -> `exe`; rolls back if the second rename fails.
-#[cfg(unix)]
 fn replace_exe(exe: &Path, data: &[u8]) -> std::io::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
 
     let new = sibling(exe, "new");
     let old = sibling(exe, "old");
     let write = || -> std::io::Result<()> {
         std::fs::write(&new, data)?;
-        std::fs::set_permissions(&new, std::fs::Permissions::from_mode(0o755))
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&new, std::fs::Permissions::from_mode(0o755))?;
+        }
+        Ok(())
     };
     if let Err(e) = write() {
         let _ = std::fs::remove_file(&new);
