@@ -21,9 +21,7 @@
 
     <Directory Id="TARGETDIR" Name="SourceDir">
       <Directory Id="LocalAppDataFolder">
-        <Directory Id="ProgramsFolder" Name="Programs">
-          <Directory Id="INSTALLFOLDER" Name="Termicrab" />
-        </Directory>
+        <Directory Id="INSTALLFOLDER" Name="Termicrab" />
       </Directory>
       <Directory Id="ProgramMenuFolder">
         <Directory Id="ApplicationProgramsFolder" Name="Termicrab" />
@@ -45,7 +43,6 @@
           KeyPath="yes"
         />
         <RemoveFolder Id="INSTALLFOLDER" On="uninstall" />
-        <RemoveFolder Id="ProgramsFolder" On="uninstall" />
       </Component>
     </DirectoryRef>
 
