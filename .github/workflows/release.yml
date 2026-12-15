@@ -104,6 +104,13 @@ jobs:
             libxkbcommon-x11-dev \
             pkg-config
 
+      - name: Read version
+        id: version
+        shell: bash
+        run: |
+          VERSION="$(grep '^version = ' Cargo.toml | head -1 | sed 's/.*"\(.*\)".*/\1/')"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
       - name: Build release binary
         run: cargo build --release --target ${{ matrix.target }}
 
@@ -116,6 +123,45 @@ jobs:
           mkdir -p dist
           install -m 755 "$BIN" "$OUT"
 
+      - name: Package Linux .deb
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="${{ steps.version.outputs.version }}"
+          BIN="target/${{ matrix.target }}/release/termicrab"
+          case "${{ matrix.target }}" in
+            aarch64-*) ARCH=arm64 ;;
+            *) ARCH=amd64 ;;
+          esac
+          STAGE="dist/deb/termicrab_${VERSION}_${ARCH}"
+          mkdir -p "$STAGE/DEBIAN" "$STAGE/usr/bin" \
+            "$STAGE/usr/share/applications" \
+            "$STAGE/usr/share/icons/hicolor/128x128/apps" \
+            "$STAGE/usr/share/icons/hicolor/256x256/apps" \
+            "$STAGE/usr/share/icons/hicolor/512x512/apps"
+          install -m 755 "$BIN" "$STAGE/usr/bin/termicrab"
+          install -m 644 packaging/termicrab.desktop "$STAGE/usr/share/applications/termicrab.desktop"
+          install -m 644 packaging/termicrab-128.png "$STAGE/usr/share/icons/hicolor/128x128/apps/termicrab.png"
+          install -m 644 packaging/termicrab-256.png "$STAGE/usr/share/icons/hicolor/256x256/apps/termicrab.png"
+          install -m 644 packaging/termicrab-512.png "$STAGE/usr/share/icons/hicolor/512x512/apps/termicrab.png"
+          DEPS="$(ldd "$BIN" | awk '/=> \//{print $3}' | xargs -r dpkg -S 2>/dev/null | cut -d: -f1 | sort -u | paste -sd, - || true)"
+          SIZE="$(du -sk --apparent-size "$STAGE" | cut -f1)"
+          cat > "$STAGE/DEBIAN/control" <<EOF
+          Package: termicrab
+          Version: $VERSION
+          Section: net
+          Priority: optional
+          Architecture: $ARCH
+          Maintainer: Pham Huu Loc <phamhuulocforwork@users.noreply.github.com>
+          Depends: ${DEPS:-libxkbcommon0, libfontconfig1}
+          Installed-Size: $SIZE
+          Description: SSH client built on GPUI
+           Termicrab is a desktop SSH client with host management, an
+           interactive PTY terminal, SFTP and a colored log viewer.
+          EOF
+          dpkg-deb --build --root-owner-group "$STAGE" "dist/termicrab_${VERSION}_${ARCH}.deb"
+
       - name: Package macOS asset
         if: runner.os == 'macOS'
         shell: bash
@@ -124,6 +170,43 @@ jobs:
           mkdir -p dist
           tar -czf "dist/${{ matrix.asset_name }}.tar.gz" -C "target/${{ matrix.target }}/release" termicrab
 
+      - name: Package macOS .dmg
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="${{ steps.version.outputs.version }}"
+          APP="dist/Termicrab.app"
+          mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+          install -m 755 "target/${{ matrix.target }}/release/termicrab" "$APP/Contents/MacOS/termicrab"
+          ICONSET="dist/icon.iconset"
+          mkdir -p "$ICONSET"
+          for SIZE in 16 32 128 256 512; do
+            sips -z "$SIZE" "$SIZE" packaging/termicrab-512.png --out "$ICONSET/icon_${SIZE}x${SIZE}.png" >/dev/null
+            DOUBLE="$((SIZE * 2))"
+            sips -z "$DOUBLE" "$DOUBLE" packaging/termicrab-512.png --out "$ICONSET/icon_${SIZE}x${SIZE}@2x.png" >/dev/null
+          done
+          iconutil -c icns "$ICONSET" -o "$APP/Contents/Resources/icon.icns"
+          cat > "$APP/Contents/Info.plist" <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleName</key><string>Termicrab</string>
+            <key>CFBundleDisplayName</key><string>Termicrab</string>
+            <key>CFBundleIdentifier</key><string>com.phamhuulocforwork.termicrab</string>
+            <key>CFBundleVersion</key><string>$VERSION</string>
+            <key>CFBundleShortVersionString</key><string>$VERSION</string>
+            <key>CFBundleExecutable</key><string>termicrab</string>
+            <key>CFBundleIconFile</key><string>icon.icns</string>
+            <key>CFBundlePackageType</key><string>APPL</string>
+            <key>NSHighResolutionCapable</key><true/>
+          </dict>
+          </plist>
+          EOF
+          codesign --force --deep --sign - "$APP"
+          hdiutil create -volname "Termicrab" -srcfolder "$APP" -ov -format UDZO "dist/${{ matrix.asset_name }}.dmg"
+
       - name: Package Windows asset
         if: runner.os == 'Windows'
         shell: pwsh
@@ -131,6 +214,28 @@ jobs:
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           $bin = "target/${{ matrix.target }}/release/termicrab.exe"
           Compress-Archive -Path $bin -DestinationPath "dist/${{ matrix.asset_name }}.zip" -Force
+
+      - name: Package Windows installers
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $version = "${{ steps.version.outputs.version }}"
+          choco install nsis wix --no-progress -y
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Push-Location packaging
+          try {
+            & "C:\Program Files (x86)\NSIS\makensis.exe" "/DVERSION=$version" installer.nsi
+            if ($LASTEXITCODE -ne 0) { throw "makensis failed" }
+          } finally {
+            Pop-Location
+          }
+          $wix = Get-ChildItem "C:\Program Files (x86)\WiX Toolset*" -Directory | Select-Object -First 1
+          if (-not $wix) { throw "WiX toolset not found" }
+          $wixBin = Join-Path $wix.FullName "bin"
+          & "$wixBin\candle.exe" "-dVersion=$version" -arch x64 packaging/termicrab.wxs -out dist/termicrab.wixobj
+          if ($LASTEXITCODE -ne 0) { throw "candle failed" }
+          & "$wixBin\light.exe" dist/termicrab.wixobj -out "dist/Termicrab-$version-x64.msi"
+          if ($LASTEXITCODE -ne 0) { throw "light failed" }
 
       - uses: actions/upload-artifact@v4
         with:
