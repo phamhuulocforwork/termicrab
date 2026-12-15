@@ -1,5 +1,17 @@
 # Termicrab
 
+<p align="center">
+  <img src="assets/brand/horizontal_light.svg" width="320" alt="Termicrab logo" />
+</p>
+
+<p align="center">
+  <a href="https://github.com/phamhuulocforwork/termicrab/stargazers"><img alt="GitHub stars" src="https://img.shields.io/github/stars/phamhuulocforwork/termicrab?style=flat-square" /></a>
+  <img alt="GitHub last commit" src="https://img.shields.io/github/last-commit/phamhuulocforwork/termicrab?style=flat-square" />
+  <img alt="Rust 1.100" src="https://img.shields.io/badge/rust-1.100-orange?logo=rust&style=flat-square" />
+  <img alt="Built with GPUI" src="https://img.shields.io/badge/built%20with-GPUI-7c3aed?style=flat-square" />
+  <img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-blue?style=flat-square" />
+</p>
+
 A desktop SSH client built on [GPUI](https://gpui.rs): host management, an
 interactive PTY terminal, integrated SFTP, and a colored log viewer with
 `tail -f`.

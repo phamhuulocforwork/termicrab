@@ -1,62 +1,62 @@
 # SSH Integration Testing Lab
 
-Lab SSH dùng Docker Compose để kiểm thử `termicrab` bằng **OpenSSH thật** (9.7_p1 trên Alpine 3.20), không dùng mock. Lab chạy hoàn toàn trên `127.0.0.1`, dùng key và mật khẩu giả chỉ cho việc kiểm thử.
+SSH lab using Docker Compose to test `termicrab` against **real OpenSSH** (9.7_p1 on Alpine 3.20), with no mocks. The lab runs entirely on `127.0.0.1` and uses throwaway keys and passwords that exist only for testing.
 
-## 1. Phạm vi
+## 1. Scope
 
-Lab kiểm chứng các luồng mà client đang hỗ trợ:
+The lab verifies the flows the client currently supports:
 
-- Xác thực bằng password và bằng private key.
-- Từ chối/không tin tưởng host key lạ hoặc host key đổi; luồng xác nhận fingerprint qua `known_hosts`.
-- Exec lệnh qua channel, shell PTY tương tác và resize.
-- SFTP: liệt kê, đọc dải byte (file 8 MB), tạo/xoá/đổi tên, quyền bị từ chối, huỳnh truyền không để lại file tạm.
-- Reconnect sau khi mất kết nối (đóng session, kill proxy TCP, restart container — tuỳ chọn).
-- Hạ tầng mạng: primary → HTTP qua local forwarding, bastion → internal (ProxyJump), internal không thể truy cập trực tiếp từ host.
+- Authentication with a password and with a private key.
+- Rejecting/untrusting an unknown or changed host key; the fingerprint confirmation flow through `known_hosts`.
+- Exec over a channel, interactive PTY shell and resize.
+- SFTP: listing, ranged byte reads (8 MB file), create/delete/rename, permission denied, cancelled transfer leaving no temp files.
+- Reconnect after connection loss (session close, TCP proxy kill, container restart - optional).
+- Network plumbing: primary → HTTP through local forwarding, bastion → internal (ProxyJump), internal not directly reachable from the host.
 
-Các tính năng **chưa có trong app** (`port forwarding`, `SOCKS proxy`, `jump host`) không bị giả thành test. Chúng chỉ được xác minh ở mức hạ tầng bằng `scripts/healthcheck.sh`; Rust test tương ứng chỉ là tài liệu `Unsupported`. Xem mục 9.
+Features **not yet in the app** (`port forwarding`, `SOCKS proxy`, `jump host`) are not faked into tests. They are only verified at the infrastructure level by `scripts/healthcheck.sh`; the corresponding Rust tests are `Unsupported` documentation. See section 9.
 
-## 2. Yêu cầu
+## 2. Requirements
 
-- Docker 29.x và Docker Compose 5.x (đã kiểm tra); ảnh được pin bằng digest, không dùng `latest`.
-- Các lệnh trên host: `ssh`, `ssh-keygen`, `sftp`, `curl`, `wget`, `nc`, `getent`, `python3`.
-- Rust 1.85+ để chạy integration test (đã kiểm tra với 1.99.1).
-- Không cần shellcheck để chạy lab. Không dùng network hoặc credential thật.
+- Docker 29.x and Docker Compose 5.x (tested); images are pinned by digest, never `latest`.
+- Host commands: `ssh`, `ssh-keygen`, `sftp`, `curl`, `wget`, `nc`, `getent`, `python3`.
+- Rust 1.85+ to run the integration tests (tested with 1.99.1).
+- shellcheck is not needed to run the lab. No real network or credentials are used.
 
-## 3. Kiến trúc
+## 3. Architecture
 
-| Service | Vai trò | Mạng | Port trên host |
+| Service | Role | Network | Host port |
 | --- | --- | --- | --- |
-| `primary-ssh` | sshd chính: password + pubkey, shell, exec, SFTP, forwarding | `lab-edge`, `lab-dmz` | `127.0.0.1:2222` |
-| `bastion` | sshd trung chuyển, cho phép forwarding | `lab-edge`, `lab-internal` | `127.0.0.1:2223` |
-| `internal-ssh` | sshd bên trong, **không** publish, **không** forwarding | `lab-internal` (`internal: true`) | không có |
-| `http-target` | nginx trả chuỗi `termicrab-ssh-lab-http-ok` | `lab-dmz`, `lab-internal` | không có |
+| `primary-ssh` | main sshd: password + pubkey, shell, exec, SFTP, forwarding | `lab-edge`, `lab-dmz` | `127.0.0.1:2222` |
+| `bastion` | relay sshd, allows forwarding | `lab-edge`, `lab-internal` | `127.0.0.1:2223` |
+| `internal-ssh` | inner sshd, **not** published, **no** forwarding | `lab-internal` (`internal: true`) | none |
+| `http-target` | nginx returning the string `termicrab-ssh-lab-http-ok` | `lab-dmz`, `lab-internal` | none |
 
-`lab-internal` là bridge `internal: true`: không gateway, không publish. HTTP chỉ reachable từ primary/bastion/internal qua DNS của Docker.
+`lab-internal` is an `internal: true` bridge: no gateway, no publishing. HTTP is reachable only from primary/bastion/internal through Docker DNS.
 
-Tài khoản (mật khẩu nằm trong `.env`, sinh từ `.env.example`):
+Accounts (passwords live in `.env`, generated from `.env.example`):
 
-| User | Đăng nhập | Dùng cho |
+| User | Login | Used for |
 | --- | --- | --- |
 | `testuser` | password + pubkey | shell, exec, forwarding |
-| `sftpuser` | password + pubkey | SFTP, file mẫu 1 MB/8 MB |
-| `restricteduser` | password + pubkey | bị `ForceCommand internal-sftp`, không shell/exec |
-| `noauthuser` | không phương thức nào hợp lệ | kiểm tra đường từ chối xác thực |
-| `jumpuser` | password + pubkey | chỉ có trên bastion |
-| `internaluser` | password + pubkey | chỉ có trên internal, đi qua bastion |
+| `sftpuser` | password + pubkey | SFTP, 1 MB/8 MB sample files |
+| `restricteduser` | password + pubkey | forced into `internal-sftp`, no shell/exec |
+| `noauthuser` | no valid method | exercising the authentication-rejection path |
+| `jumpuser` | password + pubkey | bastion only |
+| `internaluser` | password + pubkey | internal only, reached through the bastion |
 
-Mọi user đều nhận `keys/client_ed25519.pub` làm `authorized_keys`. Key/host key riêng của lab được sinh local, mount read-only; sshd copy host key vào `/etc/ssh` với quyền `600` lúc khởi động.
+Every user receives `keys/client_ed25519.pub` as `authorized_keys`. The lab's client key and host keys are generated locally and mounted read-only; sshd copies the host key into `/etc/ssh` with `600` permissions at startup.
 
-## 4. Khởi động nhanh
+## 4. Quick start
 
-Từ thư mục gốc repo:
+From the repository root:
 
 ```sh
-make ssh-lab-up       # sinh key (nếu thiếu) + docker compose up -d --build + đợi 4 service healthy
-make ssh-lab-health   # 11 kiểm tra end-to-end
-make ssh-lab-test     # Rust integration test (bỏ qua nếu lab chưa sẵn)
+make ssh-lab-up       # generate keys (if missing) + docker compose up -d --build + wait for 4 healthy services
+make ssh-lab-health   # 11 end-to-end checks
+make ssh-lab-test     # Rust integration test (skips if the lab is not ready)
 ```
 
-Hoặc trực tiếp:
+Or directly:
 
 ```sh
 bash docker/ssh-lab/scripts/generate-keys.sh
@@ -65,28 +65,28 @@ bash docker/ssh-lab/scripts/healthcheck.sh
 cargo test --test ssh_lab -- --ignored
 ```
 
-Dừng/xoá:
+Stop/clean up:
 
 ```sh
-make ssh-lab-down                 # compose down --remove-orphans, giữ key/fixture
-make ssh-lab-reset ARGS=--yes     # down -v + xoá key, fixture, .env của lab
+make ssh-lab-down                 # compose down --remove-orphans, keeps keys/fixtures
+make ssh-lab-reset ARGS=--yes     # down -v + delete the lab's keys, fixtures, .env
 ```
 
-`initialize.sh` dùng vòng lặp `compose ps` với backoff để đợi 4 service `healthy` (tối đa 180 giây); không dùng `sleep` cố định làm điều kiện thành công.
+`initialize.sh` uses a `compose ps` loop with backoff to wait for the 4 services to be `healthy` (up to 180 seconds); it never uses a fixed `sleep` as a success condition.
 
-## 5. Key, fixture và cấu hình
+## 5. Keys, fixtures and configuration
 
-`scripts/generate-keys.sh` tạo trong `docker/ssh-lab/`:
+`scripts/generate-keys.sh` creates the following inside `docker/ssh-lab/`:
 
-- `keys/client_ed25519{,.pub}` — private key client (chmod 600, **không commit**).
-- `keys/primary_host_key{,.pub}`, `keys/bastion_host_key{,.pub}`, `keys/internal_host_key{,.pub}` — host key riêng từng server.
-- `.env` — copy từ `.env.example` nếu chưa có; chỉnh port/password tại đây.
-- `fixtures/known_hosts` — 3 dòng: `[127.0.0.1]:2222`, `[127.0.0.1]:2223`, `internal-ssh`.
-- `fixtures/known_hosts.bastion` — chỉ dòng bastion.
+- `keys/client_ed25519{,.pub}` — client private key (chmod 600, **not committed**).
+- `keys/primary_host_key{,.pub}`, `keys/bastion_host_key{,.pub}`, `keys/internal_host_key{,.pub}` — per-server host keys.
+- `.env` — copied from `.env.example` if missing; adjust ports/passwords there.
+- `fixtures/known_hosts` — 3 lines: `[127.0.0.1]:2222`, `[127.0.0.1]:2223`, `internal-ssh`.
+- `fixtures/known_hosts.bastion` — only the bastion line.
 
-Dùng `--force` để sinh lại toàn bộ key (sẽ làm host key đổi, phải sinh lại fixture). Các file này bị ignore bởi `.gitignore` ở root và trong thư mục lab.
+Use `--force` to regenerate every key (this changes host keys, so fixtures must be regenerated too). These files are ignored by the root `.gitignore` and the lab's own `.gitignore`.
 
-Thử SSH thủ công:
+Manual SSH check:
 
 ```sh
 cd docker/ssh-lab
@@ -102,67 +102,67 @@ ssh -i keys/client_ed25519 -o IdentitiesOnly=yes -o BatchMode=yes \
     internaluser@internal-ssh 'echo JUMP_OK'
 ```
 
-Lưu ý: `ssh -J` **không truyền** `-i`/`-o UserKnownHostsFile` sang tiến trình proxy, nên proxy child đọc `~/.ssh/known_hosts` và fail verification. Lab dùng `ProxyCommand` tường minh để giữ kiểm tra host key ở cả hai hop; không bao giờ dùng `StrictHostKeyChecking=no`.
+Note: `ssh -J` does **not** pass `-i`/`-o UserKnownHostsFile` down to the proxy process, so the proxy child reads `~/.ssh/known_hosts` and fails verification. The lab uses an explicit `ProxyCommand` to keep host-key checking on both hops; never use `StrictHostKeyChecking=no`.
 
-## 6. Script và Makefile
+## 6. Scripts and Makefile
 
-| Lệnh | Tác dụng |
+| Command | Effect |
 | --- | --- |
-| `make ssh-lab-keys` | chỉ sinh key/fixture |
-| `make ssh-lab-up` | `initialize.sh`: sinh key + build + đợi healthy |
-| `make ssh-lab-down` | dừng container, giữ dữ liệu/key |
-| `make ssh-lab-reset ARGS=--yes` | dừng + xoá volume + xoá key/fixture/.env |
-| `make ssh-lab-ps` | trạng thái các service |
-| `make ssh-lab-logs` | log Compose (follow) |
-| `make ssh-lab-health` | smoke check 11 mục |
+| `make ssh-lab-keys` | generate keys/fixtures only |
+| `make ssh-lab-up` | `initialize.sh`: generate keys + build + wait for healthy |
+| `make ssh-lab-down` | stop containers, keep data/keys |
+| `make ssh-lab-reset ARGS=--yes` | stop + remove volumes + delete keys/fixtures/.env |
+| `make ssh-lab-ps` | service status |
+| `make ssh-lab-logs` | Compose logs (follow) |
+| `make ssh-lab-health` | 11-point smoke check |
 | `make ssh-lab-test` | `cargo test --test ssh_lab -- --ignored` |
 | `make ssh-lab-test-all` | up → health → test |
 
-`reset.sh` không làm gì phá hoại nếu thiếu `--yes`; khi có `--yes` chỉ xoá bên trong `docker/ssh-lab/` (kiểm tra path kết thúc `/docker/ssh-lab`).
+`reset.sh` does nothing destructive without `--yes`; with `--yes` it only deletes inside `docker/ssh-lab/` (it checks that the path ends with `/docker/ssh-lab`).
 
-## 7. Integration test Rust
+## 7. Rust integration tests
 
-Test nằm ở `tests/ssh_lab/main.rs` và các module cùng thư mục. Cargo chỉ nhận `tests/<dir>/main.rs`, nên chạy bằng tên target `ssh_lab`. Mọi test đều `#[ignore]` để không chạy trong `cargo test` thông thường.
+The tests live in `tests/ssh_lab/main.rs` and the modules in the same directory. Cargo only accepts `tests/<dir>/main.rs`, so they run under the target name `ssh_lab`. Every test is `#[ignore]`d so it does not run in a normal `cargo test`.
 
 ```sh
-cargo test --test ssh_lab -- --ignored                    # chạy tuần tự nếu muốn dễ đọc log
+cargo test --test ssh_lab -- --ignored                    # run serially if you want readable logs
 cargo test --test ssh_lab -- --ignored --test-threads=1 --nocapture
-TERMICRAB_SSH_LAB_REQUIRE=1 cargo test --test ssh_lab -- --ignored   # CI: lab thiếu → fail
-TERMICRAB_LAB_MUTATE=1 cargo test --test ssh_lab -- --ignored        # cho phép restart container
+TERMICRAB_SSH_LAB_REQUIRE=1 cargo test --test ssh_lab -- --ignored   # CI: fail when the lab is missing
+TERMICRAB_LAB_MUTATE=1 cargo test --test ssh_lab -- --ignored        # allow container restarts
 ```
 
-Hành vi khi lab chưa chạy: `Lab::acquire()` poll TCP/port trong 5 giây, kiểm tra key + fixture, rồi thật russh login `testuser`. Nếu chưa sẵn sàng, test in `SKIP: ...` và trả về thành công. Với `TERMICRAB_SSH_LAB_REQUIRE=1`, test panic thay vì skip — dùng cho CI.
+Behavior when the lab is not running: `Lab::acquire()` polls the TCP port for 5 seconds, checks keys + fixtures, then performs a real russh login as `testuser`. If the lab is not ready, the test prints `SKIP: ...` and returns success. With `TERMICRAB_SSH_LAB_REQUIRE=1` the test panics instead of skipping - meant for CI.
 
-Các module:
+Modules:
 
-- `connection` — login pubkey/password, sai password bị từ chối, port không tồn tại.
-- `authentication` — `noauthuser` bị từ chối, `restricteduser` không chạy được shell, bastion login.
-- `host_verification` — fixture tin key thật; key đổi thì từ chối và không gửi prompt; key lạ được approve qua notice channel; không approve thì không kết nối.
-- `exec_command` — stdout/stderr/mã thoát, output 1 MB, timeout không làm hỏng session.
-- `interactive_shell` — mở PTY 80x24, resize 100x30, đọc `stty size`.
-- `sftp` — file mẫu, đọc 8 MB theo 4 dải, roundtrip trong thư mục riêng, permission denied, huỷ truyền không để `.termicrab-partial`.
-- `reconnection` — reconnect sau drop session, sau kill proxy TCP, sau restart primary (chỉ khi `TERMICRAB_LAB_MUTATE=1`).
-- `lab_infra` — internal không publish và không resolve được từ host.
-- `jump_host` — kiểm tra hạ tầng jump bằng OpenSSH; ghi rõ app chưa hỗ trợ jump host.
-- `port_forwarding`, `socks_proxy` — chỉ doc comment `Unsupported`.
+- `connection` — pubkey/password login, wrong password rejected, nonexistent port.
+- `authentication` — `noauthuser` rejected, `restricteduser` cannot run a shell, bastion login.
+- `host_verification` — fixture trusts the real key; a changed key is rejected without sending a prompt; an unknown key is approved through the notice channel; no approval means no connection.
+- `exec_command` — stdout/stderr/exit code, 1 MB output, timeout does not corrupt the session.
+- `interactive_shell` — open an 80x24 PTY, resize to 100x30, read `stty size`.
+- `sftp` — sample files, 8 MB read in 4 ranges, roundtrip in a dedicated directory, permission denied, cancelled transfer leaves no `.termicrab-partial`.
+- `reconnection` — reconnect after a dropped session, after a TCP proxy kill, after a primary restart (only with `TERMICRAB_LAB_MUTATE=1`).
+- `lab_infra` — internal is not published and does not resolve from the host.
+- `jump_host` — verifies jump infrastructure with OpenSSH; states clearly that the app does not support jump hosts yet.
+- `port_forwarding`, `socks_proxy` — doc comment `Unsupported` only.
 
-Test dùng thư mục SFTP riêng theo `uuid`, có timeout riêng và dọn bằng `Drop`. `src/ssh/session.rs` có thêm các hàm `connect_with_known_hosts*` để test truyền fixture riêng; hành vi mặc định của app không đổi.
+Tests use a per-`uuid` SFTP directory, their own timeouts, and clean up with `Drop`. `src/ssh/session.rs` additionally exposes `connect_with_known_hosts*` functions so tests can pass their own fixtures; the app's default behavior is unchanged.
 
-**Trùng port:** `tests/ssh_integration.rs` (test cũ, tự dựng sshd tạm) cũng dùng `127.0.0.1:2222`. Không chạy hai bộ đó cùng lúc; nếu cần đổi port, sửa `LAB_PRIMARY_PORT` trong `docker/ssh-lab/.env`, sinh lại key và restart lab.
+**Port collision:** `tests/ssh_integration.rs` (older tests that spin up a temporary sshd) also uses `127.0.0.1:2222`. Do not run both suites at once; to change the port, adjust `LAB_PRIMARY_PORT` in `docker/ssh-lab/.env`, regenerate keys and restart the lab.
 
-## 8. Khắc phục sự cố
+## 8. Troubleshooting
 
-- `compose ps` không ra `healthy`: xem `make ssh-lab-logs`. Kiểm tra port 2222/2223 không bị chiếm (`ss -ltnp`), key đã được sinh chưa.
-- `Host key verification failed`: đảm bảo dùng `fixtures/known_hosts` (không phải `~/.ssh/known_hosts`) và không đổi port sau khi sinh fixture; chạy lại `generate-keys.sh` nếu cần.
-- ProxyJump fail dù bastion login được: dùng `ProxyCommand` tường minh như mục 5; `-J` không kế thừa `-i`/`UserKnownHostsFile`.
-- `check_known_hosts_path` trả `Changed` dù fingerprint khớp: khi đọc key từ file `.pub` bằng `PublicKey::from_openssh`, cần `key.set_comment("")` vì `russh` so sánh cả comment, trong khi host key từ server không có comment.
-- Test báo `SKIP`: lab chưa chạy hoặc `.env`/key/fixture thiếu; chạy `make ssh-lab-up`. Dùng `TERMICRAB_SSH_LAB_REQUIRE=1` để biến skip thành fail.
-- Lỗi build `ssh_lab` dù vừa sửa source (CLI/file cũ): xoá artifact stale bằng `cargo clean -p termicrab` hoặc `touch src/ssh/session.rs` rồi build lại.
+- `compose ps` never shows `healthy`: check `make ssh-lab-logs`. Make sure ports 2222/2223 are free (`ss -ltnp`) and keys were generated.
+- `Host key verification failed`: make sure you use `fixtures/known_hosts` (not `~/.ssh/known_hosts`) and did not change the port after generating the fixtures; rerun `generate-keys.sh` if needed.
+- ProxyJump fails even though the bastion login works: use the explicit `ProxyCommand` from section 5; `-J` does not inherit `-i`/`UserKnownHostsFile`.
+- `check_known_hosts_path` returns `Changed` even though the fingerprint matches: when reading a key from a `.pub` file with `PublicKey::from_openssh`, call `key.set_comment("")` because `russh` compares the comment too, while server host keys have none.
+- Test prints `SKIP`: the lab is not running or `.env`/keys/fixtures are missing; run `make ssh-lab-up`. Use `TERMICRAB_SSH_LAB_REQUIRE=1` to turn skips into failures.
+- `ssh_lab` build errors right after editing source (stale CLI/file): remove stale artifacts with `cargo clean -p termicrab` or `touch src/ssh/session.rs` and rebuild.
 
-## 9. Bảo mật và giới hạn
+## 9. Security and limitations
 
-- Chỉ publish `127.0.0.1`; không `network_mode: host`, không `privileged`, không mount Docker socket.
-- Ảnh được pin bằng digest; mật khẩu/key chỉ dùng cho test, không tái sử dụng ngoài lab, không commit private key.
-- Host key verification luôn bật; không dùng `StrictHostKeyChecking=no`. Healthcheck dùng health check + polling thay vì sleep cố định; reset xoá có kiểm tra path và yêu cầu `--yes`.
-- App hiện **chưa hỗ trợ** port forwarding, SOCKS proxy, jump host, keyboard-interactive/2FA, agent forwarding. Lab xác minh hạ tầng của forwarding/jump bằng OpenSSH, nhưng không có test API app cho các tính năng đó — đây là giới hạn cố ý, không phải kết quả "đã hỗ trợ".
-- Chưa kiểm chứng GUI; reconnect tự động chưa có (hiện là nút Reconnect trên UI).
+- Only `127.0.0.1` is published; no `network_mode: host`, no `privileged`, no Docker socket mount.
+- Images are pinned by digest; passwords/keys are test-only, never reused outside the lab, and private keys are never committed.
+- Host-key verification is always on; `StrictHostKeyChecking=no` is never used. Health checks use real checks + polling instead of fixed sleeps; reset deletes with a path check and requires `--yes`.
+- The app currently **does not support** port forwarding, SOCKS proxy, jump hosts, keyboard-interactive/2FA, or agent forwarding. The lab verifies forwarding/jump infrastructure with OpenSSH, but there are no app-API tests for those features - a deliberate limitation, not a \"supported\" result.
+- The GUI is not verified; automatic reconnect does not exist yet (there is a Reconnect button in the UI).
