@@ -161,6 +161,7 @@ jobs:
            interactive PTY terminal, SFTP and a colored log viewer.
           EOF
           dpkg-deb --build --root-owner-group "$STAGE" "dist/termicrab_${VERSION}_${ARCH}.deb"
+          rm -rf dist/deb
 
       - name: Package macOS asset
         if: runner.os == 'macOS'
@@ -206,6 +207,7 @@ jobs:
           EOF
           codesign --force --deep --sign - "$APP"
           hdiutil create -volname "Termicrab" -srcfolder "$APP" -ov -format UDZO "dist/${{ matrix.asset_name }}.dmg"
+          rm -rf "$APP" "$ICONSET"
 
       - name: Package Windows asset
         if: runner.os == 'Windows'
@@ -260,7 +262,8 @@ jobs:
       - name: SHA256 checksums
         run: |
           cd release-artifacts
-          sha256sum * > SHA256SUMS
+          find . -maxdepth 1 -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS
+          cat SHA256SUMS
           ls -la
 
       - name: Create GitHub release
