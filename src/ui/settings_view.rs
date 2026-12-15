@@ -25,8 +25,9 @@ use crate::settings::{
     DEFAULT_UI_FONT_SIZE, FontWeightSetting, LineHeightSetting, Settings, ThemeId,
 };
 use crate::theme;
-use crate::update::{self, UpdateError, UpdateInfo};
 use crate::vault::Vault;
+
+use super::update_status::{self, UpdateUiState};
 
 use super::command_palette::PALETTE_ACTION_REGISTRY;
 
@@ -39,15 +40,6 @@ pub enum SettingsViewEvent {
 }
 
 impl EventEmitter<SettingsViewEvent> for SettingsView {}
-
-enum UpdateUiState {
-    Checking,
-    UpToDate,
-    Available(UpdateInfo),
-    Error(String),
-    Installing,
-    RestartRequired,
-}
 
 /// State of the debounced auto-save shared by every Settings section.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -119,8 +111,6 @@ pub struct SettingsView {
     recording_shortcut: bool,
     shortcut_focus: FocusHandle,
     palette_enabled: std::collections::HashMap<String, bool>,
-    update_state: UpdateUiState,
-    pending_update: Option<UpdateInfo>,
     selected_host_id: Option<Uuid>,
     host_terminal_cwd: Entity<InputState>,
     host_sftp_cwd: Entity<InputState>,
@@ -336,8 +326,6 @@ impl SettingsView {
             recording_shortcut: false,
             shortcut_focus: cx.focus_handle(),
             palette_enabled,
-            update_state: UpdateUiState::Checking,
-            pending_update: None,
             host_select,
             selected_host_id: None,
             host_terminal_cwd: cx.new(|cx| {
@@ -404,32 +392,13 @@ impl SettingsView {
         }
         this.autosave_ready = true;
         this.focus_panel(window, cx);
-        this.spawn_update_check(cx);
-        this
-    }
-
-
-    fn spawn_update_check(&mut self, cx: &mut Context<Self>) {
-        self.update_state = UpdateUiState::Checking;
-        cx.spawn(async move |this, cx| {
-            let result = update::check().await;
-            let _ = this.update(cx, |this, cx| {
-                match result {
-                    Ok(Some(info)) => {
-                        this.pending_update = Some(info.clone());
-                        this.update_state = UpdateUiState::Available(info);
-                    }
-                    Ok(None) => this.update_state = UpdateUiState::UpToDate,
-                    Err(UpdateError::Unsupported) => {
-                        this.update_state =
-                            UpdateUiState::Error("Self-update is only supported on Linux".into());
-                    }
-                    Err(err) => this.update_state = UpdateUiState::Error(err.to_string()),
-                }
-                cx.notify();
-            });
+        update_status::recheck_if_failed(cx);
+        let update_entity = update_status::entity(cx);
+        cx.subscribe(&update_entity, |_this, _, _event, cx| {
+            cx.notify();
         })
         .detach();
+        this
     }
 
     fn select_host(&mut self, host_id: Uuid, window: &mut Window, cx: &mut Context<Self>) {
@@ -1161,23 +1130,6 @@ impl SettingsView {
         cx.emit(SettingsViewEvent::Close);
     }
 
-    fn install_update(&mut self, cx: &mut Context<Self>) {
-        let Some(info) = self.pending_update.clone() else {
-            return;
-        };
-        self.update_state = UpdateUiState::Installing;
-        cx.spawn(async move |this, cx| {
-            let result = update::install(&info).await;
-            let _ = this.update(cx, |this, cx| {
-                match result {
-                    Ok(_) => this.update_state = UpdateUiState::RestartRequired,
-                    Err(err) => this.update_state = UpdateUiState::Error(err.to_string()),
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-    }
 }
 
 fn font_size_text(size: f32) -> String {
@@ -1342,7 +1294,8 @@ impl Render for SettingsView {
         let card_background = cx.theme().background;
         let card_radius = cx.theme().radius_lg;
         let version = env!("CARGO_PKG_VERSION");
-        let update_label = match &self.update_state {
+        let update_state = update_status::entity(cx).read(cx).state().clone();
+        let update_label = match &update_state {
             UpdateUiState::Checking => "Checking for updates…".to_string(),
             UpdateUiState::UpToDate => "You are on the latest version.".to_string(),
             UpdateUiState::Available(info) => format!("Update available: {}", info.tag),
@@ -1352,7 +1305,57 @@ impl Render for SettingsView {
                 "Update installed. Restart Termicrab to use the new version.".to_string()
             }
         };
-        let update_btn_enabled = matches!(self.update_state, UpdateUiState::Available(_));
+        let mut update_controls = h_flex()
+            .gap(px(8.))
+            .items_center()
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(muted)
+                    .child(format!("Termicrab {version}")),
+            );
+        match &update_state {
+            UpdateUiState::Available(info) if cfg!(target_os = "linux") => {
+                let label = format!("Update to v{}", info.version);
+                update_controls = update_controls.child(
+                    Button::new("settings-update")
+                        .label(label)
+                        .primary()
+                        .compact()
+                        .cursor_pointer()
+                        .on_click(cx.listener(|_, _, _, cx| {
+                            update_status::install(cx);
+                        })),
+                );
+            }
+            UpdateUiState::Available(info) => {
+                let label = format!("Download v{}", info.version);
+                let release_url = info.release_url.clone();
+                update_controls = update_controls.child(
+                    Button::new("settings-update")
+                        .label(label)
+                        .primary()
+                        .compact()
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |_, _, _, cx| {
+                            cx.open_url(&release_url);
+                        })),
+                );
+            }
+            UpdateUiState::Installing => {
+                update_controls = update_controls.child(
+                    Button::new("settings-update")
+                        .label("Updating…")
+                        .primary()
+                        .compact()
+                        .disabled(true),
+                );
+            }
+            UpdateUiState::Checking
+            | UpdateUiState::UpToDate
+            | UpdateUiState::Error(_)
+            | UpdateUiState::RestartRequired => {}
+        }
 
         let secondary = cx.theme().secondary;
         let border = cx.theme().border;
@@ -1868,27 +1871,7 @@ impl Render for SettingsView {
                     .child(setting_row(
                         "Installed version",
                         Some(update_label),
-                        h_flex()
-                            .gap(px(8.))
-                            .items_center()
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .text_color(muted)
-                                    .child(format!("Termicrab {version}")),
-                            )
-                            .child(
-                                Button::new("settings-update")
-                                    .label("Update")
-                                    .primary()
-                                    .compact()
-                                    .disabled(!update_btn_enabled)
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.install_update(cx);
-                                    })),
-                            )
-                            .into_any_element(),
+                        update_controls.into_any_element(),
                     ))
             )
             .child(

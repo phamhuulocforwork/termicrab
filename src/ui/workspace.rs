@@ -50,6 +50,7 @@ use super::{
     workspace_actions::{
         CloseActiveTab, NextTab, OpenCommandPalette, OpenSettings, PrevTab, ToggleSidebar,
     },
+    update_status,
 };
 
 fn file_tab_title(name: &str, editor: &Entity<EditorView>, cx: &gpui_kit::gpui::App) -> String {
@@ -175,6 +176,7 @@ fn stats_dot(muted: Hsla) -> impl IntoElement {
 
 impl WorkspaceView {
     pub fn new(vault: Vault, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        update_status::init(cx);
         let (notice_tx, notice_rx) = mpsc::unbounded_channel();
         let rx = Arc::new(Mutex::new(notice_rx));
         let this = cx.spawn(async move |this, cx| loop {

@@ -36,6 +36,8 @@ fn main() {
             // window: it installs the component globals and the Root view.
             gpui_kit::init(cx);
             theme::apply_saved_theme(cx);
+            termicrab::update::cleanup_old();
+            ui::update_status::init(cx);
 
             let bounds = WindowBounds::centered(None, size(px(1100.), px(700.)), cx);
             let (window, _root) = gpui_kit::open_window(

@@ -1,16 +1,15 @@
 //! Self-update from GitHub releases. No UI: callers decide when to check and
 //! when to install, and show the result however they like.
 //!
-//! Flow: [`check`] -> `Some(UpdateInfo)` when a newer release has a Linux
-//! binary asset -> [`install`] -> [`RestartRequired`]. The caller must restart
-//! the app for the new binary to take effect.
+//! Flow: [`check`] -> `Some(UpdateInfo)` when a newer stable release exists ->
+//! on Linux, [`install`] with a matching raw binary asset -> [`RestartRequired`].
+//! Other platforms use `release_url` to download packaged assets manually.
 //!
-//! Release assets must be the raw executable (not an archive), named with
+//! Linux release assets must be the raw executable (not an archive), named with
 //! `linux` and the CPU architecture, e.g. `termicrab-linux-x86_64`.
 
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::time::Duration;
 
 use serde::Deserialize;
@@ -18,16 +17,23 @@ use serde::Deserialize;
 const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 const REPO_ENV: &str = "TERMICRAB_GITHUB_REPO";
 
-/// A newer release that can be installed.
+/// Raw Linux binary attached to a release (used for in-app install).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinuxAsset {
+    pub name: String,
+    pub download_url: String,
+}
+
+/// A newer release that can be installed or downloaded.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UpdateInfo {
     /// Release tag, e.g. `v0.2.0`.
     pub tag: String,
     /// Tag without a leading `v`, e.g. `0.2.0`.
     pub version: String,
-    pub asset_name: String,
-    pub download_url: String,
     pub release_url: String,
+    /// Set when the release ships a Linux binary matching this CPU.
+    pub linux_asset: Option<LinuxAsset>,
 }
 
 /// Returned by [`install`]: the binary on disk is replaced, the running
@@ -37,9 +43,9 @@ pub struct RestartRequired;
 
 #[derive(Debug)]
 pub enum UpdateError {
-    /// No repo from `TERMICRAB_GITHUB_REPO`, git remote `origin` or Cargo metadata.
+    /// No repo from `TERMICRAB_GITHUB_REPO` or Cargo metadata.
     RepoUnknown,
-    /// Not running on Linux.
+    /// Not running on Linux, or no Linux asset to install.
     Unsupported,
     Network(String),
     /// GitHub answered with something unexpected.
@@ -86,8 +92,8 @@ struct Asset {
     browser_download_url: String,
 }
 
-/// `owner/repo` from `TERMICRAB_GITHUB_REPO`, else git remote `origin`, else
-/// the `repository` field in Cargo.toml baked in at build time.
+/// `owner/repo` from `TERMICRAB_GITHUB_REPO`, else the `repository` field in
+/// Cargo.toml baked in at build time.
 pub fn github_repo() -> Option<String> {
     if let Ok(v) = std::env::var(REPO_ENV) {
         let v = v.trim();
@@ -95,14 +101,7 @@ pub fn github_repo() -> Option<String> {
             return parse_repo(v);
         }
     }
-    let remote = Command::new("git")
-        .args(["remote", "get-url", "origin"])
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .and_then(|o| String::from_utf8(o.stdout).ok())
-        .and_then(|s| parse_repo(s.trim()));
-    remote.or_else(|| option_env!("CARGO_PKG_REPOSITORY").and_then(parse_repo))
+    option_env!("CARGO_PKG_REPOSITORY").and_then(parse_repo)
 }
 
 /// Accepts `owner/repo`, `https://github.com/owner/repo(.git)` and
@@ -148,17 +147,25 @@ fn arch_aliases() -> &'static [&'static str] {
     }
 }
 
-fn pick_asset(assets: &[Asset]) -> Option<&Asset> {
+fn pick_linux_asset(assets: &[Asset]) -> Option<LinuxAsset> {
     const SKIP: &[&str] = &[
         ".sha256", ".sha512", ".md5", ".sig", ".asc", ".txt", ".json", ".sbom", ".deb", ".rpm",
         ".appimage", ".tar.gz", ".tgz", ".tar.xz", ".tar.zst", ".zip", ".gz", ".xz", ".zst",
     ];
     let arch = arch_aliases();
-    assets.iter().find(|a| {
+    assets.iter().find_map(|a| {
         let n = a.name.to_lowercase();
-        n.contains("linux")
+        if n.contains("linux")
             && arch.iter().any(|x| n.contains(x))
             && !SKIP.iter().any(|ext| n.ends_with(ext))
+        {
+            Some(LinuxAsset {
+                name: a.name.clone(),
+                download_url: a.browser_download_url.clone(),
+            })
+        } else {
+            None
+        }
     })
 }
 
@@ -172,9 +179,6 @@ fn client() -> Result<reqwest::Client, UpdateError> {
 
 /// Look up the latest GitHub release. `Ok(None)` means already up to date.
 pub async fn check() -> Result<Option<UpdateInfo>, UpdateError> {
-    if !cfg!(target_os = "linux") {
-        return Err(UpdateError::Unsupported);
-    }
     let repo = github_repo().ok_or(UpdateError::RepoUnknown)?;
     let url = format!("https://api.github.com/repos/{repo}/releases/latest");
     let resp = client()?
@@ -198,26 +202,31 @@ pub async fn check() -> Result<Option<UpdateInfo>, UpdateError> {
     if release.draft || release.prerelease || !is_newer(&release.tag_name, CURRENT_VERSION) {
         return Ok(None);
     }
-    let asset = pick_asset(&release.assets)
-        .ok_or_else(|| UpdateError::NoAsset(release.tag_name.clone()))?;
+    let linux_asset = pick_linux_asset(&release.assets);
+    if cfg!(target_os = "linux") && linux_asset.is_none() {
+        return Err(UpdateError::NoAsset(release.tag_name.clone()));
+    }
     Ok(Some(UpdateInfo {
         version: release.tag_name.trim_start_matches(['v', 'V']).to_string(),
-        asset_name: asset.name.clone(),
-        download_url: asset.browser_download_url.clone(),
         release_url: release.html_url.clone(),
         tag: release.tag_name,
+        linux_asset,
     }))
 }
 
-/// Download the asset and replace the running executable. On any failure the
-/// original executable is left (or put back) in place.
+/// Download the Linux asset and replace the running executable. On any failure
+/// the original executable is left (or put back) in place.
 pub async fn install(info: &UpdateInfo) -> Result<RestartRequired, UpdateError> {
     if !cfg!(target_os = "linux") {
         return Err(UpdateError::Unsupported);
     }
+    let asset = info
+        .linux_asset
+        .as_ref()
+        .ok_or(UpdateError::Unsupported)?;
     let exe = std::env::current_exe().map_err(|e| UpdateError::Install(e.to_string()))?;
     let resp = client()?
-        .get(&info.download_url)
+        .get(&asset.download_url)
         .send()
         .await
         .map_err(|e| UpdateError::Network(e.to_string()))?;
@@ -264,6 +273,7 @@ fn sibling(exe: &Path, ext: &str) -> PathBuf {
 }
 
 /// `exe` -> `exe.old`, `exe.new` -> `exe`; rolls back if the second rename fails.
+#[cfg(unix)]
 fn replace_exe(exe: &Path, data: &[u8]) -> std::io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
 
@@ -330,11 +340,11 @@ mod tests {
             a(&format!("termicrab-linux-{arch}.tar.gz")),
             a(&format!("termicrab-linux-{arch}")),
         ];
-        if let Some(p) = pick_asset(&assets) {
-            assert_eq!(p.name, format!("termicrab-linux-{arch}"));
-        }
+        let picked = pick_linux_asset(&assets).expect("linux asset");
+        assert_eq!(picked.name, format!("termicrab-linux-{arch}"));
     }
 
+    #[cfg(unix)]
     #[test]
     fn replace_exe_swaps_and_keeps_old() {
         let dir = std::env::temp_dir().join(format!("termicrab-upd-{}", std::process::id()));
