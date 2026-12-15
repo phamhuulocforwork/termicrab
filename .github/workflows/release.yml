@@ -66,11 +66,11 @@ jobs:
             target: aarch64-unknown-linux-gnu
             asset_name: termicrab-linux-aarch64
             ext: ""
-          - os: macos-15
+          - os: macos-26
             target: aarch64-apple-darwin
             asset_name: termicrab-macos-aarch64
             ext: .tar.gz
-          - os: macos-15-intel
+          - os: macos-26-intel
             target: x86_64-apple-darwin
             asset_name: termicrab-macos-x86_64
             ext: .tar.gz
