@@ -30,6 +30,19 @@ jobs:
           toolchain: 1.100.0
           components: clippy
 
+      - name: Install Linux dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libdbus-1-dev \
+            libfontconfig-dev \
+            libvulkan1 \
+            libwayland-dev \
+            libx11-xcb-dev \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            pkg-config
+
       - uses: Swatinem/rust-cache@v2
 
       - name: Clippy
@@ -87,6 +100,7 @@ jobs:
             libvulkan1 \
             libwayland-dev \
             libx11-xcb-dev \
+            libxkbcommon-dev \
             libxkbcommon-x11-dev \
             pkg-config
 
