@@ -1,3 +1,5 @@
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 use termicrab::assets::TermicrabAssets;
 use termicrab::singleton::{self, Instance};
 use termicrab::theme;

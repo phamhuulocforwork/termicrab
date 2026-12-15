@@ -16,6 +16,9 @@
     <MajorUpgrade DowngradeErrorMessage="A newer version of Termicrab is already installed." />
     <MediaTemplate EmbedCab="yes" />
 
+    <Icon Id="AppIcon" SourceFile="packaging\termicrab.ico" />
+    <Property Id="ARPPRODUCTICON" Value="AppIcon" />
+
     <Directory Id="TARGETDIR" Name="SourceDir">
       <Directory Id="LocalAppDataFolder">
         <Directory Id="ProgramsFolder" Name="Programs">
@@ -45,6 +48,7 @@
           Description="SSH client"
           Target="[INSTALLFOLDER]termicrab.exe"
           WorkingDirectory="INSTALLFOLDER"
+          Icon="AppIcon"
         />
         <RemoveFolder Id="ApplicationProgramsFolder" On="uninstall" />
         <RegistryValue

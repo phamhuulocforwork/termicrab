@@ -9,6 +9,7 @@
 
 Unicode true
 Name "Termicrab"
+Icon "termicrab.ico"
 OutFile "..\dist\Termicrab-${VERSION}-x64-setup.exe"
 InstallDir "$LOCALAPPDATA\Programs\Termicrab"
 InstallDirRegKey HKCU "Software\Termicrab" "InstallDir"

@@ -66,3 +66,6 @@ reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"
 # Test-only: headless window/test harness. Kept out of `[dependencies]` so the
 # release binary does not compile proptest/postage into the app.
 gpui-kit = { version = "0.12", features = ["test-support"] }
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"
