@@ -256,7 +256,7 @@ impl WorkspaceView {
                     }
                 }
                 SidebarEvent::Reorder(order) => {
-                    if let Err(err) = this.vault.reorder_hosts(&order) {
+                    if let Err(err) = this.vault.reorder_hosts(order) {
                         this.notify_error(format!("Could not reorder hosts: {err}"), cx);
                     } else {
                         this.refresh_hosts(cx);
@@ -764,7 +764,7 @@ impl WorkspaceView {
                 cx.notify();
             }
             SettingsViewEvent::HostSaved(host) => {
-                if let Err(error) = this.vault.update_host(host.clone()) {
+                if let Err(error) = this.vault.update_host(host.as_ref().clone()) {
                     log::warn!("could not persist host settings: {error}");
                 }
                 this.refresh_hosts(cx);
@@ -1129,9 +1129,7 @@ impl WorkspaceView {
                 }
                 this.reconnect_host(host_id, cx);
             });
-            if updated.is_err() {
-                return;
-            }
+            let _ = updated;
         })
         .detach();
     }
@@ -1466,7 +1464,7 @@ impl WorkspaceView {
                 SftpEvent::OpenFileInTab { name, editor } => {
                     this.tabs.push(AppTab {
                         host_id,
-                        title: file_tab_title(&name, &editor, cx),
+                        title: file_tab_title(name, editor, cx),
                         accent_rgb: this.host_accent_rgb(host_id),
                         kind: TabKind::File(editor.clone()),
                     });
@@ -2099,7 +2097,9 @@ mod tests {
         });
         host.terminal_cwd = Some("/srv/app".into());
         cx.update(|_, cx| {
-            settings.update(cx, |_, cx| cx.emit(SettingsViewEvent::HostSaved(host.clone())));
+            settings.update(cx, |_, cx| {
+                cx.emit(SettingsViewEvent::HostSaved(Box::new(host.clone())))
+            });
         });
         cx.run_until_parked();
 

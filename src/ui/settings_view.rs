@@ -35,7 +35,7 @@ pub enum SettingsViewEvent {
     Close,
     SettingsSaved,
     HostsChanged,
-    HostSaved(Host),
+    HostSaved(Box<Host>),
     MacrosSaved(Vec<Macro>),
 }
 
@@ -1060,7 +1060,7 @@ impl SettingsView {
         self.vault
             .update_host(host.clone())
             .map_err(|e| format!("Could not update host: {e}"))?;
-        cx.emit(SettingsViewEvent::HostSaved(host));
+        cx.emit(SettingsViewEvent::HostSaved(Box::new(host)));
         cx.emit(SettingsViewEvent::HostsChanged);
         Ok(())
     }

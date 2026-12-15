@@ -35,6 +35,10 @@ pub struct IndentGuides {
     pub space_width: Pixels,
 }
 
+type EditorLinePressFn = Rc<dyn Fn(usize, usize, usize, bool, bool, &mut Window, &mut App)>;
+type EditorLineDragFn = Rc<dyn Fn(usize, usize, &mut Window, &mut App)>;
+type EditorLineHoverFn = Rc<dyn Fn(usize, usize, &mut Window, &mut App)>;
+
 pub struct EditorLineText {
     id: ElementId,
     line_ix: usize,
@@ -48,10 +52,10 @@ pub struct EditorLineText {
     link_color: Hsla,
     indent_guides: Option<IndentGuides>,
     pointer: EditorPointerState,
-    on_press: Rc<dyn Fn(usize, usize, usize, bool, bool, &mut Window, &mut App)>,
-    on_drag: Rc<dyn Fn(usize, usize, &mut Window, &mut App)>,
+    on_press: EditorLinePressFn,
+    on_drag: EditorLineDragFn,
     on_release: Rc<dyn Fn(&mut App)>,
-    on_hover: Option<Rc<dyn Fn(usize, usize, &mut Window, &mut App)>>,
+    on_hover: Option<EditorLineHoverFn>,
 }
 
 impl EditorLineText {

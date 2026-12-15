@@ -73,13 +73,15 @@ fn compute_visible(
     visible
 }
 
+type JsonLineTokenMap = Arc<Vec<Vec<(Range<usize>, JsonToken)>>>;
+
 pub struct JsonView {
     original_source: Arc<str>,
     parsed: Option<Arc<Value>>,
     parse_error: Option<String>,
     prefs: JsonPreviewSettings,
     document: Option<Arc<Document>>,
-    tokens: Option<Arc<Vec<Vec<(Range<usize>, JsonToken)>>>>,
+    tokens: Option<JsonLineTokenMap>,
     folds: Arc<Vec<FoldRange>>,
     folded: HashSet<String>,
     visible: Arc<Vec<VisibleLine>>,
@@ -398,6 +400,7 @@ impl JsonView {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn on_line_press(
         &mut self,
         line: usize,
@@ -568,6 +571,7 @@ impl JsonView {
             .into_any_element()
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn line_render(
         &self,
         cx: &Context<Self>,
@@ -632,7 +636,7 @@ fn text_width(text: &str, window: &Window) -> Pixels {
 #[derive(Clone)]
 struct LineRender {
     document: Arc<Document>,
-    tokens: Arc<Vec<Vec<(Range<usize>, JsonToken)>>>,
+    tokens: JsonLineTokenMap,
     visible: Arc<Vec<VisibleLine>>,
     fold_at: Arc<HashMap<usize, FoldRange>>,
     folded: Arc<HashSet<String>>,
@@ -1007,6 +1011,7 @@ impl Render for JsonView {
 }
 
 impl JsonView {
+    #[allow(clippy::too_many_arguments)]
     fn preview_body(
         &mut self,
         cx: &mut Context<Self>,
@@ -1142,7 +1147,7 @@ mod tests {
     #[tokio::test]
     async fn preview_list_fills_the_pane_height() {
         let _guard = tokio::runtime::Handle::current().enter();
-        let mut cx = TestAppContext::single();
+        let cx = TestAppContext::single();
         cx.update(gpui_kit::component::init);
         let (window, _view) = cx.update(|cx| {
             gpui_kit::open_window(gpui_kit::gpui::WindowOptions::default(), cx, |window, cx| {
@@ -1150,7 +1155,7 @@ mod tests {
             })
             .expect("open test window")
         });
-        let cx = VisualTestContext::from_window(window, &mut cx).into_mut();
+        let cx = VisualTestContext::from_window(window, &cx).into_mut();
         cx.run_until_parked();
 
         let list = cx

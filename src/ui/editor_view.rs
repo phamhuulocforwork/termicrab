@@ -117,10 +117,10 @@ fn merge_line_highlights(
             priority: 1,
         });
     }
-    for &(ref range, ref style) in search {
+    for (range, style) in search {
         candidates.push(HighlightCandidate {
             range: range.clone(),
-            style: style.clone(),
+            style: *style,
             priority: 10,
         });
     }
@@ -147,6 +147,7 @@ fn merge_line_highlights(
     selected
 }
 
+#[allow(clippy::too_many_arguments)]
 fn line_row(
     ix: usize,
     document: &Document,
@@ -178,7 +179,6 @@ fn line_row(
     let mut row_ctx = HighlightContext {
         colors: highlight_colors,
         previous_level,
-        ..Default::default()
     };
     let syntax = highlighter.highlight(&text, &mut row_ctx);
     let search = match_styles.get(&ix).map(Vec::as_slice).unwrap_or(&[]);
@@ -193,7 +193,7 @@ fn line_row(
         {
             let editor = editor.clone();
             move |line, offset, _click_count, shift, secondary, window, cx| {
-                let _ = editor.update(cx, |view, cx| {
+                editor.update(cx, |view, cx| {
                     view.on_line_press(line, offset, shift, secondary, window, cx)
                 });
             }
@@ -201,22 +201,20 @@ fn line_row(
         {
             let editor = editor.clone();
             move |line, offset, window, cx| {
-                let _ = editor.update(cx, |view, cx| {
-                    view.on_line_drag(line, offset, window, cx)
-                });
+                editor.update(cx, |view, cx| view.on_line_drag(line, offset, window, cx));
             }
         },
         {
             let editor = editor.clone();
             move |cx| {
-                let _ = editor.update(cx, |view, _| view.on_line_release());
+                editor.update(cx, |view, _| view.on_line_release());
             }
         },
     )
     .on_hover({
         let editor = editor.clone();
         move |line, offset, _window, cx| {
-            let _ = editor.update(cx, |view, cx| view.on_line_hover(line, offset, cx));
+            editor.update(cx, |view, cx| view.on_line_hover(line, offset, cx));
         }
     })
     .highlights(spans)
@@ -1528,7 +1526,6 @@ mod tests {
         let mut row_ctx = HighlightContext {
             colors,
             previous_level: Some(crate::editor::LogLevel::Info),
-            ..Default::default()
         };
         let syntax = highlighter.highlight(line, &mut row_ctx);
         let search = vec![

@@ -59,7 +59,7 @@ fn main() {
             if let Some(mut focus_requests) = focus_requests {
                 cx.spawn(async move |cx| {
                     while focus_requests.recv().await.is_some() {
-                        let _ = cx.update(|cx| {
+                        cx.update(|cx| {
                             cx.activate(true);
                             let _ = window.update(cx, |_, window, _| window.activate_window());
                         });
