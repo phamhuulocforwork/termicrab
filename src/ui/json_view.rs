@@ -129,7 +129,7 @@ impl JsonView {
     fn build(source: Arc<str>, compact: bool, cx: &mut Context<Self>) -> Self {
         let settings = Settings::load();
         let prefs = settings.json_preview.clone();
-        let soft_wrap = settings.soft_wrap;
+        let soft_wrap = false;
         let view = Self {
             original_source: source,
             parsed: None,
@@ -212,7 +212,6 @@ impl JsonView {
     fn persist_prefs(&self) {
         let mut settings = Settings::load();
         settings.json_preview = self.prefs.clone();
-        settings.soft_wrap = self.soft_wrap;
         let _ = settings.save();
     }
 
@@ -224,7 +223,6 @@ impl JsonView {
 
     fn toggle_soft_wrap(&mut self, cx: &mut Context<Self>) {
         self.soft_wrap = !self.soft_wrap;
-        self.persist_prefs();
         // The wrapped list measures items itself; reset so heights are fresh.
         self.list_state.reset(self.visible.len());
         cx.notify();
@@ -458,7 +456,6 @@ impl JsonView {
             head,
         });
         self.preferred_column = head.offset;
-        self.scroll_to_doc_line(head.line, ScrollStrategy::Center);
         cx.notify();
     }
 
@@ -792,7 +789,8 @@ impl LineRender {
             .child(chevron)
             .child(
                 div()
-                    .when(self.wrap, |d| d.flex_1().min_w_0())
+                    .flex_1()
+                    .min_w_0()
                     .when(!self.wrap, |d| d.overflow_hidden().whitespace_nowrap())
                     .when(stripped > 0, |d| d.ml(margin))
                     .cursor_text()

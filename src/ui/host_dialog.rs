@@ -4,7 +4,6 @@ use gpui_kit::gpui::prelude::*;
 use gpui_kit::gpui::{Context, Entity, EventEmitter, FocusHandle, Window, div, px, rgb};
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Input, InputState};
-use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{ActiveTheme, Icon, IconName, h_flex, v_flex};
 use uuid::Uuid;
 
@@ -96,7 +95,6 @@ pub struct HostDialog {
     key_passphrase: Entity<InputState>,
     tags: Entity<InputState>,
     first_tag_color: TagColor,
-    read_only: bool,
     /// Host being edited; fields without a form control (cwds, macros, tag
     /// colors) are carried over on save.
     original: Option<Host>,
@@ -118,7 +116,6 @@ impl HostDialog {
             key_passphrase: cx.new(|cx| InputState::new(window, cx).placeholder("Key passphrase (optional)").masked(true)),
             tags: cx.new(|cx| InputState::new(window, cx).placeholder("prod, web")),
             first_tag_color: TagColor::default(),
-            read_only: true,
             original: None,
             error: None,
             original_passphrase: None,
@@ -151,7 +148,6 @@ impl HostDialog {
         let tags = host.tags.iter().map(|t| t.name.as_str()).collect::<Vec<_>>().join(", ");
         self.tags.update(cx, |i, cx| i.set_value(tags, window, cx));
         self.first_tag_color = host.tags.first().map(|t| t.color).unwrap_or_default();
-        self.read_only = host.read_only;
         self.original = Some(host.clone());
         cx.notify();
     }
@@ -203,8 +199,8 @@ impl HostDialog {
         let mut host = Host::new(name, address, port, username, auth);
         host.id = id;
         host.tags = tags;
-        host.read_only = self.read_only;
         if let Some(original) = &self.original {
+            host.read_only = original.read_only;
             host.terminal_cwd = original.terminal_cwd.clone();
             host.sftp_cwd = original.sftp_cwd.clone();
             host.terminal_enabled = original.terminal_enabled;
@@ -276,16 +272,7 @@ impl gpui_kit::gpui::Render for HostDialog {
                     .child(div().text_sm().text_color(muted).child("First tag color"))
                     .child(h_flex().gap(px(6.)).children(swatches)),
             )
-            .child(
-                Switch::new("host-read-only")
-                    .label("Read-only")
-                    .checked(self.read_only)
-                    .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                        this.read_only = *checked;
-                        cx.notify();
-                    })),
-            )
-            .child(if error.is_empty() {
+                        .child(if error.is_empty() {
                 div().into_any()
             } else {
                 h_flex()

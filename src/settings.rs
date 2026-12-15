@@ -254,8 +254,6 @@ pub struct Settings {
     /// When a palette action id is missing, it is treated as enabled.
     pub palette_actions_enabled: HashMap<String, bool>,
     pub json_preview: JsonPreviewSettings,
-    /// Soft-wrap long lines in text views (editor, JSON preview).
-    pub soft_wrap: bool,
 }
 
 impl Default for Settings {
@@ -276,7 +274,6 @@ impl Default for Settings {
             command_palette_shortcut: DEFAULT_COMMAND_PALETTE_SHORTCUT.to_string(),
             palette_actions_enabled: HashMap::new(),
             json_preview: JsonPreviewSettings::default(),
-            soft_wrap: false,
         }
     }
 }

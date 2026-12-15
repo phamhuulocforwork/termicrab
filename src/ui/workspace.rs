@@ -8,8 +8,9 @@ use std::{
 
 use gpui_kit::assets::IconName as AssetIconName;
 use gpui_kit::gpui::prelude::*;use gpui_kit::gpui::{
-    Context, Entity, FocusHandle, Hsla, InteractiveElement, KeyBinding, ObjectFit, Render, StyledImage,
-    Window, div, img, px,
+    Context, Entity, FocusHandle, Hsla, InteractiveElement, KeyBinding, ObjectFit, Render,
+    StyledImage, Window, div, img, px,
+    Image, ImageFormat, Rgba,
 };
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants};
 use gpui_kit::component::input::Escape;
@@ -135,6 +136,7 @@ pub struct WorkspaceView {
     host_ping: HashMap<Uuid, bool>,
     ping_in_flight: HashSet<Uuid>,
     host_probe_at: HashMap<Uuid, Instant>,
+    logo_cache: Option<(String, Arc<Image>)>,
 }
 
 fn stats_chip(
@@ -218,6 +220,7 @@ impl WorkspaceView {
             host_ping: HashMap::new(),
             ping_in_flight: HashSet::new(),
             host_probe_at: HashMap::new(),
+            logo_cache: None,
         };
         this.bind_shell_keys(cx);
         this.refresh_hosts(cx);
@@ -443,6 +446,26 @@ impl WorkspaceView {
         self.active = Some(self.tabs.len() - 1);
         self.sync_tabs(cx);
         self.focus_active_tab_content(window, cx);
+    }
+
+    /// The brand logo as a full-color image, tinted with the theme text color.
+    fn splash_logo_image(&mut self, color: Hsla) -> Arc<Image> {
+        let rgba: Rgba = color.into();
+        let hex = format!(
+            "#{:02x}{:02x}{:02x}",
+            (rgba.r * 255.0).round() as u8,
+            (rgba.g * 255.0).round() as u8,
+            (rgba.b * 255.0).round() as u8
+        );
+        if let Some((cached, image)) = &self.logo_cache {
+            if *cached == hex {
+                return image.clone();
+            }
+        }
+        let svg = splash_logo().replace("currentColor", &hex);
+        let image = Arc::new(Image::from_bytes(ImageFormat::Svg, svg.into_bytes()));
+        self.logo_cache = Some((hex, image.clone()));
+        image
     }
 
     fn focus_active_tab_content(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1530,6 +1553,7 @@ impl Render for WorkspaceView {
                 }
             });
         }
+        let logo_image = self.splash_logo_image(cx.theme().foreground);
         let content = self.tabs.get(self.active.unwrap_or(0)).map(|tab| match &tab.kind {
             TabKind::Terminal(view) => div().size_full().child(view.clone()),
             TabKind::Sftp(view) => div().size_full().child(view.clone()),
@@ -1681,14 +1705,15 @@ impl Render for WorkspaceView {
                     .min_h_0()
                     .child(content.unwrap_or_else(|| {
                         v_flex()
+                            .relative()
                             .size_full()
                             .items_center()
                             .justify_center()
                             .gap(px(12.))
                             .child(
-                                img(splash_logo())
-                                    .w(px(88.))
-                                    .h(px(88.))
+                                img(logo_image)
+                                    .w(px(220.))
+                                    .h(px(58.))
                                     .object_fit(ObjectFit::Contain),
                             )
                             .child(
@@ -1702,6 +1727,17 @@ impl Render for WorkspaceView {
                                     .text_sm()
                                     .text_color(cx.theme().muted_foreground)
                                     .child("Click + Add host to get started"),
+                            )
+                            .child(
+                                div()
+                                    .absolute()
+                                    .bottom(px(16.))
+                                    .left(px(0.))
+                                    .right(px(0.))
+                                    .text_center()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child("Pham Huu Loc"),
                             )
                     })),
             );

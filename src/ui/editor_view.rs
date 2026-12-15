@@ -391,7 +391,7 @@ impl EditorView {
             loaded: false,
             scroll: UniformListScrollHandle::new(),
             list_state: ListState::new(0, ListAlignment::Top, px(600.)),
-            soft_wrap: Settings::load().soft_wrap,
+            soft_wrap: false,
             follow: false,
             pane_focus,
             scroll_top_line: 0,
@@ -450,9 +450,6 @@ impl EditorView {
 
     fn toggle_soft_wrap(&mut self, cx: &mut Context<Self>) {
         self.soft_wrap = !self.soft_wrap;
-        let mut settings = Settings::load();
-        settings.soft_wrap = self.soft_wrap;
-        let _ = settings.save();
         // The wrapped list measures items itself; reset so heights are fresh.
         self.list_state.reset(self.document.line_count());
         cx.notify();

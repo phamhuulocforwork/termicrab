@@ -5,10 +5,10 @@ COMPOSE := docker compose -f $(LAB)/compose.yaml
 
 PREFIX ?= $(HOME)/.local
 
-packaging/termicrab-128.png: logo.svg
+packaging/termicrab-128.png: assets/brand/logo.svg
 	rsvg-convert -w 128 -h 128 $< -o $@
 
-packaging/termicrab-256.png: logo.svg
+packaging/termicrab-256.png: assets/brand/logo.svg
 	rsvg-convert -w 256 -h 256 $< -o $@
 
 icons: packaging/termicrab-128.png packaging/termicrab-256.png

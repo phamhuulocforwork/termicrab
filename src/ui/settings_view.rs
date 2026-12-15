@@ -126,6 +126,7 @@ pub struct SettingsView {
     host_sftp_cwd: Entity<InputState>,
     host_terminal_enabled: bool,
     host_sftp_enabled: bool,
+    host_read_only: bool,
     macro_drafts: Vec<MacroDraft>,
     expanded_macro: Option<usize>,
     autosave_state: AutoSaveState,
@@ -345,6 +346,7 @@ impl SettingsView {
             host_sftp_cwd: cx.new(|cx| InputState::new(window, cx).placeholder("e.g. /home")),
             host_terminal_enabled: false,
             host_sftp_enabled: true,
+            host_read_only: true,
             macro_drafts: Vec::new(),
             expanded_macro: None,
             autosave_state: AutoSaveState::Idle,
@@ -450,6 +452,7 @@ impl SettingsView {
             });
             self.host_terminal_enabled = host.terminal_enabled;
             self.host_sftp_enabled = host.sftp_enabled;
+            self.host_read_only = host.read_only;
         }
         self.suppress_autosave = false;
         self.focus_panel(window, cx);
@@ -962,6 +965,7 @@ impl SettingsView {
         };
         host.terminal_enabled = self.host_terminal_enabled;
         host.sftp_enabled = self.host_sftp_enabled;
+        host.read_only = self.host_read_only;
         Ok(Some(host))
     }
 
@@ -1932,11 +1936,7 @@ impl Render for SettingsView {
                         div()
                             .text_xs()
                             .text_color(muted)
-                            .child(
-                                "Read-only mode is configured per host in the host dialog \
-                                 (Edit host → Read-only).",
-                            ),
-                    ),
+                                                ),
             )
             .child(
                 card()
@@ -2182,7 +2182,20 @@ impl Render for SettingsView {
                                 .w(px(240.))
                                 .into_any_element(),
                         ))
-                    }),
+                    })
+                    .child(Separator::horizontal())
+                    .child(setting_row(
+                        "Read-only",
+                        Some("Open this host's files read-only.".to_string()),
+                        Switch::new("host-read-only")
+                            .checked(self.host_read_only)
+                            .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                this.host_read_only = *checked;
+                                this.schedule_save(cx);
+                                cx.notify();
+                            }))
+                            .into_any_element(),
+                    )),
             )
             .child(
                 card()
