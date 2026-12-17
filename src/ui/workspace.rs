@@ -30,6 +30,7 @@ use crate::{
     },
     terminal::TerminalEngine,
     theme,
+    update::UpdateInfo,
     vault::Vault,
 };
 
@@ -127,6 +128,12 @@ pub struct WorkspaceView {
     settings_panel: Option<Entity<SettingsView>>,
     command_palette: Option<Entity<CommandPalette>>,
     sidebar_collapsed: bool,
+    /// Startup update prompt: shown once per session when a newer release is found.
+    update_prompted: bool,
+    /// Restart notice after an install completed, once per session.
+    restart_prompted: bool,
+    /// An install is running, so a following Error belongs to it and is worth a dialog.
+    update_installing: bool,
     /// Latest resource sample per connected host, shown in the header.
     host_stats: HashMap<Uuid, HostStats>,
     /// Hosts with a stats command in flight, to avoid overlapping samples.
@@ -216,6 +223,9 @@ impl WorkspaceView {
             settings_panel: None,
             command_palette: None,
             sidebar_collapsed: false,
+            update_prompted: false,
+            restart_prompted: false,
+            update_installing: false,
             host_stats: HashMap::new(),
             stats_in_flight: HashSet::new(),
             connecting: HashSet::new(),
@@ -230,6 +240,17 @@ impl WorkspaceView {
         this.watch_host_stats(cx);
         this.watch_host_ping(cx);
         this.sync_sidebar_statuses(cx);
+
+        let update = update_status::entity(cx);
+        cx.subscribe_in(
+            &update,
+            window,
+            |this, _, _: &update_status::UpdateStatusChanged, window, cx| {
+                this.on_update_changed(window, cx);
+            },
+        )
+        .detach();
+        this.on_update_changed(window, cx);
 
         cx.subscribe_in(&this.sidebar, window, |this, _, event, window, cx| {
             match event {
@@ -1223,6 +1244,72 @@ impl WorkspaceView {
         cx.notify();
     }
 
+    /// Update-state side effects that need the window: the startup prompt, the
+    /// restart notice after an install, and install failures.
+    fn on_update_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let state = update_status::entity(cx).read(cx).state().clone();
+        match state {
+            update_status::UpdateUiState::Available(info) => {
+                if self.update_prompted {
+                    return;
+                }
+                self.update_prompted = true;
+                self.prompt_update(info, window, cx);
+            }
+            update_status::UpdateUiState::Installing => self.update_installing = true,
+            update_status::UpdateUiState::RestartRequired => {
+                if self.restart_prompted {
+                    return;
+                }
+                self.restart_prompted = true;
+                window.open_alert_dialog(cx, |alert, _, _| {
+                    alert
+                        .title("Restart required")
+                        .description("Termicrab was updated. Restart the app to use the new version.")
+                        .ok_text("OK")
+                });
+            }
+            update_status::UpdateUiState::Error(message) => {
+                // Startup check failures are already reported in Settings;
+                // only a failed install (which the user asked for) is a dialog.
+                if !self.update_installing {
+                    return;
+                }
+                self.update_installing = false;
+                window.open_alert_dialog(cx, move |alert, _, _| {
+                    alert
+                        .title("Update failed")
+                        .description(message.clone())
+                        .ok_text("OK")
+                });
+            }
+            update_status::UpdateUiState::Checking | update_status::UpdateUiState::UpToDate => {}
+        }
+    }
+
+    fn prompt_update(&mut self, info: UpdateInfo, window: &mut Window, cx: &mut Context<Self>) {
+        let version = info.version.clone();
+        let installable = cfg!(target_os = "linux") && info.linux_asset.is_some();
+        let release_url = info.release_url.clone();
+        window.open_alert_dialog(cx, move |alert, _, _| {
+            let release_url = release_url.clone();
+            alert
+                .title("Update available")
+                .description(format!("Termicrab v{version} is available."))
+                .ok_text(if installable { "Update now" } else { "Download" })
+                .cancel_text("Later")
+                .show_cancel(true)
+                .on_ok(move |_, _, cx| {
+                    if installable {
+                        update_status::install(cx);
+                    } else {
+                        cx.open_url(&release_url);
+                    }
+                    true
+                })
+        });
+    }
+
     fn session_for(&self, host: &Host) -> Option<Arc<SshSession>> {
         self.sessions.get(&host.id).cloned()
     }
@@ -2058,6 +2145,44 @@ mod tests {
         assert!(
             view.read_with(cx, |this, _| this.vault.hosts().iter().all(|h| h.id != host_id)),
             "confirming the dialog must delete the host"
+        );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn available_update_is_prompted_once() {
+        let _guard = tokio::runtime::Handle::current().enter();
+        let mut cx = TestAppContext::single();
+        cx.update(gpui_kit::component::init);
+        let dir = std::env::temp_dir().join(format!("termicrab-update-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let vault = Vault::create_at(dir.join("vault.bin"), "pw").unwrap();
+        let (_view, cx) = open_workspace(&mut cx, vault);
+
+        let info = crate::update::UpdateInfo {
+            tag: "v9.9.9".into(),
+            version: "9.9.9".into(),
+            release_url: "https://example.com/termicrab".into(),
+            linux_asset: None,
+        };
+        cx.update(|_, cx| {
+            update_status::force_state(update_status::UpdateUiState::Available(info.clone()), cx)
+        });
+        cx.run_until_parked();
+        assert!(
+            cx.update(|window, cx| window.has_active_dialog(cx)),
+            "an available update must open a dialog at startup"
+        );
+
+        cx.update(|window, cx| window.close_dialog(cx));
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            update_status::force_state(update_status::UpdateUiState::Available(info), cx)
+        });
+        cx.run_until_parked();
+        assert!(
+            !cx.update(|window, cx| window.has_active_dialog(cx)),
+            "the prompt must not reopen after the user dismissed it"
         );
         std::fs::remove_dir_all(dir).ok();
     }

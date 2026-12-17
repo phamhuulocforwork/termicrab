@@ -85,6 +85,17 @@ pub fn recheck_if_failed(cx: &mut App) {
     });
 }
 
+/// Test hook: force a state and notify, without a real check or download.
+#[cfg(test)]
+pub(crate) fn force_state(state: UpdateUiState, cx: &mut App) {
+    let handle = entity(cx);
+    handle.update(cx, |status, cx| {
+        status.state = state;
+        cx.notify();
+        cx.emit(UpdateStatusChanged);
+    });
+}
+
 pub fn install(cx: &mut App) {
     let handle = entity(cx);
     let info = match handle.read(cx).state().clone() {
