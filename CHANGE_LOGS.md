@@ -20,6 +20,7 @@
 
 ## Bug Fixes
 
+* Windows self-update failed with "SHA256SUMS has no entry" because the checksum file lists names with a `./` prefix
 * Windows setup.exe installs now appear in Settings > Apps with a working uninstall entry
 
 ## Database Changes
