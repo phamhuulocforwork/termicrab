@@ -1,0 +1,97 @@
+# Release Notes / Change Log
+
+## Version: v0.1.3
+
+**Release Date:** 2026-12-17
+
+---
+
+## New Features
+
+* Startup update dialog: when a newer release is found, Termicrab offers "Update now" (Linux) or "Download", with "Later" to dismiss it
+* Settings shows the app version in a rounded badge, and the sidebar footer shows "Termicrab v<version>"
+* CHANGE_LOGS.md keeps the release notes for every version in one place
+
+## Improvements
+
+* CI workflow runs `cargo check`, `cargo clippy` and `cargo test` on every push to main and on pull requests
+* macOS disk image is now a drag-and-drop installer: Termicrab.app sits next to an Applications shortcut
+
+## Bug Fixes
+
+* Windows setup.exe installs now appear in Settings > Apps with a working uninstall entry
+
+## Database Changes
+
+* None
+
+## Known Issues
+
+* Dragging files out of the SFTP view is not supported on Windows yet (the GPUI Windows backend has no external drag source)
+* macOS and Windows builds are not fully verified
+* File viewer is read-only; authentication is password and private key only (no keyboard-interactive/2FA, jump hosts, agent or port forwarding)
+
+---
+
+## Version: v0.1.2
+
+**Release Date:** 2026-12-15
+
+---
+
+## New Features
+
+* GitHub Actions release pipeline for Linux (x86_64, aarch64), macOS (Intel, Apple Silicon) and Windows, with SHA256 checksums
+* Linux `.deb` package, macOS `.dmg`, and Windows portable exe, NSIS setup and MSI installers
+* App icon on Windows
+
+## Improvements
+
+* Release builds hide the Windows console window
+* Self-update replaces the running executable more reliably
+
+## Bug Fixes
+
+* CI: correct macOS runners, missing xkbcommon dev libraries on Linux, and checksums covering only release files
+
+## Database Changes
+
+* None
+
+## Known Issues
+
+* None documented
+
+---
+
+## Version: v0.1.1
+
+**Release Date:** 2026-12-15
+
+---
+
+## New Features
+
+* Encrypted vault (Argon2id + AES-256-GCM)
+* Host management: host cards with tags and colors, active-host highlight, IP masking, action buttons
+* Terminal: PTY session, sidebar toggle (Ctrl+B), macro palette (Ctrl+K)
+* SFTP file explorer: keyword/regex/extension search with 300 ms debounce, download, popup preview, refresh (F5 / Ctrl+R), Ctrl+click to open a file as a tab, expandable folders that survive a refresh, drag files out to other apps
+* File viewer (popup and tab): keyword/regex search, follow mode, download, close tab (Ctrl+W), switch tabs (Ctrl+Tab / Ctrl+Shift+Tab), soft wrap (Alt+Z), tab reordering by drag, path tooltip
+
+## Improvements
+
+* Host key verification against known_hosts, with a clear warning when a key changes (MITM protection)
+* Master password and private key passphrases are zeroized in memory after use
+* Keep-alive ping and automatic reconnect when the connection drops
+
+## Bug Fixes
+
+* None documented
+
+## Database Changes
+
+* None
+
+## Known Issues
+
+* None documented
