@@ -8,7 +8,8 @@
 
 ## New Features
 
-* Startup update dialog: when a newer release is found, Termicrab offers "Update now" (Linux) or "Download", with "Later" to dismiss it
+* Startup update dialog: when a newer release is found, Termicrab offers "Update now" (Linux and Windows) or "Download", with "Later" to dismiss it
+* Windows self-update: "Update now" downloads the NSIS setup, verifies it against the release SHA256SUMS, installs it silently and restarts Termicrab
 * Settings shows the app version in a rounded badge, and the sidebar footer shows "Termicrab v<version>"
 * CHANGE_LOGS.md keeps the release notes for every version in one place
 
@@ -28,6 +29,7 @@
 ## Known Issues
 
 * Dragging files out of the SFTP view is not supported on Windows yet (the GPUI Windows backend has no external drag source)
+* Windows self-update only covers the NSIS setup install; the portable exe and MSI are updated by downloading the release
 * macOS and Windows builds are not fully verified
 * File viewer is read-only; authentication is password and private key only (no keyboard-interactive/2FA, jump hosts, agent or port forwarding)
 

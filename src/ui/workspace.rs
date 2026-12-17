@@ -1289,7 +1289,7 @@ impl WorkspaceView {
 
     fn prompt_update(&mut self, info: UpdateInfo, window: &mut Window, cx: &mut Context<Self>) {
         let version = info.version.clone();
-        let installable = cfg!(target_os = "linux") && info.linux_asset.is_some();
+        let installable = info.install_asset.is_some();
         let release_url = info.release_url.clone();
         window.open_alert_dialog(cx, move |alert, _, _| {
             let release_url = release_url.clone();
@@ -2163,7 +2163,8 @@ mod tests {
             tag: "v9.9.9".into(),
             version: "9.9.9".into(),
             release_url: "https://example.com/termicrab".into(),
-            linux_asset: None,
+            install_asset: None,
+            checksums_url: None,
         };
         cx.update(|_, cx| {
             update_status::force_state(update_status::UpdateUiState::Available(info.clone()), cx)

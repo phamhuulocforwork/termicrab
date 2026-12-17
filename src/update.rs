@@ -2,11 +2,12 @@
 //! when to install, and show the result however they like.
 //!
 //! Flow: [`check`] -> `Some(UpdateInfo)` when a newer stable release exists ->
-//! on Linux, [`install`] with a matching raw binary asset -> [`RestartRequired`].
-//! Other platforms use `release_url` to download packaged assets manually.
+//! [`install`] with a matching asset -> [`RestartRequired`]. Other platforms
+//! use `release_url` to download packaged assets manually.
 //!
 //! Linux release assets must be the raw executable (not an archive), named with
-//! `linux` and the CPU architecture, e.g. `termicrab-linux-x86_64`.
+//! `linux` and the CPU architecture, e.g. `termicrab-linux-x86_64`. Windows
+//! installs the NSIS setup, e.g. `Termicrab-0.1.3-x64-setup.exe`.
 
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -19,7 +20,7 @@ const REPO_ENV: &str = "TERMICRAB_GITHUB_REPO";
 
 /// Raw Linux binary attached to a release (used for in-app install).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LinuxAsset {
+pub struct InstallAsset {
     pub name: String,
     pub download_url: String,
 }
@@ -32,8 +33,10 @@ pub struct UpdateInfo {
     /// Tag without a leading `v`, e.g. `0.2.0`.
     pub version: String,
     pub release_url: String,
-    /// Set when the release ships a Linux binary matching this CPU.
-    pub linux_asset: Option<LinuxAsset>,
+    /// Raw Linux binary or Windows setup for this CPU, used for in-app install.
+    pub install_asset: Option<InstallAsset>,
+    /// `SHA256SUMS` asset of the release, when it has one.
+    pub checksums_url: Option<String>,
 }
 
 /// Returned by [`install`]: the binary on disk is replaced, the running
@@ -45,7 +48,7 @@ pub struct RestartRequired;
 pub enum UpdateError {
     /// No repo from `TERMICRAB_GITHUB_REPO` or Cargo metadata.
     RepoUnknown,
-    /// Not running on Linux, or no Linux asset to install.
+    /// Platform without in-app install, or no matching asset.
     Unsupported,
     Network(String),
     /// GitHub answered with something unexpected.
@@ -63,7 +66,7 @@ impl fmt::Display for UpdateError {
                 f,
                 "cannot determine the GitHub repository (set {REPO_ENV}=owner/repo)"
             ),
-            Self::Unsupported => write!(f, "self-update is only supported on Linux"),
+            Self::Unsupported => write!(f, "self-update is not supported on this platform"),
             Self::Network(e) => write!(f, "network error: {e}"),
             Self::BadResponse(e) => write!(f, "unexpected response from GitHub: {e}"),
             Self::NoAsset(tag) => write!(f, "release {tag} has no Linux binary for this CPU"),
@@ -147,7 +150,7 @@ fn arch_aliases() -> &'static [&'static str] {
     }
 }
 
-fn pick_linux_asset(assets: &[Asset]) -> Option<LinuxAsset> {
+fn pick_linux_asset(assets: &[Asset]) -> Option<InstallAsset> {
     const SKIP: &[&str] = &[
         ".sha256", ".sha512", ".md5", ".sig", ".asc", ".txt", ".json", ".sbom", ".deb", ".rpm",
         ".appimage", ".tar.gz", ".tgz", ".tar.xz", ".tar.zst", ".zip", ".gz", ".xz", ".zst",
@@ -159,7 +162,7 @@ fn pick_linux_asset(assets: &[Asset]) -> Option<LinuxAsset> {
             && arch.iter().any(|x| n.contains(x))
             && !SKIP.iter().any(|ext| n.ends_with(ext))
         {
-            Some(LinuxAsset {
+            Some(InstallAsset {
                 name: a.name.clone(),
                 download_url: a.browser_download_url.clone(),
             })
@@ -167,6 +170,38 @@ fn pick_linux_asset(assets: &[Asset]) -> Option<LinuxAsset> {
             None
         }
     })
+}
+
+fn pick_windows_setup_asset(assets: &[Asset]) -> Option<InstallAsset> {
+    let is_setup = |a: &&Asset| a.name.to_lowercase().ends_with("-setup.exe");
+    let arch = arch_aliases();
+    let asset = assets
+        .iter()
+        .find(|a| is_setup(a) && arch.iter().any(|x| a.name.to_lowercase().contains(x)))
+        .or_else(|| assets.iter().find(is_setup))?;
+    Some(InstallAsset {
+        name: asset.name.clone(),
+        download_url: asset.browser_download_url.clone(),
+    })
+}
+
+/// Hex SHA256 of a release asset from a `SHA256SUMS` file body.
+fn checksum_for<'a>(sums: &'a str, name: &str) -> Option<&'a str> {
+    sums.lines().find_map(|line| {
+        let mut parts = line.split_whitespace();
+        let hash = parts.next()?;
+        let file = parts.next()?.trim_start_matches('*');
+        (file == name).then_some(hash)
+    })
+}
+
+/// Lowercase hex SHA256 of `data`.
+fn sha256_hex(data: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(data)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }
 
 fn client() -> Result<reqwest::Client, UpdateError> {
@@ -202,28 +237,48 @@ pub async fn check() -> Result<Option<UpdateInfo>, UpdateError> {
     if release.draft || release.prerelease || !is_newer(&release.tag_name, CURRENT_VERSION) {
         return Ok(None);
     }
-    let linux_asset = pick_linux_asset(&release.assets);
-    if cfg!(target_os = "linux") && linux_asset.is_none() {
+    let install_asset = if cfg!(target_os = "linux") {
+        pick_linux_asset(&release.assets)
+    } else if cfg!(target_os = "windows") {
+        pick_windows_setup_asset(&release.assets)
+    } else {
+        None
+    };
+    if cfg!(target_os = "linux") && install_asset.is_none() {
         return Err(UpdateError::NoAsset(release.tag_name.clone()));
     }
+    let checksums_url = release
+        .assets
+        .iter()
+        .find(|a| a.name.eq_ignore_ascii_case("SHA256SUMS"))
+        .map(|a| a.browser_download_url.clone());
     Ok(Some(UpdateInfo {
         version: release.tag_name.trim_start_matches(['v', 'V']).to_string(),
         release_url: release.html_url.clone(),
         tag: release.tag_name,
-        linux_asset,
+        install_asset,
+        checksums_url,
     }))
 }
 
-/// Download the Linux asset and replace the running executable. On any failure
-/// the original executable is left (or put back) in place.
+/// Download the matching asset and install it. On any failure the current
+/// installation is left (or put back) in place.
 pub async fn install(info: &UpdateInfo) -> Result<RestartRequired, UpdateError> {
-    if !cfg!(target_os = "linux") {
-        return Err(UpdateError::Unsupported);
-    }
     let asset = info
-        .linux_asset
+        .install_asset
         .as_ref()
         .ok_or(UpdateError::Unsupported)?;
+    if cfg!(target_os = "linux") {
+        install_linux(asset).await
+    } else if cfg!(target_os = "windows") {
+        install_windows(asset, info.checksums_url.as_deref()).await
+    } else {
+        Err(UpdateError::Unsupported)
+    }
+}
+
+/// Replace the running executable with the raw Linux binary.
+async fn install_linux(asset: &InstallAsset) -> Result<RestartRequired, UpdateError> {
     let exe = std::env::current_exe().map_err(|e| UpdateError::Install(e.to_string()))?;
     let resp = client()?
         .get(&asset.download_url)
@@ -244,6 +299,65 @@ pub async fn install(info: &UpdateInfo) -> Result<RestartRequired, UpdateError> 
         ));
     }
     replace_exe(&exe, &bytes).map_err(|e| UpdateError::Install(e.to_string()))?;
+    Ok(RestartRequired)
+}
+
+/// Download the NSIS setup and run it silently. The installer closes the
+/// running app, replaces it and starts the new version.
+async fn install_windows(
+    asset: &InstallAsset,
+    checksums_url: Option<&str>,
+) -> Result<RestartRequired, UpdateError> {
+    let client = client()?;
+    let resp = client
+        .get(&asset.download_url)
+        .send()
+        .await
+        .map_err(|e| UpdateError::Network(e.to_string()))?;
+    if !resp.status().is_success() {
+        return Err(UpdateError::Network(format!("HTTP {}", resp.status())));
+    }
+    let bytes = resp
+        .bytes()
+        .await
+        .map_err(|e| UpdateError::Network(e.to_string()))?;
+    if let Some(url) = checksums_url {
+        let sums = client
+            .get(url)
+            .send()
+            .await
+            .map_err(|e| UpdateError::Network(e.to_string()))?;
+        if !sums.status().is_success() {
+            return Err(UpdateError::Network(format!(
+                "HTTP {} for SHA256SUMS",
+                sums.status()
+            )));
+        }
+        let sums = sums
+            .text()
+            .await
+            .map_err(|e| UpdateError::Network(e.to_string()))?;
+        let expected = checksum_for(&sums, &asset.name).ok_or_else(|| {
+            UpdateError::BadResponse(format!("SHA256SUMS has no entry for {}", asset.name))
+        })?;
+        if !sha256_hex(&bytes).eq_ignore_ascii_case(expected) {
+            return Err(UpdateError::BadResponse(
+                "downloaded installer does not match SHA256SUMS".into(),
+            ));
+        }
+    }
+    // PE magic: refuse to run an HTML error page.
+    if !bytes.starts_with(b"MZ") {
+        return Err(UpdateError::BadResponse(
+            "downloaded asset is not a Windows executable".into(),
+        ));
+    }
+    let path = std::env::temp_dir().join(&asset.name);
+    std::fs::write(&path, &bytes).map_err(|e| UpdateError::Install(e.to_string()))?;
+    std::process::Command::new(&path)
+        .arg("/S")
+        .spawn()
+        .map_err(|e| UpdateError::Install(e.to_string()))?;
     Ok(RestartRequired)
 }
 
@@ -345,6 +459,39 @@ mod tests {
         ];
         let picked = pick_linux_asset(&assets).expect("linux asset");
         assert_eq!(picked.name, format!("termicrab-linux-{arch}"));
+    }
+
+    #[test]
+    fn picks_windows_setup_installer() {
+        let a = |n: &str| Asset {
+            name: n.into(),
+            browser_download_url: String::new(),
+        };
+        let arch = arch_aliases().first().copied().unwrap_or("x64");
+        let setup = format!("Termicrab-0.1.3-{arch}-setup.exe");
+        let assets = vec![
+            a("termicrab-windows-x86_64-portable.exe"),
+            a("Termicrab-0.1.3-x64.msi"),
+            a(&setup),
+        ];
+        let picked = pick_windows_setup_asset(&assets).expect("windows setup");
+        assert_eq!(picked.name, setup);
+        assert_eq!(pick_windows_setup_asset(&assets[..2]), None);
+    }
+
+    #[test]
+    fn reads_checksum_for_asset() {
+        let sums = "aa11  termicrab-linux-x86_64\nbb22 *Termicrab-0.1.3-x64-setup.exe\n";
+        assert_eq!(checksum_for(sums, "Termicrab-0.1.3-x64-setup.exe"), Some("bb22"));
+        assert_eq!(checksum_for(sums, "missing.exe"), None);
+    }
+
+    #[test]
+    fn hashes_sha256() {
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
     }
 
     #[cfg(unix)]

@@ -8,6 +8,7 @@
 !endif
 
 Unicode true
+!include "LogicLib.nsh"
 Name "Termicrab"
 Icon "termicrab.ico"
 OutFile "..\dist\Termicrab-${VERSION}-x64-setup.exe"
@@ -26,6 +27,13 @@ UninstPage uninstConfirm
 UninstPage instfiles
 
 Section "Install"
+  ; In-app self-update runs this installer silently while Termicrab is still
+  ; running: close it first so termicrab.exe is not locked, then start the new
+  ; version once the files are in place.
+  ${If} ${Silent}
+    nsExec::Exec 'taskkill /IM termicrab.exe /F'
+    Sleep 500
+  ${EndIf}
   SetOutPath "$INSTDIR"
   File "..\target\x86_64-pc-windows-msvc\release\termicrab.exe"
   WriteUninstaller "$INSTDIR\uninstall.exe"
@@ -40,6 +48,9 @@ Section "Install"
   WriteRegStr HKCU "${UNINST_KEY}" "UninstallString" '"$INSTDIR\uninstall.exe"'
   WriteRegDWORD HKCU "${UNINST_KEY}" "NoModify" 1
   WriteRegDWORD HKCU "${UNINST_KEY}" "NoRepair" 1
+  ${If} ${Silent}
+    Exec '"$INSTDIR\termicrab.exe"'
+  ${EndIf}
 SectionEnd
 
 Section "Uninstall"

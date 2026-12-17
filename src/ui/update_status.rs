@@ -37,9 +37,6 @@ impl UpdateStatus {
         self.state = match result {
             Ok(Some(info)) => UpdateUiState::Available(info),
             Ok(None) => UpdateUiState::UpToDate,
-            Err(UpdateError::Unsupported) => {
-                UpdateUiState::Error("Self-update is only supported on Linux".into())
-            }
             Err(err) => UpdateUiState::Error(err.to_string()),
         };
         cx.notify();

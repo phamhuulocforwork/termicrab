@@ -1323,7 +1323,7 @@ impl Render for SettingsView {
                     .child(format!("v{version}")),
             );
         match &update_state {
-            UpdateUiState::Available(info) if cfg!(target_os = "linux") => {
+            UpdateUiState::Available(info) if info.install_asset.is_some() => {
                 let label = format!("Update to v{}", info.version);
                 update_controls = update_controls.child(
                     Button::new("settings-update")
