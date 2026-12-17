@@ -1308,11 +1308,19 @@ impl Render for SettingsView {
         let mut update_controls = h_flex()
             .gap(px(8.))
             .items_center()
+            .child(div().text_sm().text_color(muted).child("Termicrab"))
             .child(
                 div()
-                    .text_sm()
-                    .text_color(muted)
-                    .child(format!("Termicrab {version}")),
+                    .id("settings-version-badge")
+                    .px(px(8.))
+                    .py(px(1.))
+                    .rounded_full()
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .bg(cx.theme().secondary)
+                    .text_xs()
+                    .text_color(cx.theme().foreground)
+                    .child(format!("v{version}")),
             );
         match &update_state {
             UpdateUiState::Available(info) if cfg!(target_os = "linux") => {

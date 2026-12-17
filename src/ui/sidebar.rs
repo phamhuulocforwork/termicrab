@@ -495,6 +495,12 @@ impl Render for SidebarView {
                     .overflow_y_scroll()
                     .child(list),
             )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(muted)
+                    .child(concat!("Termicrab v", env!("CARGO_PKG_VERSION"))),
+            )
     }
 }
 
