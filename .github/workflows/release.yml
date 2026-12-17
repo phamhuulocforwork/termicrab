@@ -206,8 +206,15 @@ jobs:
           </plist>
           EOF
           codesign --force --deep --sign - "$APP"
-          hdiutil create -volname "Termicrab" -srcfolder "$APP" -ov -format UDZO "dist/${{ matrix.asset_name }}.dmg"
-          rm -rf "$APP" "$ICONSET"
+          # Finder-style installer: Termicrab.app next to an Applications
+          # shortcut, so the user drags the app into /Applications.
+          STAGE="dist/dmg-stage"
+          rm -rf "$STAGE"
+          mkdir -p "$STAGE"
+          cp -R "$APP" "$STAGE/Termicrab.app"
+          ln -s /Applications "$STAGE/Applications"
+          hdiutil create -volname "Termicrab" -srcfolder "$STAGE" -ov -format UDZO "dist/${{ matrix.asset_name }}.dmg"
+          rm -rf "$STAGE" "$APP" "$ICONSET"
 
       - name: Package Windows asset
         if: runner.os == 'Windows'

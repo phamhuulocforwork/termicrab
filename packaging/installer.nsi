@@ -16,6 +16,10 @@ InstallDirRegKey HKCU "Software\Termicrab" "InstallDir"
 RequestExecutionLevel user
 SetCompressor /SOLID lzma
 
+; Settings > Apps reads this key, so the install shows up there with a
+; working uninstall entry.
+!define UNINST_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\Termicrab"
+
 Page directory
 Page instfiles
 UninstPage uninstConfirm
@@ -28,6 +32,14 @@ Section "Install"
   CreateShortCut "$SMPROGRAMS\Termicrab.lnk" "$INSTDIR\termicrab.exe"
   CreateShortCut "$DESKTOP\Termicrab.lnk" "$INSTDIR\termicrab.exe"
   WriteRegStr HKCU "Software\Termicrab" "InstallDir" "$INSTDIR"
+  WriteRegStr HKCU "${UNINST_KEY}" "DisplayName" "Termicrab"
+  WriteRegStr HKCU "${UNINST_KEY}" "DisplayVersion" "${VERSION}"
+  WriteRegStr HKCU "${UNINST_KEY}" "Publisher" "Pham Huu Loc"
+  WriteRegStr HKCU "${UNINST_KEY}" "DisplayIcon" "$INSTDIR\termicrab.exe"
+  WriteRegStr HKCU "${UNINST_KEY}" "InstallLocation" "$INSTDIR"
+  WriteRegStr HKCU "${UNINST_KEY}" "UninstallString" '"$INSTDIR\uninstall.exe"'
+  WriteRegDWORD HKCU "${UNINST_KEY}" "NoModify" 1
+  WriteRegDWORD HKCU "${UNINST_KEY}" "NoRepair" 1
 SectionEnd
 
 Section "Uninstall"
@@ -37,4 +49,5 @@ Section "Uninstall"
   Delete "$DESKTOP\Termicrab.lnk"
   RMDir "$INSTDIR"
   DeleteRegKey HKCU "Software\Termicrab"
+  DeleteRegKey HKCU "${UNINST_KEY}"
 SectionEnd
