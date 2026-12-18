@@ -8,7 +8,9 @@
 
 ## New Features
 
-* None
+* Settings can also open as a tab: a button in the popup header moves it into a tab, and only one settings tab exists at a time (the sidebar focuses it instead of opening a second one)
+* Macro steps: hovering the gap between steps shows an inline insert button (Command step / Password step) that inserts the new step at that position
+* Host list: hosts reorder by dragging into the gap between host cards, and the inline insert button in a gap opens the Add host dialog and inserts the new host at that position
 
 ## Improvements
 
