@@ -13,8 +13,8 @@ use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::{ActiveTheme, Disableable, Icon, IconName, IndexPath, h_flex, v_flex};
 use gpui_kit::gpui::prelude::*;
 use gpui_kit::gpui::{
-    App, Context, Entity, EventEmitter, FocusHandle, KeyDownEvent, Keystroke, Render,
-    ScrollHandle, StatefulInteractiveElement, Window, div, px, relative,
+    AnyElement, App, Context, Entity, EventEmitter, FocusHandle, FontWeight, KeyDownEvent,
+    Keystroke, Render, ScrollHandle, StatefulInteractiveElement, Window, div, px, relative,
 };
 use uuid::Uuid;
 
@@ -553,6 +553,50 @@ impl SettingsView {
         draft.steps.insert(to, step);
         self.schedule_save(cx);
         cx.notify();
+    }
+
+    /// Gap between macro steps: the drop zone for reordering, highlighted while
+    /// a step is dragged over it. `boundary` is the insertion index (0 = before
+    /// the first step, `steps.len()` = after the last one).
+    fn macro_step_gap(macro_index: usize, boundary: usize, cx: &Context<Self>) -> AnyElement {
+        let primary = cx.theme().primary;
+        h_flex()
+            .id(("macro-step-gap", macro_index * 1000 + boundary))
+            .h(px(24.))
+            .w_full()
+            .items_center()
+            .gap(px(8.))
+            .opacity(0.0)
+            .child(div().flex_1().h(px(2.)).bg(primary))
+            .child(
+                Icon::default()
+                    .data(include_bytes!(
+                        "../../assets/icons/arrows-from-axis-dashed-horizontal.svg"
+                    ))
+                    .size(px(14.))
+                    .text_color(primary),
+            )
+            .child(div().flex_1().h(px(2.)).bg(primary))
+            .drag_over::<MacroStepDrag>(move |style, drag, _, _| {
+                if drag.macro_index == macro_index {
+                    style.opacity(1.0)
+                } else {
+                    style
+                }
+            })
+            .on_drop(
+                cx.listener(move |this, drag: &MacroStepDrag, _, cx| {
+                    if drag.macro_index == macro_index {
+                        let target = if drag.from < boundary {
+                            boundary - 1
+                        } else {
+                            boundary
+                        };
+                        this.move_step(macro_index, drag.from, target, cx);
+                    }
+                }),
+            )
+            .into_any_element()
     }
 
     fn add_step(
@@ -1375,15 +1419,15 @@ impl Render for SettingsView {
 
         let step_field = |label: &'static str, input: &Entity<InputState>| {
             v_flex()
-                .gap(px(4.))
+                .gap(px(6.))
                 .child(div().text_xs().text_color(foreground).child(label))
-                .child(Input::new(input))
+                .child(Input::new(input).bordered(false))
         };
         let step_secret_field = |label: &'static str, input: &Entity<InputState>| {
             v_flex()
-                .gap(px(4.))
+                .gap(px(6.))
                 .child(div().text_xs().text_color(foreground).child(label))
-                .child(Input::new(input).mask_toggle())
+                .child(Input::new(input).mask_toggle().bordered(false))
                 .child(
                     div()
                         .text_xs()
@@ -1530,45 +1574,70 @@ impl Render for SettingsView {
                             .child(step_secret_field("Secret", &step.secret))
                             .into_any_element(),
                     };
-                    let row = v_flex()
+                    let row = h_flex()
                         .id(("macro-step", mi * 1000 + si))
-                        .gap(px(6.))
-                        .py(px(8.))
+                        .items_start()
+                        .gap(px(10.))
                         .child(
                             h_flex()
+                                .id(("macro-step-grip", mi * 1000 + si))
+                                .w(px(30.))
+                                .h(px(30.))
+                                .flex_shrink_0()
                                 .items_center()
+                                .justify_center()
+                                .cursor_grab()
+                                .text_color(muted)
+                                .child(Icon::new(AssetIconName::GripVertical).size(px(16.))),
+                        )
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
                                 .gap(px(8.))
+                                .p(px(16.))
+                                .rounded(px(8.))
+                                .border_1()
+                                .border_color(border)
                                 .child(
                                     h_flex()
-                                        .id(("macro-step-grip", mi * 1000 + si))
-                                        .flex_shrink_0()
                                         .items_center()
-                                        .gap(px(2.))
-                                        .px(px(6.))
-                                        .py(px(2.))
-                                        .rounded_full()
-                                        .bg(primary.opacity(0.12))
-                                        .cursor_grab()
-                                        .text_color(foreground)
+                                        .gap(px(8.))
                                         .child(
-                                            Icon::new(AssetIconName::GripVertical).size(px(14.)),
+                                            h_flex()
+                                                .w(px(24.))
+                                                .h(px(24.))
+                                                .flex_shrink_0()
+                                                .items_center()
+                                                .justify_center()
+                                                .rounded_full()
+                                                .bg(cx.theme().accent)
+                                                .text_xs()
+                                                .font_weight(FontWeight::EXTRA_BOLD)
+                                                .text_color(foreground)
+                                                .child(format!("{}", si + 1)),
                                         )
-                                        .child(div().text_xs().child(format!("{}", si + 1))),
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(foreground)
+                                                .child(kind_label),
+                                        )
+                                        .child(div().flex_1())
+                                        .child(
+                                            Button::new(("rm-step", mi * 1000 + si))
+                                                .icon(AssetIconName::Trash)
+                                                .tooltip("Remove step")
+                                                .danger()
+                                                .cursor_pointer()
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.remove_step(mi, si, cx);
+                                                })),
+                                        ),
                                 )
-                                .child(div().text_xs().text_color(foreground).child(kind_label))
-                                .child(div().flex_1())
-                                .child(
-                                    Button::new(("rm-step", mi * 1000 + si))
-                                        .icon(AssetIconName::Trash)
-                                        .tooltip("Remove step")
-                                        .danger()
-                                        .cursor_pointer()
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.remove_step(mi, si, cx);
-                                        })),
-                                ),
+                                .child(v_flex().gap(px(6.)).child(fields)),
                         )
-                        .child(v_flex().gap(px(6.)).pl(px(40.)).child(fields))
                         .on_drag(
                             MacroStepDrag {
                                 macro_index: mi,
@@ -1576,26 +1645,13 @@ impl Render for SettingsView {
                             },
                             |_, _, _, cx| cx.new(|_| MacroStepDragGhost),
                         )
-                        .drag_over::<MacroStepDrag>(move |style, drag, _, _| {
-                            if drag.macro_index == mi {
-                                style.bg(primary.opacity(0.08))
-                            } else {
-                                style
-                            }
-                        })
-                        .on_drop(cx.listener(
-                            move |this, drag: &MacroStepDrag, _, cx| {
-                                if drag.macro_index == mi {
-                                    this.move_step(mi, drag.from, si, cx);
-                                }
-                            },
-                        ))
                         .into_any_element();
                     let mut items = Vec::new();
-                    if si > 0 {
-                        items.push(Separator::horizontal().into_any_element());
-                    }
+                    items.push(Self::macro_step_gap(mi, si, cx));
                     items.push(row);
+                    if si + 1 == step_count {
+                        items.push(Self::macro_step_gap(mi, si + 1, cx));
+                    }
                     items
                 });
 
