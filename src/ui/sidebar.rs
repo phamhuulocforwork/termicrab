@@ -6,7 +6,7 @@ use std::time::Duration;
 use gpui_kit::assets::IconName as AssetIconName;
 use gpui_kit::gpui::prelude::*;
 use gpui_kit::gpui::{
-    Animation, AnimationExt, Context, Entity, EventEmitter, FocusHandle, Render,
+    Animation, AnimationExt, AnyElement, Context, Entity, EventEmitter, FocusHandle, Hsla, Render,
     StatefulInteractiveElement, Window, div, px,
 };
 use gpui_kit::component::button::{Button, ButtonVariants};
@@ -18,6 +18,8 @@ use crate::host::{Host, HostTag};
 
 pub enum SidebarEvent {
     Add,
+    /// Open the add-host dialog for a specific list position (gap index).
+    InsertHost(usize),
     Settings,
     Edit(Host),
     Delete(Host),
@@ -100,23 +102,79 @@ impl SidebarView {
         cx.emit(event);
     }
 
-    fn reorder_hosts(&self, from_id: Uuid, to_id: Uuid, cx: &mut Context<Self>) {
-        if from_id == to_id {
-            return;
+    fn reorder_host_to(&self, from_id: Uuid, boundary: usize, cx: &mut Context<Self>) {
+        let order: Vec<Uuid> = self.hosts.iter().map(|h| h.id).collect();
+        if let Some(order) = reorder_order(&order, from_id, boundary) {
+            self.emit_host(SidebarEvent::Reorder(order), cx);
         }
-        let mut order: Vec<Uuid> = self.hosts.iter().map(|h| h.id).collect();
-        let Some(from) = order.iter().position(|id| *id == from_id) else {
-            return;
+    }
+
+    /// Gap between two host cards: hover shows an inline insert button, a card
+    /// drag shows the drop zone.
+    fn host_gap(boundary: usize, filter_active: bool, cx: &mut Context<Self>) -> AnyElement {
+        let muted = cx.theme().muted_foreground;
+        let primary = cx.theme().primary;
+        let line = |color: Hsla| {
+            div()
+                .flex_1()
+                .border_t_2()
+                .border_dashed()
+                .border_color(color)
         };
-        let Some(mut to) = order.iter().position(|id| *id == to_id) else {
-            return;
-        };
-        let id = order.remove(from);
-        if from < to {
-            to -= 1;
+
+        let gap = div()
+            .id(("host-gap", boundary))
+            .relative()
+            .h(px(16.))
+            .w_full();
+        if filter_active {
+            return gap.into_any_element();
         }
-        order.insert(to, id);
-        self.emit_host(SidebarEvent::Reorder(order), cx);
+
+        gap.child(
+            h_flex()
+                .absolute()
+                .inset_0()
+                .items_center()
+                .opacity(0.)
+                .hover(|style| style.opacity(1.))
+                .child(line(muted))
+                .child(
+                    div()
+                        .id(("host-gap-insert", boundary))
+                        .flex_shrink_0()
+                        .cursor_pointer()
+                        .text_color(muted)
+                        .child(Icon::new(AssetIconName::CirclePlus).size(px(14.)))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.emit_host(SidebarEvent::InsertHost(boundary), cx);
+                        })),
+                )
+                .child(line(muted)),
+        )
+        .child(
+            h_flex()
+                .absolute()
+                .inset_0()
+                .items_center()
+                .opacity(0.)
+                .drag_over::<HostCardDrag>(|style, _, _, _| style.opacity(1.))
+                .child(line(primary))
+                .child(
+                    div().flex_shrink_0().text_color(primary).child(
+                        Icon::default()
+                            .data(include_bytes!(
+                                "../../assets/icons/arrows-from-axis-dashed-horizontal.svg"
+                            ))
+                            .size(px(14.)),
+                    ),
+                )
+                .child(line(primary)),
+        )
+        .on_drop(cx.listener(move |this, drag: &HostCardDrag, _, cx| {
+            this.reorder_host_to(drag.host_id, boundary, cx);
+        }))
+        .into_any_element()
     }
 }
 
@@ -152,6 +210,21 @@ fn tag_badge(tag: &HostTag) -> impl IntoElement {
         .child(tag.name.clone())
 }
 
+/// New host order after dropping `from_id` on the gap at `boundary`
+/// (gap indices run from 0 before the first card to len after the last).
+fn reorder_order(order: &[Uuid], from_id: Uuid, boundary: usize) -> Option<Vec<Uuid>> {
+    let from = order.iter().position(|id| *id == from_id)?;
+    let boundary = boundary.min(order.len());
+    let to = if from < boundary { boundary - 1 } else { boundary };
+    if to == from {
+        return None;
+    }
+    let mut order = order.to_vec();
+    let id = order.remove(from);
+    order.insert(to, id);
+    Some(order)
+}
+
 impl Render for SidebarView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let query = self.query.read(cx).value().to_lowercase();
@@ -177,7 +250,7 @@ impl Render for SidebarView {
         let danger = cx.theme().danger;
         let primary = cx.theme().primary;
 
-        let items = hosts
+        let cards = hosts
             .into_iter()
             .enumerate()
             .map(|(i, host)| {
@@ -186,7 +259,6 @@ impl Render for SidebarView {
                 let is_ipv4 = host.address.parse::<std::net::Ipv4Addr>().is_ok();
                 let is_active = self.active_host_id == Some(host_id);
                 let first_tag = host.tags.first();
-                let drop_target = host_id;
                 let status = self
                     .host_statuses
                     .get(&host_id)
@@ -390,16 +462,6 @@ impl Render for SidebarView {
                     } else {
                         surface
                     })
-                    .when(!filter_active, |card| {
-                        card.drag_over::<HostCardDrag>(|style, _, _, cx| {
-                            style.bg(cx.theme().drop_target)
-                        })
-                        .on_drop(cx.listener(move |this, drag: &HostCardDrag, _, cx| {
-                            if drag.host_id != drop_target {
-                                this.reorder_hosts(drag.host_id, drop_target, cx);
-                            }
-                        }))
-                    })
                     .child(
                         h_flex()
                             .gap(px(8.))
@@ -430,7 +492,17 @@ impl Render for SidebarView {
             })
             .collect::<Vec<_>>();
 
-        let list = if items.is_empty() {
+        let host_count = cards.len();
+        let mut items: Vec<AnyElement> = Vec::with_capacity(host_count * 2 + 1);
+        for (boundary, card) in cards.into_iter().enumerate() {
+            items.push(Self::host_gap(boundary, filter_active, cx));
+            items.push(card);
+        }
+        if host_count > 0 {
+            items.push(Self::host_gap(host_count, filter_active, cx));
+        }
+
+        let list = if host_count == 0 {
             let message = if has_hosts {
                 "No hosts match your search."
             } else {
@@ -442,7 +514,7 @@ impl Render for SidebarView {
                 .text_color(muted)
                 .child(message)
         } else {
-            v_flex().gap(px(8.)).children(items)
+            v_flex().children(items)
         };
 
         v_flex()
@@ -514,4 +586,22 @@ mod tests {
         assert_eq!(mask_ipv4_address("example.com"), "example.com");
     }
 
+    #[test]
+    fn gap_drop_maps_boundary_to_host_order() {
+        let a = Uuid::new_v4();
+        let b = Uuid::new_v4();
+        let c = Uuid::new_v4();
+        let order = [a, b, c];
+
+        // Dropping onto your own edges is a no-op.
+        assert_eq!(reorder_order(&order, a, 0), None);
+        assert_eq!(reorder_order(&order, b, 1), None);
+
+        // Dropping below the dragged card lands in the earlier gap.
+        assert_eq!(reorder_order(&order, a, 2), Some(vec![b, a, c]));
+        assert_eq!(reorder_order(&order, a, 3), Some(vec![b, c, a]));
+        // Dropping above it lands in the later gap.
+        assert_eq!(reorder_order(&order, c, 0), Some(vec![c, a, b]));
+        assert_eq!(reorder_order(&order, b, 0), Some(vec![b, a, c]));
+    }
 }

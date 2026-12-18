@@ -128,6 +128,9 @@ pub struct WorkspaceView {
     /// Set when a tab becomes active outside a `Window` task; flushed in `render`.
     pending_content_focus: bool,
     settings_panel: Option<Entity<SettingsView>>,
+    /// Where the add-host dialog should insert the new host, if it was opened
+    /// from a gap in the sidebar host list.
+    pending_host_insert: Option<usize>,
     command_palette: Option<Entity<CommandPalette>>,
     sidebar_collapsed: bool,
     /// Startup update prompt: shown once per session when a newer release is found.
@@ -223,6 +226,7 @@ impl WorkspaceView {
             shell_focus,
             pending_content_focus: false,
             settings_panel: None,
+            pending_host_insert: None,
             command_palette: None,
             sidebar_collapsed: false,
             update_prompted: false,
@@ -256,7 +260,14 @@ impl WorkspaceView {
 
         cx.subscribe_in(&this.sidebar, window, |this, _, event, window, cx| {
             match event {
-                SidebarEvent::Add => this.open_add_dialog(window, cx),
+                SidebarEvent::Add => {
+                    this.pending_host_insert = None;
+                    this.open_add_dialog(window, cx)
+                }
+                SidebarEvent::InsertHost(position) => {
+                    this.pending_host_insert = Some(*position);
+                    this.open_add_dialog(window, cx)
+                }
                 SidebarEvent::Settings => this.open_settings(window, cx),
                 SidebarEvent::Edit(host) => {
                     if this.dismiss_settings_panel(cx) {
@@ -1266,6 +1277,19 @@ impl WorkspaceView {
         self.watch_dialog(dialog, "Add host", window, cx);
     }
 
+    /// Move a host to `position` in the vault order (used after adding one from
+    /// a sidebar gap).
+    fn move_host_to(&mut self, host_id: Uuid, position: usize) -> anyhow::Result<()> {
+        let mut order: Vec<Uuid> = self.vault.hosts().iter().map(|h| h.id).collect();
+        let Some(from) = order.iter().position(|id| *id == host_id) else {
+            return Ok(());
+        };
+        let id = order.remove(from);
+        let to = position.min(order.len());
+        order.insert(to, id);
+        self.vault.reorder_hosts(&order)
+    }
+
     fn open_edit_dialog(&mut self, host: Host, window: &mut Window, cx: &mut Context<Self>) {
         let dialog = cx.new(|cx| HostDialog::new(HostDialogMode::Edit(host.id), window, cx));
         dialog.update(cx, |dialog, cx| dialog.with_host(&host, window, cx));
@@ -1282,11 +1306,17 @@ impl WorkspaceView {
         let dialog_handle = dialog.clone();
         cx.subscribe_in(&dialog, window, move |this, _, event, window, cx| match event {
             HostDialogEvent::Save(host) => {
-                let result = if this.vault.hosts().iter().any(|h| h.id == host.id) {
+                let existed = this.vault.hosts().iter().any(|h| h.id == host.id);
+                let mut result = if existed {
                     this.vault.update_host(host.clone())
                 } else {
                     this.vault.add_host(host.clone())
                 };
+                if result.is_ok() && !existed {
+                    if let Some(position) = this.pending_host_insert.take() {
+                        result = this.move_host_to(host.id, position);
+                    }
+                }
                 if let Err(err) = result {
                     let message = err.to_string();
                     dialog_handle.update(cx, |dialog, cx| dialog.show_error(message, cx));
@@ -1297,6 +1327,7 @@ impl WorkspaceView {
                 }
             }
             HostDialogEvent::Cancel => {
+                this.pending_host_insert = None;
                 window.close_dialog(cx);
                 cx.notify();
             }
