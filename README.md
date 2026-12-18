@@ -1,5 +1,3 @@
-# Termicrab
-
 <p align="center">
   <img src="assets/brand/horizontal_light.svg" width="320" alt="Termicrab logo" />
 </p>
