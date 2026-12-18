@@ -95,6 +95,8 @@ enum TabRequest {
     /// A preview tab; it keeps `requests` aligned with `tabs` but is not
     /// reopened after a reconnect (it is just a file view).
     File,
+    /// The settings tab; kept aligned, not reopened after a reconnect.
+    Settings,
 }
 
 pub struct WorkspaceView {
@@ -298,17 +300,8 @@ impl WorkspaceView {
                 this.focus_active_tab_content(window, cx);
             }
             TabsEvent::Close(index) => {
-                if *index < this.tabs.len() {
-                    this.close_tab_pty(*index, cx);
-                    this.tabs.remove(*index);
-                    this.requests.remove(*index);
-                    this.active = if this.tabs.is_empty() {
-                        None
-                    } else {
-                        Some((*index).min(this.tabs.len() - 1))
-                    };
-                    this.sync_tabs(cx);
-                    this.focus_active_tab_content(window, cx);
+                if *index < this.tabs.len() && this.close_tab(*index, cx) {
+                    this.remove_tab(*index, window, cx);
                 }
             }
             TabsEvent::Move { from, to } => {
@@ -340,18 +333,22 @@ impl WorkspaceView {
         let Some(index) = self.active else {
             return;
         };
-        if index < self.tabs.len() {
-            self.close_tab_pty(index, cx);
-            self.tabs.remove(index);
-            self.requests.remove(index);
-            self.active = if self.tabs.is_empty() {
-                None
-            } else {
-                Some(index.min(self.tabs.len() - 1))
-            };
-            self.sync_tabs(cx);
-            self.focus_active_tab_content(window, cx);
+        if index < self.tabs.len() && self.close_tab(index, cx) {
+            self.remove_tab(index, window, cx);
         }
+    }
+
+    /// Remove a tab after its view closed cleanly, keeping selection sane.
+    fn remove_tab(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.tabs.remove(index);
+        self.requests.remove(index);
+        self.active = if self.tabs.is_empty() {
+            None
+        } else {
+            Some(index.min(self.tabs.len() - 1))
+        };
+        self.sync_tabs(cx);
+        self.focus_active_tab_content(window, cx);
     }
 
     fn select_relative_tab(&mut self, delta: isize, window: &mut Window, cx: &mut Context<Self>) {
@@ -406,6 +403,22 @@ impl WorkspaceView {
             return;
         };
         view.update(cx, |view, cx| view.close_pty(cx));
+    }
+
+    /// Release what a tab holds before removing it: the SSH channel for a
+    /// terminal, the autosave flush for settings. Returns false when the tab
+    /// must stay open (settings could not be saved).
+    fn close_tab(&mut self, index: usize, cx: &mut Context<Self>) -> bool {
+        match self.tabs.get(index).map(|tab| &tab.kind) {
+            Some(TabKind::Terminal(_)) => {
+                self.close_tab_pty(index, cx);
+                true
+            }
+            Some(TabKind::Settings(view)) => {
+                view.update(cx, |view, cx| view.prepare_dismiss(cx))
+            }
+            _ => true,
+        }
     }
 
     fn close_terminal_tab_at(&mut self, index: usize, cx: &mut Context<Self>) {
@@ -498,6 +511,7 @@ impl WorkspaceView {
                 TabKind::Sftp(view) => view.read(cx).pane_focus(),
                 TabKind::File(view) => view.read(cx).pane_focus(),
                 TabKind::Json(view) => view.read(cx).pane_focus(),
+                TabKind::Settings(view) => view.read(cx).pane_focus(),
             }
         });
         let Some(focus) = focus else {
@@ -769,14 +783,27 @@ impl WorkspaceView {
         if self.settings_panel.is_some() {
             return;
         }
+        if let Some(index) = self.settings_tab_index() {
+            self.active = Some(index);
+            self.sync_tabs(cx);
+            self.focus_active_tab_content(window, cx);
+            return;
+        }
         let vault = self.vault.clone();
         let settings = cx.new(|cx| SettingsView::new(vault, window, cx));
         settings.update(cx, |view, _| view.set_compact(true));
-        cx.subscribe_in(&settings, window, move |this, _, event, _window, cx| match event {
+        cx.subscribe_in(&settings, window, move |this, view, event, window, cx| match event {
             SettingsViewEvent::Close => {
-                this.settings_panel = None;
-                cx.notify();
+                if this.settings_panel.as_ref() == Some(view) {
+                    this.settings_panel = None;
+                    cx.notify();
+                } else if let Some(index) = this.settings_tab_index() {
+                    if this.close_tab(index, cx) {
+                        this.remove_tab(index, window, cx);
+                    }
+                }
             }
+            SettingsViewEvent::OpenAsTab => this.open_settings_as_tab(window, cx),
             SettingsViewEvent::SettingsSaved => {
                 this.bind_shell_keys(cx);
                 cx.notify();
@@ -805,6 +832,47 @@ impl WorkspaceView {
         cx.defer_in(window, move |_, window, cx| {
             panel.update(cx, |view, cx| view.focus_panel(window, cx));
         });
+        cx.notify();
+    }
+
+    fn settings_tab_index(&self) -> Option<usize> {
+        self.tabs
+            .iter()
+            .position(|tab| matches!(tab.kind, TabKind::Settings(_)))
+    }
+
+    /// Move the settings popup into a workspace tab, or focus the settings tab
+    /// that is already open. The same view entity is reused, so its pending
+    /// edits and subscriptions carry over.
+    fn open_settings_as_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(index) = self.settings_tab_index() {
+            if !self.dismiss_settings_panel(cx) {
+                return;
+            }
+            self.active = Some(index);
+            self.sync_tabs(cx);
+            self.focus_active_tab_content(window, cx);
+            return;
+        }
+        let Some(settings) = self.settings_panel.take() else {
+            return;
+        };
+        settings.update(cx, |view, _| view.set_compact(false));
+        let host_id = self
+            .tabs
+            .get(self.active.unwrap_or(0))
+            .map(|tab| tab.host_id)
+            .unwrap_or_default();
+        self.tabs.push(AppTab {
+            host_id,
+            title: "Settings".to_string(),
+            accent_rgb: None,
+            kind: TabKind::Settings(settings),
+        });
+        self.requests.push(TabRequest::Settings);
+        self.active = Some(self.tabs.len() - 1);
+        self.sync_tabs(cx);
+        self.focus_active_tab_content(window, cx);
         cx.notify();
     }
 
@@ -1183,6 +1251,7 @@ impl WorkspaceView {
                     TabKind::Sftp(view) => TabKind::Sftp(view.clone()),
                     TabKind::File(view) => TabKind::File(view.clone()),
                     TabKind::Json(view) => TabKind::Json(view.clone()),
+                    TabKind::Settings(view) => TabKind::Settings(view.clone()),
                 },
             })
             .collect();
@@ -1474,6 +1543,7 @@ impl WorkspaceView {
                 TabRequest::Terminal => self.open_host_terminal(host.clone(), cx),
                 TabRequest::Sftp(path) => self.open_host_sftp_at(host.clone(), path, cx),
                 TabRequest::File => {}
+                TabRequest::Settings => {}
             }
         }
         self.sync_tabs(cx);
@@ -1652,6 +1722,12 @@ impl Render for WorkspaceView {
                 .flex_1()
                 .overflow_hidden()
                 .child(view.clone()),
+            TabKind::Settings(view) => div()
+                .size_full()
+                .min_h_0()
+                .flex_1()
+                .overflow_hidden()
+                .child(view.clone()),
         });
 
         let shell_focus = self.shell_focus.clone();
@@ -1778,8 +1854,7 @@ impl Render for WorkspaceView {
             .border_color(cx.theme().border)
             .child(div().flex_1().min_w_0().child(self.tab_strip.clone()));
 
-        let settings_panel = self.settings_panel.clone();
-        let mut content_column = v_flex()
+        let content_column = v_flex()
             .debug_selector(|| "#content-column".to_string())
             .flex_1()
             .min_w_0()
@@ -1829,38 +1904,6 @@ impl Render for WorkspaceView {
                             )
                     })),
             );
-        if let Some(settings) = settings_panel {
-            content_column = content_column.child(
-                v_flex()
-                    .absolute()
-                    .inset_0()
-                    .size_full()
-                    .items_center()
-                    .justify_center()
-                    .child(
-                        div()
-                            .id("settings-backdrop")
-                            .absolute()
-                            .inset_0()
-                            .bg(Hsla::black().opacity(0.4))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.dismiss_settings_panel(cx);
-                            })),
-                    )
-                    .child(
-                        v_flex()
-                            .w(px(760.))
-                            .max_w(relative(0.92))
-                            .h(px(640.))
-                            .max_h(relative(0.88))
-                            .rounded(cx.theme().radius_lg)
-                            .overflow_hidden()
-                            .shadow_lg()
-                            .occlude()
-                            .child(settings),
-                    ),
-            );
-        }
         let sidebar_close = Button::new("sidebar-close")
             .icon(IconName::ChevronLeft)
             .tooltip("Hide sidebar")
@@ -1928,6 +1971,38 @@ impl Render for WorkspaceView {
                             })),
                     )
                     .child(v_flex().w(px(640.)).occlude().child(palette)),
+            );
+        }
+        // Settings floats over the whole app, not just the content column.
+        if let Some(settings) = self.settings_panel.clone() {
+            root = root.child(
+                v_flex()
+                    .absolute()
+                    .inset_0()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        div()
+                            .id("settings-backdrop")
+                            .absolute()
+                            .inset_0()
+                            .bg(Hsla::black().opacity(0.4))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.dismiss_settings_panel(cx);
+                            })),
+                    )
+                    .child(
+                        v_flex()
+                            .w(px(920.))
+                            .max_w(relative(0.92))
+                            .h(px(720.))
+                            .max_h(relative(0.88))
+                            .rounded(cx.theme().radius_lg)
+                            .overflow_hidden()
+                            .shadow_lg()
+                            .occlude()
+                            .child(settings),
+                    ),
             );
         }
 
@@ -2392,9 +2467,7 @@ mod tests {
         view.update_in(cx, |this, window, cx| this.open_settings(window, cx));
         cx.run_until_parked();
 
-        let column = cx
-            .debug_bounds("#content-column")
-            .expect("content column must be rendered");
+        let viewport = view.update_in(cx, |_, window, _| window.viewport_size());
         let settings = cx
             .debug_bounds("#settings-view")
             .expect("settings view must be rendered");
@@ -2403,19 +2476,56 @@ mod tests {
             .expect("settings scroll area must be rendered");
 
         assert!(
-            settings.size.width <= column.size.width
-                && settings.size.height <= column.size.height,
-            "settings popup must fit inside the content column, got settings={settings:?} column={column:?}"
+            settings.size.width <= viewport.width && settings.size.height <= viewport.height,
+            "settings popup must fit inside the window, got settings={settings:?} viewport={viewport:?}"
         );
+        let center = settings.center();
+        let dx = (f32::from(center.x) - f32::from(viewport.width) / 2.).abs();
+        let dy = (f32::from(center.y) - f32::from(viewport.height) / 2.).abs();
         assert!(
-            (settings.center().x - column.center().x).abs() <= px(2.)
-                && (settings.center().y - column.center().y).abs() <= px(2.),
-            "settings popup must be centered in the content column, got settings={settings:?} column={column:?}"
+            dx <= 2. && dy <= 2.,
+            "settings popup must be centered in the window, got settings={settings:?} viewport={viewport:?}"
         );
         assert!(
             scroll.size.height > px(200.),
             "settings scroll area collapsed instead of filling the page: {scroll:?}"
         );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn settings_popup_moves_into_a_tab() {
+        let _guard = tokio::runtime::Handle::current().enter();
+        let mut cx = TestAppContext::single();
+        cx.update(gpui_kit::component::init);
+        let dir = std::env::temp_dir().join(format!("termicrab-settings-tab-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let vault = Vault::create_at(dir.join("vault.bin"), "pw").unwrap();
+        let (view, cx) = open_workspace(&mut cx, vault);
+
+        view.update_in(cx, |this, window, cx| this.open_settings(window, cx));
+        cx.run_until_parked();
+        view.update_in(cx, |this, window, cx| this.open_settings_as_tab(window, cx));
+        cx.run_until_parked();
+        view.update_in(cx, |this, _, _| {
+            assert!(
+                this.settings_panel.is_none(),
+                "popup must close when settings move into a tab"
+            );
+            assert!(this.settings_tab_index().is_some());
+        });
+
+        // Opening again focuses the existing tab instead of adding another.
+        let tab_count = view.update(cx, |this, _| this.tabs.len());
+        view.update_in(cx, |this, window, cx| this.open_settings_as_tab(window, cx));
+        assert_eq!(view.update(cx, |this, _| this.tabs.len()), tab_count);
+
+        view.update_in(cx, |this, window, cx| {
+            let index = this.settings_tab_index().expect("settings tab");
+            assert!(this.close_tab(index, cx));
+            this.remove_tab(index, window, cx);
+            assert!(this.settings_tab_index().is_none());
+        });
         std::fs::remove_dir_all(dir).ok();
     }
 

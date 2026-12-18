@@ -33,6 +33,8 @@ use super::command_palette::PALETTE_ACTION_REGISTRY;
 
 pub enum SettingsViewEvent {
     Close,
+    /// Pop the popup out into a full workspace tab.
+    OpenAsTab,
     SettingsSaved,
     HostsChanged,
     HostSaved(Box<Host>),
@@ -135,6 +137,11 @@ pub struct SettingsView {
 impl SettingsView {
     pub fn focus_panel(&self, window: &mut Window, cx: &mut App) {
         self.focus.focus(window, cx);
+    }
+
+    /// Focus handle for tab content routing.
+    pub fn pane_focus(&self) -> FocusHandle {
+        self.focus.clone()
     }
 
     /// Popup mode: stack the macro editor in one column instead of splitting
@@ -2293,7 +2300,7 @@ impl Render for SettingsView {
                     }),
             );
 
-        v_flex()
+        let mut root = v_flex()
             .id("settings-view")
             .debug_selector(|| "#settings-view".to_string())
             .size_full()
@@ -2305,8 +2312,10 @@ impl Render for SettingsView {
             .key_context("Settings")
             .on_action(cx.listener(|this, _: &Escape, _, cx| {
                 this.request_close(cx);
-            }))
-            .child(
+            }));
+        // In a tab the tab strip already shows the title and a close button.
+        if self.compact {
+            root = root.child(
                 h_flex()
                     .flex_shrink_0()
                     .items_center()
@@ -2324,17 +2333,35 @@ impl Render for SettingsView {
                             .child(div().text_sm().font_weight(gpui_kit::gpui::FontWeight::SEMIBOLD).child("Settings")),
                     )
                     .child(
-                        Button::new("settings-close-header")
-                            .icon(IconName::Close)
-                            .ghost()
-                            .compact()
-                            .cursor_pointer()
-                            .tooltip("Close")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.request_close(cx);
-                            })),
+                        h_flex()
+                            .items_center()
+                            .gap(px(4.))
+                            .child(
+                                Button::new("settings-open-tab")
+                                    .icon(IconName::ExternalLink)
+                                    .ghost()
+                                    .compact()
+                                    .cursor_pointer()
+                                    .tooltip("Open in tab")
+                                    .on_click(cx.listener(|_, _, _, cx| {
+                                        cx.emit(SettingsViewEvent::OpenAsTab);
+                                    })),
+                            )
+                            .child(
+                                Button::new("settings-close-header")
+                                    .icon(IconName::Close)
+                                    .ghost()
+                                    .compact()
+                                    .cursor_pointer()
+                                    .tooltip("Close")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.request_close(cx);
+                                    })),
+                            ),
                     ),
-            )
+            );
+        }
+        root
             .child(
                 h_flex()
                     .flex_1()

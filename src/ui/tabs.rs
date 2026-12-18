@@ -11,6 +11,7 @@ use uuid::Uuid;
 
 use super::editor_view::EditorView;
 use super::json_view::JsonView;
+use super::settings_view::SettingsView;
 use super::sftp_view::SftpView;
 use super::terminal_view::TerminalView;
 
@@ -20,6 +21,8 @@ pub enum TabKind {
     /// A preview opened from the SFTP browser as a full tab.
     File(Entity<EditorView>),
     Json(Entity<JsonView>),
+    /// The settings panel opened as a full tab instead of the popup.
+    Settings(Entity<SettingsView>),
 }
 
 pub struct AppTab {
@@ -95,6 +98,7 @@ impl Render for TabStrip {
                 TabKind::Json(_) => Icon::default().data(include_bytes!(
                     "../../assets/icons/braces.svg"
                 )),
+                TabKind::Settings(_) => Icon::new(IconName::Settings),
             };
             let is_active = active_ix == Some(i);
             let underline = tab
