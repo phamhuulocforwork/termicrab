@@ -128,11 +128,19 @@ pub struct SettingsView {
     macro_edit_baseline: Option<(Uuid, Option<Macro>)>,
     error: Option<String>,
     selected_theme: ThemeId,
+    /// Popup mode: the macro editor stacks in one column.
+    compact: bool,
 }
 
 impl SettingsView {
     pub fn focus_panel(&self, window: &mut Window, cx: &mut App) {
         self.focus.focus(window, cx);
+    }
+
+    /// Popup mode: stack the macro editor in one column instead of splitting
+    /// it by the window viewport.
+    pub fn set_compact(&mut self, compact: bool) {
+        self.compact = compact;
     }
 
     /// Flush pending edits before the settings panel is dismissed elsewhere.
@@ -268,6 +276,7 @@ impl SettingsView {
 
         let mut this = Self {
             vault,
+            compact: false,
             focus,
             scroll_handle,
             theme_select,
@@ -1332,7 +1341,7 @@ fn section_title(label: &'static str, muted: gpui_kit::gpui::Hsla) -> impl IntoE
 
 impl Render for SettingsView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let two_columns = window.viewport_size().width >= px(1180.);
+        let two_columns = window.viewport_size().width >= px(1180.) && !self.compact;
         let muted = cx.theme().muted_foreground;
         let danger = cx.theme().danger;
         let card_background = cx.theme().background;

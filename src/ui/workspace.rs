@@ -9,7 +9,7 @@ use std::{
 use gpui_kit::assets::IconName as AssetIconName;
 use gpui_kit::gpui::prelude::*;use gpui_kit::gpui::{
     Context, Entity, FocusHandle, Hsla, InteractiveElement, KeyBinding, ObjectFit, Render,
-    StyledImage, Window, div, img, px,
+    StyledImage, Window, div, img, px, relative,
     Image, ImageFormat, Rgba,
 };
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants};
@@ -771,6 +771,7 @@ impl WorkspaceView {
         }
         let vault = self.vault.clone();
         let settings = cx.new(|cx| SettingsView::new(vault, window, cx));
+        settings.update(cx, |view, _| view.set_compact(true));
         cx.subscribe_in(&settings, window, move |this, _, event, _window, cx| match event {
             SettingsViewEvent::Close => {
                 this.settings_panel = None;
@@ -1834,9 +1835,30 @@ impl Render for WorkspaceView {
                     .absolute()
                     .inset_0()
                     .size_full()
-                    .overflow_hidden()
-                    .occlude()
-                    .child(settings),
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        div()
+                            .id("settings-backdrop")
+                            .absolute()
+                            .inset_0()
+                            .bg(Hsla::black().opacity(0.4))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.dismiss_settings_panel(cx);
+                            })),
+                    )
+                    .child(
+                        v_flex()
+                            .w(px(760.))
+                            .max_w(relative(0.92))
+                            .h(px(640.))
+                            .max_h(relative(0.88))
+                            .rounded(cx.theme().radius_lg)
+                            .overflow_hidden()
+                            .shadow_lg()
+                            .occlude()
+                            .child(settings),
+                    ),
             );
         }
         let sidebar_close = Button::new("sidebar-close")
@@ -2358,7 +2380,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn settings_page_renders_a_full_width_scroll_area() {
+    async fn settings_popup_is_centered_and_scrolls() {
         let _guard = tokio::runtime::Handle::current().enter();
         let mut cx = TestAppContext::single();
         cx.update(gpui_kit::component::init);
@@ -2381,8 +2403,14 @@ mod tests {
             .expect("settings scroll area must be rendered");
 
         assert!(
-            (settings.size.width - column.size.width).abs() <= px(2.),
-            "settings must span the content column, got settings={settings:?} column={column:?}"
+            settings.size.width <= column.size.width
+                && settings.size.height <= column.size.height,
+            "settings popup must fit inside the content column, got settings={settings:?} column={column:?}"
+        );
+        assert!(
+            (settings.center().x - column.center().x).abs() <= px(2.)
+                && (settings.center().y - column.center().y).abs() <= px(2.),
+            "settings popup must be centered in the content column, got settings={settings:?} column={column:?}"
         );
         assert!(
             scroll.size.height > px(200.),
