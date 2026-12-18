@@ -2,19 +2,23 @@
 
 use gpui_kit::assets::IconName as AssetIconName;
 use gpui_kit::base::{Scrollbar, ScrollbarMode};
+use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Escape, Input, InputEvent, InputState, NumberInput};
+use gpui_kit::component::popover::Popover;
 use gpui_kit::component::searchable_list::SearchableVec;
 use gpui_kit::component::select::{Select, SelectEvent, SelectState};
 use gpui_kit::component::separator::Separator;
 use gpui_kit::component::switch::Switch;
-use gpui_kit::component::WindowExt as _;
-use gpui_kit::component::{ActiveTheme, Disableable, Icon, IconName, IndexPath, h_flex, v_flex};
+use gpui_kit::component::{
+    ActiveTheme, Disableable, Icon, IconName, IndexPath, Selectable, h_flex, v_flex,
+};
 use gpui_kit::gpui::prelude::*;
 use gpui_kit::gpui::{
-    AnyElement, App, Context, Entity, EventEmitter, FocusHandle, FontWeight, KeyDownEvent,
-    Keystroke, Render, ScrollHandle, StatefulInteractiveElement, Window, div, px, relative,
+    Anchor, AnyElement, App, Context, Entity, EventEmitter, FocusHandle, FontWeight, Hsla,
+    KeyDownEvent, Keystroke, Render, ScrollHandle, StatefulInteractiveElement, Window, div, px,
+    relative,
 };
 use uuid::Uuid;
 
@@ -90,8 +94,28 @@ impl Render for MacroStepDragGhost {
     }
 }
 
-const UI_FONT_DEFAULT_LABEL: &str = "System default";
+/// Lets a plain element act as a [`Popover`] trigger.
+struct PopoverTrigger(AnyElement);
 
+impl Selectable for PopoverTrigger {
+    fn selected(self, _: bool) -> Self {
+        self
+    }
+
+    fn is_selected(&self) -> bool {
+        false
+    }
+}
+
+impl IntoElement for PopoverTrigger {
+    type Element = AnyElement;
+
+    fn into_element(self) -> Self::Element {
+        self.0
+    }
+}
+
+const UI_FONT_DEFAULT_LABEL: &str = "System default";
 
 pub struct SettingsView {
     vault: Vault,
@@ -132,6 +156,10 @@ pub struct SettingsView {
     selected_theme: ThemeId,
     /// Popup mode: the macro editor stacks in one column.
     compact: bool,
+    /// Which macro-step gap has its inline insert popover open, as
+    /// `macro_index * 1000 + boundary`. Keeps the inline button visible while
+    /// its popover is open.
+    open_insert_gap: Option<usize>,
 }
 
 impl SettingsView {
@@ -164,7 +192,10 @@ impl SettingsView {
             .map(|(id, _)| ((*id).to_string(), settings.palette_action_enabled(id)))
             .collect();
 
-        let theme_labels: Vec<String> = ThemeId::ALL.iter().map(|id| id.label().to_string()).collect();
+        let theme_labels: Vec<String> = ThemeId::ALL
+            .iter()
+            .map(|id| id.label().to_string())
+            .collect();
         let theme_index = ThemeId::ALL
             .iter()
             .position(|id| *id == settings.theme)
@@ -206,8 +237,13 @@ impl SettingsView {
                 .searchable(true)
         });
         let ui_font_select = cx.new(|cx| {
-            SelectState::new(SearchableVec::new(ui_font_labels), ui_font_index, window, cx)
-                .searchable(true)
+            SelectState::new(
+                SearchableVec::new(ui_font_labels),
+                ui_font_index,
+                window,
+                cx,
+            )
+            .searchable(true)
         });
         let terminal_font_select = cx.new(|cx| {
             SelectState::new(
@@ -243,11 +279,7 @@ impl SettingsView {
                 cx,
             )
         });
-        let host_labels: Vec<String> = vault
-            .hosts()
-            .iter()
-            .map(|host| host.name.clone())
-            .collect();
+        let host_labels: Vec<String> = vault.hosts().iter().map(|host| host.name.clone()).collect();
         let host_select = cx.new(|cx| {
             SelectState::new(SearchableVec::new(host_labels), None, window, cx).searchable(true)
         });
@@ -284,6 +316,7 @@ impl SettingsView {
         let mut this = Self {
             vault,
             compact: false,
+            open_insert_gap: None,
             focus,
             scroll_handle,
             theme_select,
@@ -316,9 +349,7 @@ impl SettingsView {
             }),
             terminal_font_weight: cx.new(|cx| {
                 InputState::new(window, cx)
-                    .default_value(
-                        font_weight_value(settings.terminal_font_weight).to_string(),
-                    )
+                    .default_value(font_weight_value(settings.terminal_font_weight).to_string())
                     .step(100.)
                     .min(400.)
                     .max(700.)
@@ -422,7 +453,12 @@ impl SettingsView {
             self.flush_save(cx);
         }
         self.selected_host_id = Some(host_id);
-        if let Some(index) = self.vault.hosts().iter().position(|host| host.id == host_id) {
+        if let Some(index) = self
+            .vault
+            .hosts()
+            .iter()
+            .position(|host| host.id == host_id)
+        {
             self.host_select.update(cx, |select, cx| {
                 select.set_selected_index(Some(IndexPath::new(index)), window, cx);
             });
@@ -571,47 +607,172 @@ impl SettingsView {
         cx.notify();
     }
 
-    /// Gap between macro steps: the drop zone for reordering, highlighted while
-    /// a step is dragged over it. `boundary` is the insertion index (0 = before
-    /// the first step, `steps.len()` = after the last one).
-    fn macro_step_gap(macro_index: usize, boundary: usize, cx: &Context<Self>) -> AnyElement {
+    /// Gap between macro steps: hovering reveals an inline insert button that
+    /// opens a command/password step picker, and the gap is also the drop zone
+    /// for reordering. `boundary` is the insertion index (0 = before the first
+    /// step, `steps.len()` = after the last one).
+    fn macro_step_gap(
+        macro_index: usize,
+        boundary: usize,
+        open: bool,
+        cx: &Context<Self>,
+    ) -> AnyElement {
         let primary = cx.theme().primary;
-        h_flex()
-            .id(("macro-step-gap", macro_index * 1000 + boundary))
+        let settings = cx.entity().downgrade();
+        let key = macro_index * 1000 + boundary;
+        let muted = cx.theme().muted_foreground;
+        let line = |color: Hsla| {
+            div()
+                .flex_1()
+                .border_t_2()
+                .border_dashed()
+                .border_color(color)
+        };
+        div()
+            .id(("macro-step-gap", key))
+            .relative()
             .h(px(24.))
             .w_full()
-            .items_center()
-            .gap(px(8.))
-            .opacity(0.0)
-            .child(div().flex_1().h(px(2.)).bg(primary))
             .child(
-                Icon::default()
-                    .data(include_bytes!(
-                        "../../assets/icons/arrows-from-axis-dashed-horizontal.svg"
-                    ))
-                    .size(px(14.))
-                    .text_color(primary),
+                h_flex()
+                    .absolute()
+                    .inset_0()
+                    .items_center()
+                    .opacity(if open { 1. } else { 0. })
+                    .hover(|style| style.opacity(1.))
+                    .child(line(muted))
+                    .child(
+                        Popover::new(("macro-step-insert", key))
+                            .anchor(Anchor::TopCenter)
+                            .p(px(4.))
+                            .on_open_change({
+                                let settings = settings.clone();
+                                move |is_open, _, cx| {
+                                    settings
+                                        .update(cx, |this, cx| {
+                                            if *is_open {
+                                                this.open_insert_gap = Some(key);
+                                            } else if this.open_insert_gap == Some(key) {
+                                                this.open_insert_gap = None;
+                                            }
+                                            cx.notify();
+                                        })
+                                        .ok();
+                                }
+                            })
+                            .trigger(PopoverTrigger(
+                                div()
+                                    .flex_shrink_0()
+                                    .size(px(14.))
+                                    .rounded_full()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .child(
+                                        Icon::new(AssetIconName::CirclePlus)
+                                            .size(px(14.))
+                                            .text_color(muted),
+                                    )
+                                    .into_any_element(),
+                            ))
+                            .content(move |_state, _window, cx| {
+                                let command = settings.clone();
+                                let password = settings.clone();
+                                let popover = cx.entity();
+                                let popover_command = popover.clone();
+                                let popover_password = popover;
+                                v_flex()
+                                    .min_w(px(180.))
+                                    .child(
+                                        Button::new(("insert-command", key))
+                                            .label("Command step")
+                                            .icon(IconName::SquareTerminal)
+                                            .ghost()
+                                            .compact()
+                                            .w_full()
+                                            .cursor_pointer()
+                                            .on_click(move |_, window, cx| {
+                                                command
+                                                    .update(cx, |this, cx| {
+                                                        this.insert_step(
+                                                            macro_index,
+                                                            boundary,
+                                                            MacroStepKind::TypeCommand,
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    })
+                                                    .ok();
+                                                popover_command.update(cx, |state, cx| {
+                                                    state.dismiss(window, cx);
+                                                });
+                                            }),
+                                    )
+                                    .child(
+                                        Button::new(("insert-password", key))
+                                            .label("Password step")
+                                            .icon(IconName::Plus)
+                                            .ghost()
+                                            .compact()
+                                            .w_full()
+                                            .cursor_pointer()
+                                            .on_click(move |_, window, cx| {
+                                                password
+                                                    .update(cx, |this, cx| {
+                                                        this.insert_step(
+                                                            macro_index,
+                                                            boundary,
+                                                            MacroStepKind::WaitPassword,
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    })
+                                                    .ok();
+                                                popover_password.update(cx, |state, cx| {
+                                                    state.dismiss(window, cx);
+                                                });
+                                            }),
+                                    )
+                                    .into_any_element()
+                            }),
+                    )
+                    .child(line(muted)),
             )
-            .child(div().flex_1().h(px(2.)).bg(primary))
-            .drag_over::<MacroStepDrag>(move |style, drag, _, _| {
-                if drag.macro_index == macro_index {
-                    style.opacity(1.0)
-                } else {
-                    style
-                }
-            })
-            .on_drop(
-                cx.listener(move |this, drag: &MacroStepDrag, _, cx| {
-                    if drag.macro_index == macro_index {
-                        let target = if drag.from < boundary {
-                            boundary - 1
+            .child(
+                h_flex()
+                    .absolute()
+                    .inset_0()
+                    .items_center()
+                    .opacity(0.)
+                    .drag_over::<MacroStepDrag>(move |style, drag, _, _| {
+                        if drag.macro_index == macro_index {
+                            style.opacity(1.0)
                         } else {
-                            boundary
-                        };
-                        this.move_step(macro_index, drag.from, target, cx);
-                    }
-                }),
+                            style
+                        }
+                    })
+                    .child(line(primary))
+                    .child(
+                        Icon::default()
+                            .data(include_bytes!(
+                                "../../assets/icons/arrows-from-axis-dashed-horizontal.svg"
+                            ))
+                            .size(px(14.))
+                            .text_color(primary),
+                    )
+                    .child(line(primary)),
             )
+            .on_drop(cx.listener(move |this, drag: &MacroStepDrag, _, cx| {
+                if drag.macro_index == macro_index {
+                    let target = if drag.from < boundary {
+                        boundary - 1
+                    } else {
+                        boundary
+                    };
+                    this.move_step(macro_index, drag.from, target, cx);
+                }
+            }))
             .into_any_element()
     }
 
@@ -622,24 +783,45 @@ impl SettingsView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let at = self
+            .macro_drafts
+            .get(macro_index)
+            .map_or(0, |draft| draft.steps.len());
+        self.insert_step(macro_index, at, kind, window, cx);
+    }
+
+    /// Insert a new step at `at` (0 = before the first step, `steps.len()` =
+    /// after the last one).
+    fn insert_step(
+        &mut self,
+        macro_index: usize,
+        at: usize,
+        kind: MacroStepKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(draft) = self.macro_drafts.get_mut(macro_index) else {
             return;
         };
-        draft.steps.push(MacroStepDraft {
-            kind,
-            command: Self::tracked_input(window, cx, |window, cx| {
-                InputState::new(window, cx).placeholder("Command")
-            }),
-            prompt: Self::tracked_input(window, cx, |window, cx| {
-                InputState::new(window, cx).placeholder("Prompt text")
-            }),
-            secret: Self::tracked_input(window, cx, |window, cx| {
-                InputState::new(window, cx)
-                    .placeholder("Secret")
-                    .masked(true)
-            }),
-            kept_secret: None,
-        });
+        let at = at.min(draft.steps.len());
+        draft.steps.insert(
+            at,
+            MacroStepDraft {
+                kind,
+                command: Self::tracked_input(window, cx, |window, cx| {
+                    InputState::new(window, cx).placeholder("Command")
+                }),
+                prompt: Self::tracked_input(window, cx, |window, cx| {
+                    InputState::new(window, cx).placeholder("Prompt text")
+                }),
+                secret: Self::tracked_input(window, cx, |window, cx| {
+                    InputState::new(window, cx)
+                        .placeholder("Secret")
+                        .masked(true)
+                }),
+                kept_secret: None,
+            },
+        );
         self.schedule_save(cx);
         cx.notify();
     }
@@ -665,12 +847,7 @@ impl SettingsView {
         cx.notify();
     }
 
-    fn confirm_remove_macro(
-        &mut self,
-        index: usize,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn confirm_remove_macro(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(draft) = self.macro_drafts.get(index) else {
             return;
         };
@@ -706,12 +883,7 @@ impl SettingsView {
         });
     }
 
-    fn duplicate_macro(
-        &mut self,
-        index: usize,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn duplicate_macro(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(source) = self.macro_drafts.get(index) else {
             return;
         };
@@ -817,12 +989,7 @@ impl SettingsView {
         })
     }
 
-    fn cancel_macro_edit(
-        &mut self,
-        index: usize,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn cancel_macro_edit(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(id) = self.macro_drafts.get(index).map(|draft| draft.id) else {
             return;
         };
@@ -873,7 +1040,8 @@ impl SettingsView {
                 cx.emit(SettingsViewEvent::MacrosSaved(macros));
             }
             Err(error) => {
-                self.autosave_state = AutoSaveState::Failed(format!("Could not save macros: {error}"));
+                self.autosave_state =
+                    AutoSaveState::Failed(format!("Could not save macros: {error}"));
             }
         }
     }
@@ -890,7 +1058,8 @@ impl SettingsView {
                 cx.emit(SettingsViewEvent::MacrosSaved(macros));
             }
             Err(error) => {
-                self.autosave_state = AutoSaveState::Failed(format!("Could not save macros: {error}"));
+                self.autosave_state =
+                    AutoSaveState::Failed(format!("Could not save macros: {error}"));
             }
         }
     }
@@ -909,8 +1078,7 @@ impl SettingsView {
             DEFAULT_TERMINAL_FONT_SIZE,
         )?;
         let ui_weight = parse_font_weight_input(&self.ui_font_weight.read(cx).value())?;
-        let terminal_weight =
-            parse_font_weight_input(&self.terminal_font_weight.read(cx).value())?;
+        let terminal_weight = parse_font_weight_input(&self.terminal_font_weight.read(cx).value())?;
         let editor_size = parse_font_size(
             &self.editor_font_size.read(cx).value(),
             DEFAULT_TERMINAL_FONT_SIZE,
@@ -971,13 +1139,7 @@ impl SettingsView {
         let Some(host_id) = self.selected_host_id else {
             return Ok(None);
         };
-        let Some(mut host) = self
-            .vault
-            .hosts()
-            .iter()
-            .find(|h| h.id == host_id)
-            .cloned()
-        else {
+        let Some(mut host) = self.vault.hosts().iter().find(|h| h.id == host_id).cloned() else {
             return Err("Host not found".into());
         };
         let terminal = self.host_terminal_cwd.read(cx).value().trim().to_string();
@@ -987,11 +1149,7 @@ impl SettingsView {
         } else {
             Some(terminal)
         };
-        host.sftp_cwd = if sftp.is_empty() {
-            None
-        } else {
-            Some(sftp)
-        };
+        host.sftp_cwd = if sftp.is_empty() { None } else { Some(sftp) };
         host.terminal_enabled = self.host_terminal_enabled;
         host.sftp_enabled = self.host_sftp_enabled;
         host.read_only = self.host_read_only;
@@ -1125,10 +1283,7 @@ impl SettingsView {
         Ok(())
     }
 
-    fn persist_app_settings(
-        &mut self,
-        cx: &mut Context<Self>,
-    ) -> Result<Option<String>, String> {
+    fn persist_app_settings(&mut self, cx: &mut Context<Self>) -> Result<Option<String>, String> {
         let previous = Settings::load();
         let settings = match self.build_app_settings(cx) {
             Ok(settings) => settings,
@@ -1189,7 +1344,6 @@ impl SettingsView {
         }
         cx.emit(SettingsViewEvent::Close);
     }
-
 }
 
 fn font_size_text(size: f32) -> String {
@@ -1236,10 +1390,7 @@ fn parse_font_weight_input(raw: &str) -> Result<FontWeightSetting, String> {
 }
 
 /// Resolve a wait-password step secret from user input and the kept value on the draft.
-fn wait_password_secret(
-    entered: &str,
-    kept: Option<&SecretString>,
-) -> Result<SecretString, ()> {
+fn wait_password_secret(entered: &str, kept: Option<&SecretString>) -> Result<SecretString, ()> {
     if !entered.is_empty() {
         return Ok(SecretString::new(entered));
     }
@@ -1452,7 +1603,6 @@ impl Render for SettingsView {
                 )
         };
 
-
         let host_choices: Vec<(Uuid, String)> = self
             .vault
             .hosts()
@@ -1528,15 +1678,16 @@ impl Render for SettingsView {
                                         )
                                         .when(!description.is_empty(), |column| {
                                             column.child(
-                                                div().text_xs().text_color(muted).child(description),
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(muted)
+                                                    .child(description),
                                             )
                                         })
-                                        .child(
-                                            div().text_xs().text_color(muted).child(format!(
-                                                "{step_count} step{}",
-                                                if step_count == 1 { "" } else { "s" }
-                                            )),
-                                        ),
+                                        .child(div().text_xs().text_color(muted).child(format!(
+                                            "{step_count} step{}",
+                                            if step_count == 1 { "" } else { "s" }
+                                        ))),
                                 )
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.toggle_macro(mi, cx);
@@ -1553,11 +1704,9 @@ impl Render for SettingsView {
                                         .compact()
                                         .ghost()
                                         .cursor_pointer()
-                                        .on_click(cx.listener(
-                                            move |this, _, window, cx| {
-                                                this.duplicate_macro(mi, window, cx);
-                                            },
-                                        )),
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.duplicate_macro(mi, window, cx);
+                                        })),
                                 )
                                 .child(
                                     Button::new(("rm-macro-header", mi))
@@ -1566,15 +1715,14 @@ impl Render for SettingsView {
                                         .danger()
                                         .compact()
                                         .cursor_pointer()
-                                        .on_click(cx.listener(
-                                            move |this, _, window, cx| {
-                                                this.confirm_remove_macro(mi, window, cx);
-                                            },
-                                        )),
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.confirm_remove_macro(mi, window, cx);
+                                        })),
                                 ),
                         ),
                 );
             if expanded {
+                let open_insert_gap = self.open_insert_gap;
                 let step_rows = draft.steps.iter().enumerate().flat_map(|(si, step)| {
                     let kind_label = match step.kind {
                         MacroStepKind::TypeCommand => "Type command",
@@ -1663,29 +1811,43 @@ impl Render for SettingsView {
                         )
                         .into_any_element();
                     let mut items = Vec::new();
-                    items.push(Self::macro_step_gap(mi, si, cx));
+                    items.push(Self::macro_step_gap(
+                        mi,
+                        si,
+                        open_insert_gap == Some(mi * 1000 + si),
+                        cx,
+                    ));
                     items.push(row);
                     if si + 1 == step_count {
-                        items.push(Self::macro_step_gap(mi, si + 1, cx));
+                        items.push(Self::macro_step_gap(
+                            mi,
+                            si + 1,
+                            open_insert_gap == Some(mi * 1000 + si + 1),
+                            cx,
+                        ));
                     }
                     items
                 });
 
-                let host_rows = host_choices.iter().enumerate().map(|(hi, (host_id, host_name))| {
-                    let host_id = *host_id;
-                    let host_name = host_name.clone();
-                    Checkbox::new(("macro-host", mi * 1000 + hi))
-                        .label(host_name)
-                        .checked(draft.hosts.contains(&host_id))
-                        .on_change(cx.listener(move |this, checked: &bool, _, cx| {
-                            let Some(draft) = this.macro_drafts.get_mut(mi) else {
-                                return;
-                            };
-                            set_host_selected(&mut draft.hosts, host_id, *checked);
-                            this.schedule_save(cx);
-                            cx.notify();
-                        }))
-                });
+                let host_rows =
+                    host_choices
+                        .iter()
+                        .enumerate()
+                        .map(|(hi, (host_id, host_name))| {
+                            let host_id = *host_id;
+                            let host_name = host_name.clone();
+                            Checkbox::new(("macro-host", mi * 1000 + hi))
+                                .label(host_name)
+                                .checked(draft.hosts.contains(&host_id))
+                                .on_change(cx.listener(move |this, checked: &bool, _, cx| {
+                                    let Some(draft) = this.macro_drafts.get_mut(mi) else {
+                                        return;
+                                    };
+                                    set_host_selected(&mut draft.hosts, host_id, *checked);
+                                    this.schedule_save(cx);
+                                    cx.notify();
+                                }))
+                        });
 
                 let global_button = {
                     let button = Button::new(("macro-scope-global", mi))
@@ -1741,12 +1903,7 @@ impl Render for SettingsView {
                             .child(
                                 v_flex()
                                     .gap(px(6.))
-                                    .child(
-                                        div()
-                                            .text_sm()
-                                            .text_color(foreground)
-                                            .child("Apply to"),
-                                    )
+                                    .child(div().text_sm().text_color(foreground).child("Apply to"))
                                     .child(
                                         h_flex()
                                             .gap(px(4.))
@@ -1756,11 +1913,14 @@ impl Render for SettingsView {
                                     ),
                             )
                             .child(
-                                div().text_xs().text_color(muted).child(if draft.scope_global {
-                                    "Applies to every host, including new ones."
-                                } else {
-                                    "Select the hosts this macro applies to:"
-                                }),
+                                div()
+                                    .text_xs()
+                                    .text_color(muted)
+                                    .child(if draft.scope_global {
+                                        "Applies to every host, including new ones."
+                                    } else {
+                                        "Select the hosts this macro applies to:"
+                                    }),
                             )
                             .when(!draft.scope_global, |column| column.children(host_rows)),
                     );
@@ -1918,25 +2078,26 @@ impl Render for SettingsView {
 
         // Zed-style setting row: label and description on the left, control on
         // the right, separated by hairlines inside each card.
-        let setting_row =
-            |label: &'static str, description: Option<String>, control: gpui_kit::gpui::AnyElement| {
-                h_flex()
-                    .w_full()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(16.))
-                    .py(px(6.))
-                    .child(
-                        v_flex()
-                            .gap(px(2.))
-                            .min_w_0()
-                            .child(div().text_sm().text_color(foreground).child(label))
-                            .when_some(description, |col, description| {
-                                col.child(div().text_xs().text_color(muted).child(description))
-                            }),
-                    )
-                    .child(control)
-            };
+        let setting_row = |label: &'static str,
+                           description: Option<String>,
+                           control: gpui_kit::gpui::AnyElement| {
+            h_flex()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .gap(px(16.))
+                .py(px(6.))
+                .child(
+                    v_flex()
+                        .gap(px(2.))
+                        .min_w_0()
+                        .child(div().text_sm().text_color(foreground).child(label))
+                        .when_some(description, |col, description| {
+                            col.child(div().text_xs().text_color(muted).child(description))
+                        }),
+                )
+                .child(control)
+        };
 
         let scroll_page = v_flex()
             .gap(px(16.))
@@ -1952,7 +2113,7 @@ impl Render for SettingsView {
                         "Installed version",
                         Some(update_label),
                         update_controls.into_any_element(),
-                    ))
+                    )),
             )
             .child(
                 card()
@@ -1964,7 +2125,10 @@ impl Render for SettingsView {
                     .child(setting_row(
                         "Color theme",
                         Some("Theme used across the app and the terminal.".to_string()),
-                        div().w(px(200.)).flex_shrink_0().child(Select::new(&self.theme_select))
+                        div()
+                            .w(px(200.))
+                            .flex_shrink_0()
+                            .child(Select::new(&self.theme_select))
                             .w(px(200.))
                             .into_any_element(),
                     ))
@@ -1973,7 +2137,10 @@ impl Render for SettingsView {
                     .child(setting_row(
                         "Font family",
                         Some("Font family for app text.".to_string()),
-                        div().w(px(200.)).flex_shrink_0().child(Select::new(&self.ui_font_select))
+                        div()
+                            .w(px(200.))
+                            .flex_shrink_0()
+                            .child(Select::new(&self.ui_font_select))
                             .w(px(200.))
                             .into_any_element(),
                     ))
@@ -1995,11 +2162,7 @@ impl Render for SettingsView {
                             .child(NumberInput::new(&self.ui_font_weight))
                             .into_any_element(),
                     ))
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(muted)
-                                                ),
+                    .child(div().text_xs().text_color(muted)),
             )
             .child(
                 card()
@@ -2011,7 +2174,10 @@ impl Render for SettingsView {
                     .child(setting_row(
                         "Font family",
                         Some("Font family for terminal text.".to_string()),
-                        div().w(px(200.)).flex_shrink_0().child(Select::new(&self.terminal_font_select))
+                        div()
+                            .w(px(200.))
+                            .flex_shrink_0()
+                            .child(Select::new(&self.terminal_font_select))
                             .w(px(200.))
                             .into_any_element(),
                     ))
@@ -2044,7 +2210,10 @@ impl Render for SettingsView {
                     .child(setting_row(
                         "Font family",
                         Some("Font family for file and JSON previews.".to_string()),
-                        div().w(px(200.)).flex_shrink_0().child(Select::new(&self.editor_font_select))
+                        div()
+                            .w(px(200.))
+                            .flex_shrink_0()
+                            .child(Select::new(&self.editor_font_select))
                             .w(px(200.))
                             .into_any_element(),
                     ))
@@ -2100,10 +2269,18 @@ impl Render for SettingsView {
                             .py(px(6.))
                             .rounded(cx.theme().radius)
                             .border_1()
-                            .border_color(if self.recording_shortcut { primary } else { border })
+                            .border_color(if self.recording_shortcut {
+                                primary
+                            } else {
+                                border
+                            })
                             .bg(secondary)
                             .text_sm()
-                            .text_color(if self.recording_shortcut { primary } else { foreground })
+                            .text_color(if self.recording_shortcut {
+                                primary
+                            } else {
+                                foreground
+                            })
                             .cursor_pointer()
                             .child(if self.recording_shortcut {
                                 "Press keys…".to_string()
@@ -2115,67 +2292,58 @@ impl Render for SettingsView {
                                 this.shortcut_focus.focus(window, cx);
                                 cx.notify();
                             }))
-                            .capture_key_down(cx.listener(
-                                |this, event: &KeyDownEvent, _, cx| {
-                                    if !this.recording_shortcut {
-                                        return;
+                            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                                if !this.recording_shortcut {
+                                    return;
+                                }
+                                // Swallow the chord so global bindings
+                                // (including the palette shortcut itself)
+                                // do not fire while recording.
+                                cx.stop_propagation();
+                                match event.keystroke.key.as_str() {
+                                    "escape" => this.recording_shortcut = false,
+                                    "backspace" => {
+                                        this.palette_shortcut =
+                                            DEFAULT_COMMAND_PALETTE_SHORTCUT.to_string();
+                                        this.recording_shortcut = false;
                                     }
-                                    // Swallow the chord so global bindings
-                                    // (including the palette shortcut itself)
-                                    // do not fire while recording.
-                                    cx.stop_propagation();
-                                    match event.keystroke.key.as_str() {
-                                        "escape" => this.recording_shortcut = false,
-                                        "backspace" => {
-                                            this.palette_shortcut =
-                                                DEFAULT_COMMAND_PALETTE_SHORTCUT.to_string();
+                                    _ => {
+                                        if let Some(shortcut) = normalize_shortcut(
+                                            &event.keystroke,
+                                            cx.platform_info().is_mac(),
+                                        ) {
+                                            this.palette_shortcut = shortcut;
                                             this.recording_shortcut = false;
                                         }
-                                        _ => {
-                                            if let Some(shortcut) = normalize_shortcut(
-                                                &event.keystroke,
-                                                cx.platform_info().is_mac(),
-                                            ) {
-                                                this.palette_shortcut = shortcut;
-                                                this.recording_shortcut = false;
-                                            }
-                                        }
                                     }
-                                    if event.keystroke.key.as_str() != "escape" {
-                                        this.schedule_save(cx);
-                                    }
-                                    cx.notify();
-                                },
-                            ))
+                                }
+                                if event.keystroke.key.as_str() != "escape" {
+                                    this.schedule_save(cx);
+                                }
+                                cx.notify();
+                            }))
                             .into_any_element(),
                     ))
                     .child(Separator::horizontal())
                     .child(section_title("Enabled actions", muted))
-                    .children(
-                        PALETTE_ACTION_REGISTRY
-                            .iter()
-                            .enumerate()
-                            .map(|(index, (id, label))| {
-                                let enabled =
-                                    self.palette_enabled.get(*id).copied().unwrap_or(true);
-                                let id_string = (*id).to_string();
-                                setting_row(
-                                    label,
-                                    None,
-                                    Switch::new(("palette-action", index))
-                                        .checked(enabled)
-                                        .on_click(cx.listener(
-                                            move |this, checked: &bool, _, cx| {
-                                                this.palette_enabled
-                                                    .insert(id_string.clone(), *checked);
-                                                this.schedule_save(cx);
-                                                cx.notify();
-                                            },
-                                        ))
-                                        .into_any_element(),
-                                )
-                            }),
-                    ),
+                    .children(PALETTE_ACTION_REGISTRY.iter().enumerate().map(
+                        |(index, (id, label))| {
+                            let enabled = self.palette_enabled.get(*id).copied().unwrap_or(true);
+                            let id_string = (*id).to_string();
+                            setting_row(
+                                label,
+                                None,
+                                Switch::new(("palette-action", index))
+                                    .checked(enabled)
+                                    .on_click(cx.listener(move |this, checked: &bool, _, cx| {
+                                        this.palette_enabled.insert(id_string.clone(), *checked);
+                                        this.schedule_save(cx);
+                                        cx.notify();
+                                    }))
+                                    .into_any_element(),
+                            )
+                        },
+                    )),
             )
             .child(
                 card()
@@ -2184,19 +2352,19 @@ impl Render for SettingsView {
                             .id("settings-section-host")
                             .child(section_title("Host defaults", muted)),
                     )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(muted)
-                            .child(
-                                "Terminal and SFTP start paths are stored in the vault for the \
+                    .child(div().text_xs().text_color(muted).child(
+                        "Terminal and SFTP start paths are stored in the vault for the \
                                  selected host.",
-                            ),
-                    )
+                    ))
                     .child(setting_row(
                         "Host",
                         Some("Choose the host whose defaults you are editing.".to_string()),
-                        div().w(px(200.)).flex_shrink_0().child(Select::new(&self.host_select)).w(px(200.)).into_any_element(),
+                        div()
+                            .w(px(200.))
+                            .flex_shrink_0()
+                            .child(Select::new(&self.host_select))
+                            .w(px(200.))
+                            .into_any_element(),
                     ))
                     .child(setting_row(
                         "Terminal action",
@@ -2267,15 +2435,10 @@ impl Render for SettingsView {
                             .id("settings-section-macros")
                             .child(section_title("Macros", muted)),
                     )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(muted)
-                            .child(
-                                "Create macros and choose where to apply them. Macros can be \
+                    .child(div().text_xs().text_color(muted).child(
+                        "Create macros and choose where to apply them. Macros can be \
                                  applied globally or to specific hosts.",
-                            ),
-                    )
+                    ))
                     .child(
                         h_flex().justify_end().child(
                             Button::new("add-macro")
@@ -2330,7 +2493,12 @@ impl Render for SettingsView {
                             .items_center()
                             .gap(px(8.))
                             .child(Icon::new(IconName::Settings))
-                            .child(div().text_sm().font_weight(gpui_kit::gpui::FontWeight::SEMIBOLD).child("Settings")),
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(gpui_kit::gpui::FontWeight::SEMIBOLD)
+                                    .child("Settings"),
+                            ),
                     )
                     .child(
                         h_flex()
@@ -2361,81 +2529,68 @@ impl Render for SettingsView {
                     ),
             );
         }
-        root
-            .child(
-                h_flex()
+        root.child(
+            h_flex().flex_1().min_h_0().items_stretch().child(
+                div()
+                    .id("settings-scroll")
+                    .relative()
                     .flex_1()
+                    .min_w_0()
                     .min_h_0()
-                    .items_stretch()
+                    .flex()
+                    .flex_col()
+                    .overflow_hidden()
                     .child(
                         div()
-                            .id("settings-scroll")
-                            .relative()
+                            .id("settings-scroll-area")
+                            .debug_selector(|| "#settings-scroll-area".to_string())
                             .flex_1()
-                            .min_w_0()
                             .min_h_0()
-                            .flex()
-                            .flex_col()
-                            .overflow_hidden()
-                            .child(
-                                div()
-                                    .id("settings-scroll-area")
-                                    .debug_selector(|| "#settings-scroll-area".to_string())
-                                    .flex_1()
-                                    .min_h_0()
-                                    .overflow_y_scroll()
-                                    .track_scroll(&self.scroll_handle)
-                                    .child(div().w_full().p(px(20.)).child(scroll_page)),
-                            )
-                            .child(
-                                div()
-                                    .absolute()
-                                    .top_0()
-                                    .right_0()
-                                    .bottom_0()
-                                    .child(
-                                        Scrollbar::vertical(&self.scroll_handle)
-                                            .mode(ScrollbarMode::Scrolling),
-                                    ),
-                            ),
+                            .overflow_y_scroll()
+                            .track_scroll(&self.scroll_handle)
+                            .child(div().w_full().p(px(20.)).child(scroll_page)),
                     )
-            )
-            .child(
-                v_flex()
-                    .flex_shrink_0()
-                    .border_t_1()
-                    .border_color(cx.theme().border)
-                    .p(px(12.))
-                    .gap(px(8.))
-                    .child(if error.is_empty() {
-                        div().into_any()
-                    } else {
-                        h_flex()
-                            .items_start()
-                            .gap(px(8.))
-                            .text_sm()
-                            .text_color(danger)
-                            .child(Icon::new(IconName::TriangleAlert))
-                            .child(error)
-                            .into_any()
-                    })
-                    .child(
-                        h_flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(8.))
-                            .child(autosave_status)
-                            .child(
-                                Button::new("settings-close")
-                                    .label("Close")
-                                    .ghost()
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.request_close(cx);
-                                    })),
-                            ),
-                    ),
-            )
+                    .child(div().absolute().top_0().right_0().bottom_0().child(
+                        Scrollbar::vertical(&self.scroll_handle).mode(ScrollbarMode::Scrolling),
+                    )),
+            ),
+        )
+        .child(
+            v_flex()
+                .flex_shrink_0()
+                .border_t_1()
+                .border_color(cx.theme().border)
+                .p(px(12.))
+                .gap(px(8.))
+                .child(if error.is_empty() {
+                    div().into_any()
+                } else {
+                    h_flex()
+                        .items_start()
+                        .gap(px(8.))
+                        .text_sm()
+                        .text_color(danger)
+                        .child(Icon::new(IconName::TriangleAlert))
+                        .child(error)
+                        .into_any()
+                })
+                .child(
+                    h_flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.))
+                        .child(autosave_status)
+                        .child(
+                            Button::new("settings-close")
+                                .label("Close")
+                                .ghost()
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.request_close(cx);
+                                })),
+                        ),
+                ),
+        )
     }
 }
 /// Add or remove one host from a macro's selected-host list.
@@ -2471,7 +2626,10 @@ mod tests {
                 ..Default::default()
             },
         );
-        assert_eq!(normalize_shortcut(&ctrl_k, false).as_deref(), Some("ctrl-k"));
+        assert_eq!(
+            normalize_shortcut(&ctrl_k, false).as_deref(),
+            Some("ctrl-k")
+        );
 
         let plain_k = stroke("k", Modifiers::default());
         assert_eq!(normalize_shortcut(&plain_k, false), None);
