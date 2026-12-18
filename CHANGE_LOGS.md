@@ -1,5 +1,37 @@
 # Release Notes / Change Log
 
+## Version: v0.1.4
+
+**Release Date:** 2026-12-18
+
+---
+
+## New Features
+
+* None
+
+## Improvements
+
+* Settings now opens as a centered popup dialog with a dimmed backdrop instead of a full-screen panel; clicking outside or pressing Escape closes it, and the macro editor stacks in a single column inside the popup
+* Macro step editor restyled after the design: each step is a card with a numbered badge and a grip handle, inputs are borderless, and steps are reordered by dropping into the gap between steps (the drop zone stays hidden until a step is dragged, then shows a thin line with an unfold icon)
+
+## Bug Fixes
+
+* None
+
+## Database Changes
+
+* None
+
+## Known Issues
+
+* Dragging files out of the SFTP view is not supported on Windows yet (the GPUI Windows backend has no external drag source)
+* Windows self-update only covers the NSIS setup install; the portable exe and MSI are updated by downloading the release
+* macOS and Windows builds are not fully verified
+* File viewer is read-only; authentication is password and private key only (no keyboard-interactive/2FA, jump hosts, agent or port forwarding)
+
+---
+
 ## Version: v0.1.3
 
 **Release Date:** 2026-12-17
