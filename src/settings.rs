@@ -250,6 +250,8 @@ pub struct Settings {
     pub editor_font_family: String,
     /// Line height preset for the editor text views (file and JSON previews).
     pub editor_line_height: LineHeightSetting,
+    /// Whether the file viewer folds stack traces on open.
+    pub editor_collapse_stack_traces: bool,
     pub command_palette_shortcut: String,
     /// When a palette action id is missing, it is treated as enabled.
     pub palette_actions_enabled: HashMap<String, bool>,
@@ -271,6 +273,7 @@ impl Default for Settings {
             editor_font_weight: FontWeightSetting::default(),
             editor_font_family: DEFAULT_TERMINAL_FONT_FAMILY.to_string(),
             editor_line_height: LineHeightSetting::default(),
+            editor_collapse_stack_traces: false,
             command_palette_shortcut: DEFAULT_COMMAND_PALETTE_SHORTCUT.to_string(),
             palette_actions_enabled: HashMap::new(),
             json_preview: JsonPreviewSettings::default(),
@@ -438,6 +441,19 @@ mod tests {
     fn json_preview_defaults_without_field() {
         let settings: Settings = serde_json::from_str(r#"{}"#).unwrap();
         assert_eq!(settings.json_preview, JsonPreviewSettings::default());
+    }
+
+    #[test]
+    fn collapse_stack_traces_setting_round_trips() {
+        assert!(!Settings::default().editor_collapse_stack_traces);
+        let path = temp_path("collapse-traces");
+        let settings = Settings {
+            editor_collapse_stack_traces: true,
+            ..Default::default()
+        };
+        settings.save_to(&path).expect("save settings");
+        assert!(Settings::load_from(&path).editor_collapse_stack_traces);
+        let _ = fs::remove_file(path);
     }
 
     #[test]

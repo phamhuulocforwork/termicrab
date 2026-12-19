@@ -488,6 +488,9 @@ impl EditorView {
             hover: None,
             pending_json_open: None,
         };
+        if Settings::load().editor_collapse_stack_traces {
+            this.rows_write().set_collapse(true);
+        }
         this.load(path, cx);
         this.start_tail(cx);
         this
@@ -620,6 +623,10 @@ impl EditorView {
 
     fn set_collapse(&mut self, on: bool, cx: &mut Context<Self>) {
         self.rows_write().set_collapse(on);
+        // Remember the toggle so the next file opens folded too.
+        let mut settings = Settings::load();
+        settings.editor_collapse_stack_traces = on;
+        let _ = settings.save();
         self.rebuild_rows(cx);
     }
 
@@ -1411,9 +1418,13 @@ impl Render for EditorView {
             .child(
                 Button::new("editor-collapse")
                     .icon(if collapse_rows {
-                        IconName::ChevronsUpDown
+                        Icon::default().data(include_bytes!(
+                            "../../assets/icons/list-chevrons-down-up.svg"
+                        ))
                     } else {
-                        IconName::ChevronDown
+                        Icon::default().data(include_bytes!(
+                            "../../assets/icons/list-chevrons-up-down.svg"
+                        ))
                     })
                     .tooltip(if collapse_rows {
                         "Showing every line — click to collapse stack traces"
