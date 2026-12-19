@@ -70,6 +70,22 @@ impl Row {
     }
 }
 
+/// Scan state captured before the most recent line, so [`RowMap::append`] can
+/// rewind when that line's content grows (the last line of a document is not
+/// final: appending can change it instead of adding a new one).
+#[derive(Debug, Clone, Copy)]
+struct Checkpoint {
+    line: usize,
+    line_len: usize,
+    rows_len: usize,
+    last_row: Option<Row>,
+    prev_level: Option<LogLevel>,
+    group: Option<u32>,
+    prev_was_frame: bool,
+    go_trace: bool,
+    rust_backtrace: bool,
+}
+
 /// Maps viewer rows to document lines after level filtering and stack trace
 /// grouping. While nothing is filtered or grouped it stays in an identity
 /// mode that stores no rows at all.
@@ -84,6 +100,7 @@ pub struct RowMap {
     prev_was_frame: bool,
     go_trace: bool,
     rust_backtrace: bool,
+    checkpoint: Option<Checkpoint>,
     built_lines: usize,
     identity: bool,
 }
@@ -100,6 +117,7 @@ impl Default for RowMap {
             prev_was_frame: false,
             go_trace: false,
             rust_backtrace: false,
+            checkpoint: None,
             built_lines: 0,
             identity: true,
         }
@@ -125,6 +143,11 @@ impl RowMap {
 
     pub fn collapse(&self) -> bool {
         self.collapse
+    }
+
+    /// Stack-group headers the user expanded.
+    pub fn expanded(&self) -> &HashSet<u32> {
+        &self.expanded
     }
 
     /// Whether a rebuild with the current settings would store no rows.
@@ -207,6 +230,7 @@ impl RowMap {
         self.prev_was_frame = false;
         self.go_trace = false;
         self.rust_backtrace = false;
+        self.checkpoint = None;
         self.built_lines = 0;
     }
 
@@ -231,13 +255,40 @@ impl RowMap {
             self.built_lines = line_count;
             return;
         }
-        for line in self.built_lines..line_count {
+        let mut start = self.built_lines;
+        // A document counts the position after a trailing newline as a line,
+        // so appending data can grow the last line already scanned instead of
+        // adding a new one. Rewind to it when its content changed.
+        if let Some(checkpoint) = self.checkpoint {
+            let grew = checkpoint.line + 1 == start
+                && document.line_bytes(checkpoint.line).map_or(0, <[u8]>::len)
+                    > checkpoint.line_len;
+            if grew {
+                self.rows.truncate(checkpoint.rows_len);
+                if checkpoint.rows_len > 0 {
+                    if let Some(row) = checkpoint.last_row {
+                        self.rows[checkpoint.rows_len - 1] = row;
+                    }
+                }
+                self.prev_level = checkpoint.prev_level;
+                self.group = checkpoint.group;
+                self.prev_was_frame = checkpoint.prev_was_frame;
+                self.go_trace = checkpoint.go_trace;
+                self.rust_backtrace = checkpoint.rust_backtrace;
+                start = checkpoint.line;
+                self.built_lines = start;
+            }
+        }
+        for line in start..line_count {
             self.push_line(document, line);
         }
     }
 
     /// Expand or collapse the stack group whose header is `line`.
     pub fn toggle_expanded(&mut self, document: &Document, line: usize) {
+        if self.identity {
+            return;
+        }
         let line = line as u32;
         let Some(index) = self.row_index_of_line(line) else {
             return;
@@ -280,6 +331,20 @@ impl RowMap {
         }
     }
 
+    /// Re-apply expand/collapse choices made on the live map while this one was
+    /// built in the background.
+    pub fn merge_expanded(&mut self, document: &Document, live: &HashSet<u32>) {
+        let collapse: Vec<u32> = self.expanded.difference(live).copied().collect();
+        let expand: Vec<u32> = live.difference(&self.expanded).copied().collect();
+        for line in collapse {
+            self.toggle_expanded(document, line as usize);
+        }
+        for line in expand {
+            self.toggle_expanded(document, line as usize);
+        }
+        self.expanded = live.clone();
+    }
+
     fn row_index_of_line(&self, line: u32) -> Option<usize> {
         if self.identity {
             return ((line as usize) < self.built_lines).then_some(line as usize);
@@ -310,6 +375,17 @@ impl RowMap {
     }
 
     fn push_line(&mut self, document: &Document, line: usize) {
+        self.checkpoint = Some(Checkpoint {
+            line,
+            line_len: document.line_bytes(line).map_or(0, <[u8]>::len),
+            rows_len: self.rows.len(),
+            last_row: self.rows.last().copied(),
+            prev_level: self.prev_level,
+            group: self.group,
+            prev_was_frame: self.prev_was_frame,
+            go_trace: self.go_trace,
+            rust_backtrace: self.rust_backtrace,
+        });
         let text = document.line_str(line).unwrap_or_default();
         let own = line_level(&text);
         if own.is_some() {
@@ -672,5 +748,94 @@ mod tests {
         assert_eq!(snapshot.len(), 3);
         assert!(snapshot.row(0).unwrap().expanded());
         assert_eq!(snapshot.row(0).unwrap().hidden(), 1);
+    }
+
+    #[test]
+    fn laravel_php_trace_groups_hash_frames() {
+        let document = log_document(&[
+            "[2026-12-19 01:00:02] DEV.ERROR: Scheduled command failed with exit code [1].",
+            "[stacktrace]",
+            "#0 /app/vendor/laravel/Task.php(41): Illuminate\\Console\\Task->render()",
+            "#1 /app/vendor/laravel/Factory.php(59): Illuminate\\Console\\Factory->__call()",
+            "#2 {main}",
+            "[2026-12-19 01:00:03] DEV.INFO: next",
+        ]);
+        let mut rows = RowMap::new();
+        rows.set_collapse(true);
+        rows.rebuild(&document);
+
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows.line_at(1), 1);
+        assert_eq!(rows.row(1).unwrap().hidden(), 3);
+        assert_eq!(rows.line_at(2), 5);
+    }
+
+    #[test]
+    fn toggle_expanded_on_an_identity_map_is_a_no_op() {
+        let document = log_document(&["plain", "text"]);
+        let mut rows = RowMap::new();
+        rows.rebuild(&document);
+        assert!(rows.is_identity());
+
+        rows.toggle_expanded(&document, 0);
+        assert_eq!(rows.len(), 2);
+    }
+
+    #[test]
+    fn append_rescans_a_growing_last_line() {
+        // The trailing line after the final newline is empty until the append
+        // fills it; its level decides visibility, so it must be rescanned.
+        let mut document = log_document(&["INFO a\n"]);
+        let mut rows = RowMap::new();
+        let mut mask = LevelMask::NONE;
+        mask.toggle(LogLevel::Error);
+        rows.set_filter(mask);
+        rows.rebuild(&document);
+        assert_eq!(rows.len(), 0);
+
+        let offset = document.buffered_end();
+        document.append_chunk(offset, b"ERROR boom\n");
+        rows.append(&document);
+        assert_eq!(
+            (0..rows.len()).map(|i| rows.line_at(i)).collect::<Vec<_>>(),
+            vec![1, 2]
+        );
+    }
+
+    #[test]
+    fn append_regroups_after_a_completed_line() {
+        let mut document = log_document(&["ERROR boom\n"]);
+        let mut rows = RowMap::new();
+        rows.set_collapse(true);
+        rows.rebuild(&document);
+        assert_eq!(rows.len(), 2); // ERROR row, trailing empty line
+
+        let offset = document.buffered_end();
+        document.append_chunk(offset, b"\tat a.b(C.java:1)\n");
+        rows.append(&document);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows.row(0).unwrap().hidden(), 1);
+        assert_eq!(rows.line_at(1), 2);
+    }
+
+    #[test]
+    fn merge_expanded_keeps_toggles_made_during_a_rebuild() {
+        let document = log_document(&[
+            "ERROR boom",
+            "\tat a.b(C.java:1)",
+            "\tat d.e(F.java:2)",
+        ]);
+        let mut live = RowMap::new();
+        live.set_collapse(true);
+        live.rebuild(&document);
+        let mut pending = live.snapshot_for_rebuild();
+        live.toggle_expanded(&document, 0);
+        assert_eq!(live.len(), 3);
+
+        pending.rebuild(&document);
+        assert_eq!(pending.len(), 1);
+        pending.merge_expanded(&document, live.expanded());
+        assert_eq!(pending.len(), 3);
+        assert!(pending.row(0).unwrap().expanded());
     }
 }

@@ -175,7 +175,8 @@ fn stack_re() -> &'static Regex {
             r"|(?:^\s*goroutine\s+[0-9]+\s+\[[^\]]*\]\s*:)",
             r"|(?:^\s*Caused by:)",
             r"|(?:^\s*[0-9]+:\s)",
-            r"|(?:^\s+\S+\.go:[0-9]+)"
+            r"|(?:^\s+\S+\.go:[0-9]+)",
+            r"|(?:^\s*#[0-9]+\s)"
         ))
         .expect("stack regex")
     })

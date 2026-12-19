@@ -378,6 +378,8 @@ pub struct EditorView {
     /// instead of cloning the whole map per frame.
     rows: Arc<RwLock<RowMap>>,
     rows_generation: u64,
+    /// A background row rebuild is in flight; tail appends wait for its swap.
+    rows_pending: bool,
     highlighter: Arc<dyn LineHighlighter>,
     search_input: Entity<InputState>,
     matches: Vec<SearchMatch>,
@@ -456,6 +458,7 @@ impl EditorView {
             document: Arc::new(Document::new(path.clone())),
             rows: Arc::new(RwLock::new(RowMap::new())),
             rows_generation: 0,
+            rows_pending: false,
             highlighter,
             search_input,
             matches: Vec::new(),
@@ -572,10 +575,12 @@ impl EditorView {
         if map.would_be_identity() {
             map.rebuild(&self.document);
             *self.rows_write() = map;
+            self.rows_pending = false;
             self.sync_list_state();
             cx.notify();
             return;
         }
+        self.rows_pending = true;
         let document = self.document.clone();
         cx.spawn(async move |this, cx| {
             let built = tokio::task::spawn_blocking(move || {
@@ -590,7 +595,11 @@ impl EditorView {
                 if let Ok(mut map) = built {
                     // The document may have grown while the map was built.
                     map.append(&this.document);
+                    // Re-apply expand/collapse clicks made in the meantime.
+                    let live = this.rows_read().expanded().clone();
+                    map.merge_expanded(&this.document, &live);
                     *this.rows_write() = map;
+                    this.rows_pending = false;
                     this.sync_list_state();
                     cx.notify();
                 }
@@ -867,7 +876,9 @@ impl EditorView {
                                 document.append_chunk(offset, &bytes);
                             }
                             document.total_len = total;
-                            this.rows_write().append(&this.document);
+                            if !this.rows_pending {
+                                this.rows_write().append(&this.document);
+                            }
                             if this.soft_wrap {
                                 this.sync_list_state();
                             } else {
@@ -1399,7 +1410,11 @@ impl Render for EditorView {
             )
             .child(
                 Button::new("editor-collapse")
-                    .icon(IconName::ChevronDown)
+                    .icon(if collapse_rows {
+                        IconName::ChevronsUpDown
+                    } else {
+                        IconName::ChevronDown
+                    })
                     .tooltip(if collapse_rows {
                         "Showing every line — click to collapse stack traces"
                     } else {
