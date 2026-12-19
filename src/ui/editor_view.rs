@@ -327,6 +327,26 @@ fn matches_in_range(matches: &[SearchMatch], range: Range<usize>) -> Vec<(usize,
         .collect()
 }
 
+/// Step through search hits in list order, skipping hits on lines hidden by
+/// the row mapping. Wraps around; `None` when no hit is visible.
+fn next_visible_match(
+    matches: &[SearchMatch],
+    current: Option<usize>,
+    delta: isize,
+    is_visible: impl Fn(usize) -> bool,
+) -> Option<usize> {
+    let len = matches.len() as isize;
+    if len == 0 {
+        return None;
+    }
+    let start = current
+        .map(|index| index as isize)
+        .unwrap_or(if delta >= 0 { len - 1 } else { 0 });
+    (1..=len)
+        .map(|step| (start + delta * step).rem_euclid(len) as usize)
+        .find(|&index| is_visible(matches[index].line))
+}
+
 /// Compile and run a search, turning an invalid pattern into a displayable
 /// error instead of panicking. Kept pure so it can run on a blocking thread.
 fn search_document(
@@ -847,7 +867,12 @@ impl EditorView {
                                 document.append_chunk(offset, &bytes);
                             }
                             document.total_len = total;
-                            this.scroll_to_last();
+                            this.rows_write().append(&this.document);
+                            if this.soft_wrap {
+                                this.sync_list_state();
+                            } else {
+                                this.scroll_to_last();
+                            }
                             cx.notify();
                         }
                         Ok(Err(error)) => {
@@ -889,8 +914,11 @@ impl EditorView {
                 }
                 match result {
                     Ok(Ok(matches)) => {
-                        this.current_match = (!matches.is_empty()).then_some(0);
-                        if let Some(hit) = matches.first() {
+                        let first_visible = matches
+                            .iter()
+                            .position(|hit| this.rows_read().is_visible(hit.line));
+                        this.current_match = first_visible;
+                        if let Some(hit) = first_visible.and_then(|index| matches.get(index)) {
                             this.scroll_to_line(hit.line, ScrollStrategy::Center);
                         }
                         this.matches = matches;
@@ -916,8 +944,11 @@ impl EditorView {
         if self.matches.is_empty() {
             return;
         }
-        let current = self.current_match.unwrap_or(0) as isize;
-        let next = (current + delta).rem_euclid(self.matches.len() as isize) as usize;
+        let Some(next) = next_visible_match(&self.matches, self.current_match, delta, |line| {
+            self.rows_read().is_visible(line)
+        }) else {
+            return;
+        };
         self.current_match = Some(next);
         self.scroll_to_line(self.matches[next].line, ScrollStrategy::Center);
         cx.notify();
@@ -1658,6 +1689,34 @@ mod tests {
     fn count_label_reports_filtered_rows() {
         assert_eq!(count_label(10, 10), "10 lines");
         assert_eq!(count_label(3, 10), "3 of 10 lines");
+    }
+
+    #[test]
+    fn match_navigation_skips_hidden_lines() {
+        let matches = vec![
+            SearchMatch {
+                line: 0,
+                start: 0,
+                end: 1,
+            },
+            SearchMatch {
+                line: 4,
+                start: 0,
+                end: 1,
+            },
+            SearchMatch {
+                line: 9,
+                start: 0,
+                end: 1,
+            },
+        ];
+        let visible = |line: usize| line != 4;
+        assert_eq!(next_visible_match(&matches, Some(0), 1, visible), Some(2));
+        assert_eq!(next_visible_match(&matches, Some(2), 1, visible), Some(0));
+        assert_eq!(next_visible_match(&matches, Some(0), -1, visible), Some(2));
+        assert_eq!(next_visible_match(&matches, None, 1, visible), Some(0));
+        assert_eq!(next_visible_match(&matches, Some(1), 1, visible), Some(2));
+        assert_eq!(next_visible_match(&matches, Some(1), 1, |_| false), None);
     }
 
     #[test]

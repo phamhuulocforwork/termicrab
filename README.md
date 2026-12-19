@@ -49,6 +49,7 @@ Linux first. macOS and Windows are untested.
 - Binary-file notice, read-only content, virtualized lines.
 - Log highlighting: timestamps, levels, modules, `key=value`, JSON, stack
   traces (Java, Python, Rust, Go, Node), ANSI colors.
+- Level filtering (trace…error) and collapsible stack traces.
 - Regex search (next/previous), `tail -f` with truncate/rotate detection,
   horizontal scrolling.
 - Parallel range reads; files larger than 256 MB show only the last 64 MB.
@@ -216,7 +217,6 @@ make ssh-lab-reset ARGS=--yes
 - Authentication: password and private key only - no keyboard-interactive/2FA,
   jump hosts, agent forwarding or port forwarding.
 - The file viewer is read-only.
-- No log level filtering or stack collapsing.
 - Secrets: vault keys and passwords are zeroized on drop, but GPUI input
   strings and copies made by SSH libraries are out of scope.
 - The SFTP table does not show a permissions column.
