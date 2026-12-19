@@ -2,9 +2,14 @@
 //! groups, so the editor can render, scroll and search in row coordinates
 //! while everything on disk stays in document-line coordinates.
 
+use std::collections::HashSet;
+use std::sync::OnceLock;
+
+use regex::Regex;
+
 use super::document::Document;
 use super::highlighter::LogLevel;
-use super::log_highlighter::line_level;
+use super::log_highlighter::{is_stack_frame, line_level};
 
 /// Visibility bits for the level chips, one bit per chip.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -72,7 +77,13 @@ impl Row {
 pub struct RowMap {
     rows: Vec<Row>,
     filter: LevelMask,
+    collapse: bool,
+    expanded: HashSet<u32>,
     prev_level: Option<LogLevel>,
+    group: Option<u32>,
+    prev_was_frame: bool,
+    go_trace: bool,
+    rust_backtrace: bool,
     built_lines: usize,
     identity: bool,
 }
@@ -82,7 +93,13 @@ impl Default for RowMap {
         Self {
             rows: Vec::new(),
             filter: LevelMask::ALL,
+            collapse: false,
+            expanded: HashSet::new(),
             prev_level: None,
+            group: None,
+            prev_was_frame: false,
+            go_trace: false,
+            rust_backtrace: false,
             built_lines: 0,
             identity: true,
         }
@@ -100,6 +117,30 @@ impl RowMap {
 
     pub fn filter(&self) -> LevelMask {
         self.filter
+    }
+
+    pub fn set_collapse(&mut self, collapse: bool) {
+        self.collapse = collapse;
+    }
+
+    pub fn collapse(&self) -> bool {
+        self.collapse
+    }
+
+    /// Whether a rebuild with the current settings would store no rows.
+    pub fn would_be_identity(&self) -> bool {
+        self.filter.is_all() && !self.collapse
+    }
+
+    /// A map carrying this one's settings but no rows, for a background
+    /// rebuild.
+    pub fn snapshot_for_rebuild(&self) -> Self {
+        Self {
+            filter: self.filter,
+            collapse: self.collapse,
+            expanded: self.expanded.clone(),
+            ..Self::default()
+        }
     }
 
     pub fn is_identity(&self) -> bool {
@@ -157,11 +198,21 @@ impl RowMap {
         }
     }
 
-    pub fn rebuild(&mut self, document: &Document) {
+    /// Drop every row and scan position, keeping filter, collapse and
+    /// expansion settings.
+    pub fn reset(&mut self) {
         self.rows.clear();
         self.prev_level = None;
+        self.group = None;
+        self.prev_was_frame = false;
+        self.go_trace = false;
+        self.rust_backtrace = false;
         self.built_lines = 0;
-        self.identity = self.filter.is_all();
+    }
+
+    pub fn rebuild(&mut self, document: &Document) {
+        self.reset();
+        self.identity = self.would_be_identity();
         if self.identity {
             self.built_lines = document.line_count();
             return;
@@ -185,6 +236,79 @@ impl RowMap {
         }
     }
 
+    /// Expand or collapse the stack group whose header is `line`.
+    pub fn toggle_expanded(&mut self, document: &Document, line: usize) {
+        let line = line as u32;
+        let Some(index) = self.row_index_of_line(line) else {
+            return;
+        };
+        let row = self.rows[index];
+        if row.hidden == 0 {
+            return;
+        }
+        if row.expanded {
+            let end_line = line.saturating_add(row.hidden);
+            let mut end = index + 1;
+            while end < self.rows.len() && self.rows[end].line <= end_line {
+                end += 1;
+            }
+            drop(self.rows.drain(index + 1..end));
+            self.rows[index].expanded = false;
+            self.expanded.remove(&line);
+        } else {
+            self.expanded.insert(line);
+            self.rows[index].expanded = true;
+            let mut prev = self.level_at(document, line as usize);
+            let mut children = Vec::new();
+            for child in line as usize + 1..=line as usize + row.hidden() {
+                let text = document.line_str(child).unwrap_or_default();
+                let own = line_level(&text);
+                if own.is_some() {
+                    prev = own;
+                }
+                if own.or(prev).is_none_or(|level| self.filter.contains(level)) {
+                    children.push(Row {
+                        line: child as u32,
+                        hidden: 0,
+                        expanded: false,
+                    });
+                }
+            }
+            let tail = self.rows.split_off(index + 1);
+            self.rows.extend(children);
+            self.rows.extend(tail);
+        }
+    }
+
+    fn row_index_of_line(&self, line: u32) -> Option<usize> {
+        if self.identity {
+            return ((line as usize) < self.built_lines).then_some(line as usize);
+        }
+        let index = self.rows.partition_point(|row| row.line < line);
+        (self.rows.get(index).map(|row| row.line) == Some(line)).then_some(index)
+    }
+
+    /// Effective level at `line`: its own token, else the closest one before.
+    fn level_at(&self, document: &Document, line: usize) -> Option<LogLevel> {
+        let own = document.line_str(line).and_then(|text| line_level(&text));
+        own.or_else(|| {
+            (0..line).rev().find_map(|index| {
+                document
+                    .line_str(index)
+                    .and_then(|text| line_level(&text))
+            })
+        })
+    }
+
+    fn frame_like(&self, text: &str) -> bool {
+        if numbered_frame_re().is_match(text) {
+            return self.rust_backtrace;
+        }
+        is_stack_frame(text)
+            || (self.prev_was_frame && text.starts_with(char::is_whitespace))
+            || (self.go_trace && go_call_re().is_match(text.trim()))
+    }
+
     fn push_line(&mut self, document: &Document, line: usize) {
         let text = document.line_str(line).unwrap_or_default();
         let own = line_level(&text);
@@ -192,16 +316,102 @@ impl RowMap {
             self.prev_level = own;
         }
         let effective = own.or(self.prev_level);
-        let visible = effective.map_or(true, |level| self.filter.contains(level));
-        if visible {
+        let visible = effective.is_none_or(|level| self.filter.contains(level));
+        self.built_lines = line + 1;
+
+        if self.collapse {
+            self.push_grouped(&text, line as u32, visible);
+        } else if visible {
             self.rows.push(Row {
                 line: line as u32,
                 hidden: 0,
                 expanded: false,
             });
         }
-        self.built_lines = line + 1;
     }
+
+    /// Feed one line into the stack grouping state machine.
+    fn push_grouped(&mut self, text: &str, line_no: u32, visible: bool) {
+        let trimmed = text.trim();
+
+        if trimmed.is_empty() {
+            self.group = None;
+            self.go_trace = false;
+            self.rust_backtrace = false;
+            self.prev_was_frame = false;
+        }
+        if trimmed.starts_with("goroutine ") {
+            self.group = None;
+            self.go_trace = true;
+        }
+        if trimmed.starts_with("stack backtrace") {
+            self.rust_backtrace = true;
+        }
+
+        if self.frame_like(text) {
+            self.prev_was_frame = true;
+            if let Some(header) = self.group {
+                if let Some(index) = self.row_index_of_line(header) {
+                    self.rows[index].hidden += 1;
+                    if self.rows[index].expanded && visible {
+                        self.rows.push(Row {
+                            line: line_no,
+                            hidden: 0,
+                            expanded: false,
+                        });
+                    }
+                    return;
+                }
+                self.group = None;
+            }
+            let adjacent = self
+                .rows
+                .last()
+                .filter(|row| row.hidden == 0 && row.line() + 1 == line_no as usize)
+                .map(|row| row.line() as u32);
+            if let Some(header) = adjacent {
+                let index = self.rows.len() - 1;
+                self.rows[index].hidden = 1;
+                self.rows[index].expanded = self.expanded.contains(&header);
+                self.group = Some(header);
+                if self.rows[index].expanded && visible {
+                    self.rows.push(Row {
+                        line: line_no,
+                        hidden: 0,
+                        expanded: false,
+                    });
+                }
+            } else if visible {
+                self.rows.push(Row {
+                    line: line_no,
+                    hidden: 0,
+                    expanded: self.expanded.contains(&line_no),
+                });
+                self.group = Some(line_no);
+            }
+            return;
+        }
+
+        self.prev_was_frame = false;
+        self.group = None;
+        if visible {
+            self.rows.push(Row {
+                line: line_no,
+                hidden: 0,
+                expanded: false,
+            });
+        }
+    }
+}
+
+fn numbered_frame_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"^\s*[0-9]+:\s").expect("numbered frame regex"))
+}
+
+fn go_call_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"^[\w.$*<>\[\]/]+\(.*\)$").expect("go call regex"))
 }
 
 #[cfg(test)]
@@ -268,5 +478,199 @@ mod tests {
         assert_eq!(rows.line_at(1), 3);
         assert!(rows.is_visible(0) && !rows.is_visible(1) && rows.is_visible(3));
         assert_eq!(rows.row_for_line(99), rows.len() - 1);
+    }
+
+    #[test]
+    fn java_trace_collapses_under_its_header() {
+        let document = log_document(&[
+            "2026-01-01 10:00:00 ERROR request failed",
+            "java.lang.IllegalStateException: boom",
+            "\tat com.example.Foo.bar(Foo.java:42)",
+            "\tat com.example.Baz.qux(Baz.java:7)",
+            "\t... 23 more",
+            "2026-01-01 10:00:01 INFO next",
+        ]);
+        let mut rows = RowMap::new();
+        rows.set_collapse(true);
+        rows.rebuild(&document);
+
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows.line_at(0), 0);
+        assert_eq!(rows.line_at(1), 1);
+        assert_eq!(rows.row(1).unwrap().hidden(), 3);
+        assert_eq!(rows.line_at(2), 5);
+    }
+
+    #[test]
+    fn expand_then_collapse_round_trips() {
+        let document = log_document(&[
+            "ERROR boom",
+            "\tat a.b(C.java:1)",
+            "\tat d.e(F.java:2)",
+            "INFO next",
+        ]);
+        let mut rows = RowMap::new();
+        rows.set_collapse(true);
+        rows.rebuild(&document);
+        assert_eq!(rows.len(), 2); // ERROR header with 2 hidden lines, INFO
+
+        rows.toggle_expanded(&document, 0);
+        assert_eq!(rows.len(), 4);
+        assert_eq!(
+            (0..rows.len()).map(|i| rows.line_at(i)).collect::<Vec<_>>(),
+            vec![0, 1, 2, 3]
+        );
+
+        rows.toggle_expanded(&document, 0);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows.row(0).unwrap().hidden(), 2);
+    }
+
+    #[test]
+    fn append_extends_the_open_group() {
+        let mut document = log_document(&["ERROR boom", "\tat a.b(C.java:1)"]);
+        let mut rows = RowMap::new();
+        rows.set_collapse(true);
+        rows.rebuild(&document);
+        assert_eq!(rows.row(0).unwrap().hidden(), 1);
+
+        let offset = document.buffered_end();
+        document.append_chunk(offset, b"\n\tat d.e(F.java:2)");
+        rows.append(&document);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows.row(0).unwrap().hidden(), 2);
+    }
+
+    #[test]
+    fn python_traceback_keeps_exception_line_visible() {
+        let document = log_document(&[
+            "ERROR Traceback (most recent call last):",
+            "  File \"/app/x.py\", line 3, in <module>",
+            "    main()",
+            "  File \"/app/x.py\", line 9, in main",
+            "    raise ValueError('bad')",
+            "ValueError: bad",
+            "INFO next",
+        ]);
+        let mut rows = RowMap::new();
+        rows.set_collapse(true);
+        rows.rebuild(&document);
+
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows.line_at(0), 0);
+        assert_eq!(rows.row(0).unwrap().hidden(), 4);
+        assert_eq!(rows.line_at(1), 5);
+        assert_eq!(rows.line_at(2), 6);
+    }
+
+    #[test]
+    fn rust_backtrace_groups_numbered_frames() {
+        let document = log_document(&[
+            "thread 'main' panicked at src/main.rs:1:2:",
+            "stack backtrace:",
+            "   0: rust_begin_unwind",
+            "   1: core::panicking::panic_fmt",
+            "note: run with `RUST_BACKTRACE=1`",
+        ]);
+        let mut rows = RowMap::new();
+        rows.set_collapse(true);
+        rows.rebuild(&document);
+
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows.row(1).unwrap().hidden(), 2);
+        assert_eq!(rows.line_at(2), 4);
+    }
+
+    #[test]
+    fn go_goroutine_groups_call_lines() {
+        let document = log_document(&[
+            "goroutine 1 [running]:",
+            "main.main()",
+            "\t/app/main.go:10 +0x20",
+            "",
+            "INFO next",
+        ]);
+        let mut rows = RowMap::new();
+        rows.set_collapse(true);
+        rows.rebuild(&document);
+
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows.row(0).unwrap().hidden(), 2);
+        assert_eq!(rows.line_at(1), 3);
+    }
+
+    #[test]
+    fn new_goroutine_starts_new_group() {
+        let document = log_document(&[
+            "goroutine 1 [running]:",
+            "main.main()",
+            "goroutine 2 [chan receive]:",
+            "main.other()",
+        ]);
+        let mut rows = RowMap::new();
+        rows.set_collapse(true);
+        rows.rebuild(&document);
+
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows.row(0).unwrap().hidden(), 1);
+        assert_eq!(rows.row(1).unwrap().hidden(), 1);
+        assert_eq!(rows.line_at(1), 2);
+    }
+
+    #[test]
+    fn plain_text_is_not_grouped() {
+        let document = log_document(&["# Title", "Some paragraph", "  - bullet", "More text"]);
+        let mut rows = RowMap::new();
+        rows.set_collapse(true);
+        rows.rebuild(&document);
+
+        assert!(!rows.is_identity());
+        assert_eq!(rows.len(), 4);
+        assert!((0..rows.len()).all(|i| rows.row(i).unwrap().hidden() == 0));
+    }
+
+    #[test]
+    fn filter_and_collapse_compose() {
+        let document = log_document(&[
+            "INFO a",
+            "ERROR boom",
+            "\tat X.y(Z.java:1)",
+            "\tat Q.w(R.java:2)",
+            "DEBUG d",
+            "INFO e",
+        ]);
+        let mut rows = RowMap::new();
+        let mut mask = LevelMask::NONE;
+        mask.toggle(LogLevel::Error);
+        rows.set_filter(mask);
+        rows.set_collapse(true);
+        rows.rebuild(&document);
+
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows.line_at(0), 1);
+        assert_eq!(rows.row(0).unwrap().hidden(), 2);
+
+        rows.toggle_expanded(&document, 1);
+        assert_eq!(rows.len(), 3);
+        assert_eq!(
+            (0..rows.len()).map(|i| rows.line_at(i)).collect::<Vec<_>>(),
+            vec![1, 2, 3]
+        );
+    }
+
+    #[test]
+    fn expanded_groups_survive_a_rebuild_from_snapshot() {
+        let document = log_document(&["ERROR boom", "\tat a.b(C.java:1)", "INFO next"]);
+        let mut rows = RowMap::new();
+        rows.set_collapse(true);
+        rows.rebuild(&document);
+        rows.toggle_expanded(&document, 0);
+        assert_eq!(rows.len(), 3);
+
+        let mut snapshot = rows.snapshot_for_rebuild();
+        snapshot.rebuild(&document);
+        assert_eq!(snapshot.len(), 3);
+        assert!(snapshot.row(0).unwrap().expanded());
+        assert_eq!(snapshot.row(0).unwrap().hidden(), 1);
     }
 }

@@ -29,6 +29,12 @@ pub fn line_level(line: &str) -> Option<LogLevel> {
         .and_then(|hit| level_from_token(hit.as_str()))
 }
 
+/// Whether the line looks like a stack frame or trace header. The viewer's
+/// row grouping uses this to fold traces; the highlighter colours them too.
+pub fn is_stack_frame(line: &str) -> bool {
+    stack_re().is_match(line)
+}
+
 impl LineHighlighter for LogHighlighter {
     fn highlight(
         &self,
@@ -167,7 +173,9 @@ fn stack_re() -> &'static Regex {
             r"|(?:^\s*Traceback\b)",
             r"|(?:panicked at\s+\S+:[0-9]+:[0-9]+)",
             r"|(?:^\s*goroutine\s+[0-9]+\s+\[[^\]]*\]\s*:)",
-            r"|(?:^\s*Caused by:)"
+            r"|(?:^\s*Caused by:)",
+            r"|(?:^\s*[0-9]+:\s)",
+            r"|(?:^\s+\S+\.go:[0-9]+)"
         ))
         .expect("stack regex")
     })
