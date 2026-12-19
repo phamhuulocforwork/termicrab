@@ -5,7 +5,7 @@ use std::{
     ops::Range,
     sync::{
         atomic::{AtomicU64, Ordering},
-        Arc,
+        Arc, RwLock,
     },
 };
 
@@ -36,8 +36,8 @@ use super::editor_caret::{
 use super::editor_line::{EditorLineText, EditorPointerState};
 use crate::{
     editor::{
-        Document, HighlightColors, HighlightContext, LineHighlighter, LogLevel, SearchMatch,
-        TailAction,         compile_search_pattern,
+        Document, HighlightColors, HighlightContext, LineHighlighter, LogLevel, RowMap,
+        SearchMatch, TailAction, compile_search_pattern,
         document::{LOAD_CONCURRENCY, plan_tail_action, ranges_for},
         find_json_spans, find_matches, line_level,
     },
@@ -97,6 +97,35 @@ fn row_tint(
     }
 }
 
+/// Short label of the filter chip a severity bucket belongs to.
+fn level_chip_label(level: LogLevel) -> &'static str {
+    match level {
+        LogLevel::Trace => "TRACE",
+        LogLevel::Debug => "DEBUG",
+        LogLevel::Info | LogLevel::Notice => "INFO",
+        LogLevel::Warn => "WARN",
+        LogLevel::Error | LogLevel::Critical => "ERROR",
+    }
+}
+
+fn level_chip_color(level: LogLevel, danger: Hsla, warning: Hsla, info: Hsla, muted: Hsla) -> Hsla {
+    match level {
+        LogLevel::Trace | LogLevel::Debug => muted,
+        LogLevel::Info | LogLevel::Notice => info,
+        LogLevel::Warn => warning,
+        LogLevel::Error | LogLevel::Critical => danger,
+    }
+}
+
+/// Footer line count: unchanged when nothing is filtered or collapsed.
+fn count_label(visible: usize, total: usize) -> String {
+    if visible == total {
+        format!("{total} lines")
+    } else {
+        format!("{visible} of {total} lines")
+    }
+}
+
 struct HighlightCandidate {
     range: Range<usize>,
     style: HighlightStyle,
@@ -149,7 +178,9 @@ fn merge_line_highlights(
 
 #[allow(clippy::too_many_arguments)]
 fn line_row(
-    ix: usize,
+    doc_line: usize,
+    hidden: usize,
+    expanded: bool,
     document: &Document,
     highlighter: &dyn LineHighlighter,
     highlight_colors: HighlightColors,
@@ -169,9 +200,9 @@ fn line_row(
     wrap: bool,
     _reveal_match: Option<Range<usize>>,
 ) -> impl IntoElement {
-    let text = document.line_str(ix).unwrap_or_default();
+    let text = document.line_str(doc_line).unwrap_or_default();
     let level = line_level(&text);
-    let previous_level = ix
+    let previous_level = doc_line
         .checked_sub(1)
         .and_then(|prev| document.line_str(prev))
         .as_deref()
@@ -181,13 +212,14 @@ fn line_row(
         previous_level,
     };
     let syntax = highlighter.highlight(&text, &mut row_ctx);
-    let search = match_styles.get(&ix).map(Vec::as_slice).unwrap_or(&[]);
+    let search = match_styles.get(&doc_line).map(Vec::as_slice).unwrap_or(&[]);
     let spans = merge_line_highlights(syntax, search);
-    let line_selection = caret.and_then(|selection| selection_range_on_line(document, selection, ix));
-    let caret_at = caret.and_then(|selection| caret_offset_on_line(selection, ix));
+    let line_selection =
+        caret.and_then(|selection| selection_range_on_line(document, selection, doc_line));
+    let caret_at = caret.and_then(|selection| caret_offset_on_line(selection, doc_line));
     let line = EditorLineText::new(
-        ("editor-line", ix),
-        ix,
+        ("editor-line", doc_line),
+        doc_line,
         text.clone(),
         pointer,
         {
@@ -233,22 +265,43 @@ fn line_row(
     if let Some(color) = accent {
         row = row.border_l(px(3.)).border_color(color);
     }
-    row.child(
-        div()
-            .w(px(48.))
-            .flex_shrink_0()
-            .text_right()
-            .text_xs()
-            .text_color(muted)
-            .child(format!("{}", ix + 1)),
-    )
-    .child(
-        div()
-            .when(wrap, |d| d.flex_1().min_w_0().whitespace_normal())
-            .when(!wrap, |d| d.overflow_hidden().whitespace_nowrap())
-            .cursor_text()
-            .child(line),
-    )
+    row = row
+        .child(
+            div()
+                .w(px(48.))
+                .flex_shrink_0()
+                .text_right()
+                .text_xs()
+                .text_color(muted)
+                .child(format!("{}", doc_line + 1)),
+        )
+        .child(
+            div()
+                .when(wrap, |d| d.flex_1().min_w_0().whitespace_normal())
+                .when(!wrap, |d| d.overflow_hidden().whitespace_nowrap())
+                .cursor_text()
+                .child(line),
+        );
+    if hidden > 0 {
+        let editor = editor.clone();
+        row = row.child(
+            div()
+                .id(("group-toggle", doc_line))
+                .flex_shrink_0()
+                .text_xs()
+                .text_color(muted)
+                .cursor_pointer()
+                .hover(|style| style.text_color(caret_color))
+                .child(format!(
+                    "{} {hidden} lines",
+                    if expanded { "▾" } else { "▸" }
+                ))
+                .on_click(move |_, _, cx| {
+                    editor.update(cx, |view, cx| view.toggle_group(doc_line, cx));
+                }),
+        );
+    }
+    row
 }
 
 fn span_at_offset(spans: &[Range<usize>], offset: usize) -> Option<Range<usize>> {
@@ -300,6 +353,11 @@ enum TailPoll {
 pub struct EditorView {
     client: SftpClient,
     document: Arc<Document>,
+    /// Visible-row mapping (level filter + stack groups) over `document`.
+    /// Retained render closures share it, so updates swap it under a lock
+    /// instead of cloning the whole map per frame.
+    rows: Arc<RwLock<RowMap>>,
+    rows_generation: u64,
     highlighter: Arc<dyn LineHighlighter>,
     search_input: Entity<InputState>,
     matches: Vec<SearchMatch>,
@@ -376,6 +434,8 @@ impl EditorView {
         let mut this = Self {
             client,
             document: Arc::new(Document::new(path.clone())),
+            rows: Arc::new(RwLock::new(RowMap::new())),
+            rows_generation: 0,
             highlighter,
             search_input,
             matches: Vec::new(),
@@ -427,8 +487,26 @@ impl EditorView {
         cx.notify();
     }
 
+    fn rows_read(&self) -> std::sync::RwLockReadGuard<'_, RowMap> {
+        self.rows
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn rows_write(&self) -> std::sync::RwLockWriteGuard<'_, RowMap> {
+        self.rows
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Number of rows the list shows: document lines minus filtered and
+    /// collapsed ones.
+    fn visible_count(&self) -> usize {
+        self.rows_read().len()
+    }
+
     fn scroll_to_last(&self) {
-        let count = self.document.line_count();
+        let count = self.visible_count();
         if self.soft_wrap {
             self.list_state.scroll_to_end();
         } else {
@@ -439,17 +517,86 @@ impl EditorView {
 
     /// Reveal a document line in whichever list mode is active.
     fn scroll_to_line(&self, line: usize, strategy: ScrollStrategy) {
+        let row = self.rows_read().row_for_line(line);
         if self.soft_wrap {
-            self.list_state.scroll_to_reveal_item(line);
+            self.list_state.scroll_to_reveal_item(row);
         } else {
-            self.scroll.scroll_to_item(line, strategy);
+            self.scroll.scroll_to_item(row, strategy);
         }
     }
 
     fn toggle_soft_wrap(&mut self, cx: &mut Context<Self>) {
         self.soft_wrap = !self.soft_wrap;
         // The wrapped list measures items itself; reset so heights are fresh.
-        self.list_state.reset(self.document.line_count());
+        self.list_state.reset(self.visible_count());
+        cx.notify();
+    }
+
+    /// Re-sync the wrapped list and the scroll cursor with the row count.
+    fn sync_list_state(&mut self) {
+        let count = self.visible_count();
+        self.list_state.reset(count);
+        self.scroll_top_line = self.scroll_top_line.min(count.saturating_sub(1));
+        if self.follow {
+            self.scroll_to_last();
+        }
+    }
+
+    /// Rebuild the row mapping on a blocking thread; a stale result is dropped
+    /// by the generation check. The identity mapping (no filter, no collapse)
+    /// is O(1) and stays on the foreground.
+    fn rebuild_rows(&mut self, cx: &mut Context<Self>) {
+        self.rows_generation = self.rows_generation.wrapping_add(1);
+        let generation = self.rows_generation;
+        let mut map = self.rows_read().snapshot_for_rebuild();
+        if map.would_be_identity() {
+            map.rebuild(&self.document);
+            *self.rows_write() = map;
+            self.sync_list_state();
+            cx.notify();
+            return;
+        }
+        let document = self.document.clone();
+        cx.spawn(async move |this, cx| {
+            let built = tokio::task::spawn_blocking(move || {
+                map.rebuild(&document);
+                map
+            })
+            .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.rows_generation != generation {
+                    return;
+                }
+                if let Ok(mut map) = built {
+                    // The document may have grown while the map was built.
+                    map.append(&this.document);
+                    *this.rows_write() = map;
+                    this.sync_list_state();
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn set_level_filter(&mut self, level: LogLevel, cx: &mut Context<Self>) {
+        {
+            let mut rows = self.rows_write();
+            let mut filter = rows.filter();
+            filter.toggle(level);
+            rows.set_filter(filter);
+        }
+        self.rebuild_rows(cx);
+    }
+
+    fn set_collapse(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.rows_write().set_collapse(on);
+        self.rebuild_rows(cx);
+    }
+
+    fn toggle_group(&mut self, line: usize, cx: &mut Context<Self>) {
+        self.rows_write().toggle_expanded(&self.document, line);
+        self.sync_list_state();
         cx.notify();
     }
 
@@ -622,6 +769,7 @@ impl EditorView {
                         this.document = Arc::new(document);
                         this.loaded = true;
                         this.invalidate_json_cache();
+                        this.rebuild_rows(cx);
                     }
                     Ok(Err(error)) => this.notify_error(error.to_string(), cx),
                     Err(error) => this.notify_error(error.to_string(), cx),
@@ -687,6 +835,7 @@ impl EditorView {
                             document.follow = this.follow;
                             this.document = Arc::new(document);
                             this.invalidate_json_cache();
+                            this.rebuild_rows(cx);
                             this.scroll_to_last();
                             cx.notify();
                         }
@@ -803,7 +952,7 @@ impl EditorView {
             self.list_state.scroll_by(distance);
             self.scroll_top_line = self.list_state.logical_scroll_top().item_ix;
         } else {
-            let max = self.document.line_count().saturating_sub(1);
+            let max = self.visible_count().saturating_sub(1);
             let next = if direction < 0 {
                 self.scroll_top_line.saturating_sub(page)
             } else {
@@ -1023,6 +1172,11 @@ impl Render for EditorView {
             });
         }
         let line_count = self.document.line_count();
+        let row_count = self.visible_count();
+        let (level_filter, collapse_rows) = {
+            let rows = self.rows_read();
+            (rows.filter(), rows.collapse())
+        };
         let theme = cx.theme();
         let is_dark = theme.is_dark();
         let danger = theme.danger;
@@ -1149,6 +1303,37 @@ impl Render for EditorView {
                     .child("Read-only"),
             );
         }
+        let mut level_chips = h_flex().items_center().gap(px(2.));
+        for (index, level) in [
+            LogLevel::Trace,
+            LogLevel::Debug,
+            LogLevel::Info,
+            LogLevel::Warn,
+            LogLevel::Error,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let enabled = level_filter.contains(level);
+            let color = level_chip_color(level, danger, warning, info, muted);
+            level_chips = level_chips.child(
+                div()
+                    .id(("editor-level", index))
+                    .cursor_pointer()
+                    .rounded(px(3.))
+                    .px(px(4.))
+                    .py(px(1.))
+                    .text_xs()
+                    .when(enabled, |chip| chip.text_color(color).bg(color.opacity(0.12)))
+                    .when(!enabled, |chip| chip.text_color(muted.opacity(0.6)))
+                    .hover(|chip| chip.bg(color.opacity(0.08)))
+                    .child(level_chip_label(level))
+                    .on_click(
+                        cx.listener(move |this, _, _, cx| this.set_level_filter(level, cx)),
+                    ),
+            );
+        }
+        toolbar = toolbar.child(level_chips);
         toolbar = toolbar
             .child(
                 div()
@@ -1182,6 +1367,22 @@ impl Render for EditorView {
                     .on_click(cx.listener(|this, _, _, cx| this.toggle_soft_wrap(cx))),
             )
             .child(
+                Button::new("editor-collapse")
+                    .icon(IconName::ChevronDown)
+                    .tooltip(if collapse_rows {
+                        "Showing every line — click to collapse stack traces"
+                    } else {
+                        "Collapse stack traces into one row"
+                    })
+                    .when(!collapse_rows, |button| button.ghost())
+                    .cursor_pointer()
+                    .compact()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        let on = !this.rows_read().collapse();
+                        this.set_collapse(on, cx);
+                    })),
+            )
+            .child(
                 Button::new("editor-download")
                     .icon(gpui_kit::assets::IconName::Download)
                     .tooltip("Download")
@@ -1191,23 +1392,32 @@ impl Render for EditorView {
                     .on_click(cx.listener(|this, _, _, cx| this.download(cx))),
             );
 
+        let rows = self.rows.clone();
         let render_row = move |ix: usize| -> AnyElement {
+            let (doc_line, hidden, expanded) = rows
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .row(ix)
+                .map(|row| (row.line(), row.hidden(), row.expanded()))
+                .unwrap_or((ix, 0, false));
             let reveal_match = current_hit
-                .filter(|hit| hit.line == ix)
+                .filter(|hit| hit.line == doc_line)
                 .map(|hit| hit.start..hit.end);
             let json_hover_span = json_modifier
                 .then(|| {
                     let point = hover?;
-                    if point.line != ix {
+                    if point.line != doc_line {
                         return None;
                     }
                     json_spans
-                        .get(&ix)
+                        .get(&doc_line)
                         .and_then(|spans| span_at_offset(spans, point.offset))
                 })
                 .flatten();
             line_row(
-                ix,
+                doc_line,
+                hidden,
+                expanded,
                 &document,
                 highlighter.as_ref(),
                 highlight_colors,
@@ -1235,7 +1445,7 @@ impl Render for EditorView {
                 .flex_1()
                 .into_any_element()
         } else {
-        let mut list = gpui_kit::gpui::uniform_list("editor-lines", line_count, move |visible, _window, _cx| {
+        let mut list = gpui_kit::gpui::uniform_list("editor-lines", row_count, move |visible, _window, _cx| {
             visible.map(&render_row).collect::<Vec<_>>()
         })
         .flex_1()
@@ -1263,7 +1473,7 @@ impl Render for EditorView {
                 this.scroll_top_line =
                     this.scroll_top_line.saturating_sub((-lines) as usize);
             } else if lines > 0. {
-                let max = this.document.line_count().saturating_sub(1);
+                let max = this.visible_count().saturating_sub(1);
                 this.scroll_top_line =
                     (this.scroll_top_line + lines as usize).min(max);
             }
@@ -1408,7 +1618,10 @@ impl Render for EditorView {
                     div()
                         .text_xs()
                         .text_color(muted)
-                        .child(format!("{line_count} lines · {total_len} bytes")),
+                        .child(format!(
+                            "{} · {total_len} bytes",
+                            count_label(row_count, line_count)
+                        )),
                 ),
         );
         root
@@ -1439,6 +1652,12 @@ mod tests {
         assert!(follow_after_scroll(true, 5));
         assert!(!follow_after_scroll(true, -1));
         assert!(!follow_after_scroll(false, 5));
+    }
+
+    #[test]
+    fn count_label_reports_filtered_rows() {
+        assert_eq!(count_label(10, 10), "10 lines");
+        assert_eq!(count_label(3, 10), "3 of 10 lines");
     }
 
     #[test]
