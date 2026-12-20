@@ -4,21 +4,24 @@ use gpui_kit::assets::IconName as AssetIconName;
 use gpui_kit::base::{Scrollbar, ScrollbarMode};
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::checkbox::Checkbox;
+use gpui_kit::component::combobox::{Combobox, ComboboxEvent, ComboboxState};
+use gpui_kit::component::tag::Tag;
 use gpui_kit::component::input::{Escape, Input, InputEvent, InputState, NumberInput};
 use gpui_kit::component::popover::Popover;
-use gpui_kit::component::searchable_list::SearchableVec;
+use gpui_kit::component::searchable_list::{
+    SearchableListChange, SearchableListDelegate, SearchableListItem, SearchableVec,
+};
 use gpui_kit::component::select::{Select, SelectEvent, SelectState};
 use gpui_kit::component::separator::Separator;
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{
-    ActiveTheme, Disableable, Icon, IconName, IndexPath, Selectable, h_flex, v_flex,
+    ActiveTheme, Disableable, Icon, IconName, IndexPath, Selectable, Sizable, h_flex, v_flex,
 };
 use gpui_kit::gpui::prelude::*;
 use gpui_kit::gpui::{
     Anchor, AnyElement, App, Context, Entity, EventEmitter, FocusHandle, FontWeight, Hsla,
-    KeyDownEvent, Keystroke, Render, ScrollHandle, StatefulInteractiveElement, Window, div, px,
-    relative,
+    KeyDownEvent, Keystroke, Render, ScrollHandle, SharedString, StatefulInteractiveElement, Task,
+    WeakEntity, Window, div, px, relative,
 };
 use uuid::Uuid;
 
@@ -78,6 +81,7 @@ struct MacroDraft {
     steps: Vec<MacroStepDraft>,
     scope_global: bool,
     hosts: Vec<Uuid>,
+    scope_picker: Entity<ComboboxState<MacroScopeOptions>>,
 }
 
 #[derive(Clone)]
@@ -116,6 +120,237 @@ impl IntoElement for PopoverTrigger {
 }
 
 const UI_FONT_DEFAULT_LABEL: &str = "System default";
+const MACRO_FILTER_ALL: &str = "All hosts";
+const MACRO_FILTER_GLOBAL_ONLY: &str = "Global only";
+const MACRO_SCOPE_GLOBAL_LABEL: &str = "Global (all hosts)";
+
+#[derive(Clone)]
+struct MacroScopeOption {
+    id: Option<Uuid>,
+    name: String,
+}
+
+impl SearchableListItem for MacroScopeOption {
+    type Value = Option<Uuid>;
+
+    fn title(&self) -> SharedString {
+        SharedString::from(self.name.as_str())
+    }
+
+    fn value(&self) -> &Self::Value {
+        &self.id
+    }
+}
+
+struct MacroScopeOptions {
+    items: Vec<MacroScopeOption>,
+    matched: Vec<usize>,
+}
+
+impl MacroScopeOptions {
+    fn from_vault_hosts(hosts: &[Host]) -> Self {
+        let mut items = vec![MacroScopeOption {
+            id: None,
+            name: MACRO_SCOPE_GLOBAL_LABEL.to_string(),
+        }];
+        items.extend(hosts.iter().map(|host| MacroScopeOption {
+            id: Some(host.id),
+            name: host.name.clone(),
+        }));
+        let matched: Vec<usize> = (0..items.len()).collect();
+        Self { items, matched }
+    }
+
+    fn item_at(&self, item_ix: usize) -> Option<&MacroScopeOption> {
+        self.items.get(item_ix)
+    }
+}
+
+impl SearchableListDelegate for MacroScopeOptions {
+    type Item = MacroScopeOption;
+
+    fn items_count(&self, _: usize) -> usize {
+        self.matched.len()
+    }
+
+    fn item(&self, ix: IndexPath) -> Option<&Self::Item> {
+        self.matched
+            .get(ix.row)
+            .and_then(|&item_ix| self.item_at(item_ix))
+    }
+
+    fn position<V>(&self, value: &V) -> Option<IndexPath>
+    where
+        Self::Item: SearchableListItem<Value = V>,
+        V: PartialEq,
+    {
+        self.matched
+            .iter()
+            .position(|&item_ix| self.item_at(item_ix).is_some_and(|item| item.value() == value))
+            .map(|row| IndexPath::default().row(row))
+    }
+
+    fn perform_search(&mut self, query: &str, _: &mut Window, _: &mut App) -> Task<()> {
+        self.matched = self
+            .items
+            .iter()
+            .enumerate()
+            .filter(|(_, item)| query.is_empty() || item.matches(query))
+            .map(|(ix, _)| ix)
+            .collect();
+        Task::ready(())
+    }
+
+    fn on_will_change(
+        &mut self,
+        selection: &mut Vec<(IndexPath, Self::Item)>,
+        changes: &[SearchableListChange],
+    ) {
+        for change in changes {
+            match change {
+                SearchableListChange::Select { index } => {
+                    let Some(item) = self.item(*index) else {
+                        continue;
+                    };
+                    if !selection
+                        .iter()
+                        .any(|(_, selected)| selected.value() == item.value())
+                    {
+                        selection.push((*index, item.clone()));
+                    }
+                }
+                SearchableListChange::Deselect { index } => {
+                    if let Some(item) = self.item(*index) {
+                        let has_value = selection
+                            .iter()
+                            .any(|(_, selected)| selected.value() == item.value());
+                        if has_value {
+                            selection
+                                .retain(|(_, selected)| selected.value() != item.value());
+                            continue;
+                        }
+                    }
+                    selection.retain(|(selected_ix, _)| selected_ix != index);
+                }
+            }
+        }
+
+        let picked = changes.iter().find_map(|change| match change {
+            SearchableListChange::Select { index } => self.item(*index).map(|item| *item.value()),
+            SearchableListChange::Deselect { .. } => None,
+        });
+
+        let mut values: Vec<Option<Uuid>> = selection.iter().map(|(_, item)| *item.value()).collect();
+        normalize_macro_scope(&mut values, picked);
+
+        selection.clear();
+        for value in values {
+            let Some(ix) = self.position(&value) else {
+                continue;
+            };
+            let Some(item) = self.item(ix) else {
+                continue;
+            };
+            selection.push((ix, item.clone()));
+        }
+    }
+}
+
+/// Keeps macro scope exclusive: Global vs selected hosts, never empty.
+fn normalize_macro_scope(values: &mut Vec<Option<Uuid>>, picked: Option<Option<Uuid>>) {
+    if values.is_empty() {
+        values.push(None);
+        return;
+    }
+
+    match picked {
+        Some(None) => {
+            values.clear();
+            values.push(None);
+        }
+        Some(Some(_)) => {
+            values.retain(|value| value.is_some());
+            if values.is_empty() {
+                values.push(None);
+            }
+        }
+        None => {
+            if values.is_empty() {
+                values.push(None);
+            }
+        }
+    }
+
+    if values.is_empty() {
+        values.push(None);
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MacroHostFilterKind {
+    All,
+    GlobalOnly,
+    Host(Uuid),
+}
+
+fn macro_filter_labels(hosts: &[Host]) -> Vec<String> {
+    let mut labels = vec![
+        MACRO_FILTER_ALL.to_string(),
+        MACRO_FILTER_GLOBAL_ONLY.to_string(),
+    ];
+    labels.extend(hosts.iter().map(|host| host.name.clone()));
+    labels
+}
+
+fn parse_macro_host_filter(label: &str, host_choices: &[(Uuid, String)]) -> MacroHostFilterKind {
+    if label == MACRO_FILTER_ALL {
+        MacroHostFilterKind::All
+    } else if label == MACRO_FILTER_GLOBAL_ONLY {
+        MacroHostFilterKind::GlobalOnly
+    } else if let Some((id, _)) = host_choices.iter().find(|(_, name)| name == label) {
+        MacroHostFilterKind::Host(*id)
+    } else {
+        MacroHostFilterKind::All
+    }
+}
+
+fn macro_visible_in_list(
+    scope_global: bool,
+    hosts: &[Uuid],
+    name: &str,
+    search: &str,
+    filter: MacroHostFilterKind,
+) -> bool {
+    if !search.is_empty() && !name.to_ascii_lowercase().contains(&search.to_ascii_lowercase()) {
+        return false;
+    }
+    match filter {
+        MacroHostFilterKind::All => true,
+        MacroHostFilterKind::GlobalOnly => scope_global,
+        MacroHostFilterKind::Host(host_id) => {
+            scope_global || hosts.contains(&host_id)
+        }
+    }
+}
+
+fn macro_applies_to_summary(scope_global: bool, hosts: &[Uuid], host_choices: &[(Uuid, String)]) -> String {
+    if scope_global {
+        "Applies to: Global".to_string()
+    } else if hosts.is_empty() {
+        "Applies to: (no hosts)".to_string()
+    } else {
+        let names: Vec<&str> = hosts
+            .iter()
+            .filter_map(|host_id| {
+                host_choices
+                    .iter()
+                    .find(|(id, _)| id == host_id)
+                    .map(|(_, name)| name.as_str())
+            })
+            .collect();
+        format!("Applies to: {}", names.join(", "))
+    }
+}
 
 pub struct SettingsView {
     vault: Vault,
@@ -144,6 +379,8 @@ pub struct SettingsView {
     host_sftp_enabled: bool,
     host_read_only: bool,
     macro_drafts: Vec<MacroDraft>,
+    macro_search: Entity<InputState>,
+    macro_host_filter: Entity<SelectState<SearchableVec<String>>>,
     expanded_macro: Option<usize>,
     autosave_state: AutoSaveState,
     autosave_generation: u64,
@@ -313,6 +550,14 @@ impl SettingsView {
         let focus = cx.focus_handle();
         let scroll_handle = ScrollHandle::default();
 
+        let macro_filter_options = SearchableVec::new(macro_filter_labels(vault.hosts()));
+        let macro_host_filter = cx.new(|cx| {
+            SelectState::new(macro_filter_options, Some(IndexPath::new(0)), window, cx)
+        });
+        let macro_search = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Search macros")
+        });
+
         let mut this = Self {
             vault,
             compact: false,
@@ -383,6 +628,8 @@ impl SettingsView {
             host_sftp_enabled: true,
             host_read_only: true,
             macro_drafts: Vec::new(),
+            macro_search,
+            macro_host_filter,
             expanded_macro: None,
             autosave_state: AutoSaveState::Idle,
             autosave_generation: 0,
@@ -405,6 +652,77 @@ impl SettingsView {
         ] {
             this.watch_input(input, cx);
         }
+        let macro_search_entity = this.macro_search.clone();
+        cx.subscribe(&macro_search_entity, |this, _, event, cx| {
+            if matches!(event, InputEvent::Change) {
+                if let Some(mi) = this.expanded_macro {
+                    let query = this.macro_search.read(cx).value().trim().to_string();
+                    let label = this
+                        .macro_host_filter
+                        .read(cx)
+                        .selected_value()
+                        .cloned()
+                        .unwrap_or_else(|| MACRO_FILTER_ALL.to_string());
+                    let host_choices: Vec<(Uuid, String)> = this
+                        .vault
+                        .hosts()
+                        .iter()
+                        .map(|host| (host.id, host.name.clone()))
+                        .collect();
+                    let filter = parse_macro_host_filter(&label, &host_choices);
+                    if let Some(draft) = this.macro_drafts.get(mi) {
+                        let name = draft.name.read(cx).value().trim().to_string();
+                        if !macro_visible_in_list(
+                            draft.scope_global,
+                            &draft.hosts,
+                            &name,
+                            &query,
+                            filter,
+                        ) {
+                            this.expanded_macro = None;
+                            this.macro_edit_baseline = None;
+                        }
+                    }
+                }
+                cx.notify();
+            }
+        })
+        .detach();
+        cx.subscribe(&this.macro_host_filter, |this, _, event, cx| {
+            if matches!(event, SelectEvent::Confirm(_)) {
+                if let Some(mi) = this.expanded_macro {
+                    let query = this.macro_search.read(cx).value().trim().to_string();
+                    let label = this
+                        .macro_host_filter
+                        .read(cx)
+                        .selected_value()
+                        .cloned()
+                        .unwrap_or_else(|| MACRO_FILTER_ALL.to_string());
+                    let host_choices: Vec<(Uuid, String)> = this
+                        .vault
+                        .hosts()
+                        .iter()
+                        .map(|host| (host.id, host.name.clone()))
+                        .collect();
+                    let filter = parse_macro_host_filter(&label, &host_choices);
+                    if let Some(draft) = this.macro_drafts.get(mi) {
+                        let name = draft.name.read(cx).value().trim().to_string();
+                        if !macro_visible_in_list(
+                            draft.scope_global,
+                            &draft.hosts,
+                            &name,
+                            &query,
+                            filter,
+                        ) {
+                            this.expanded_macro = None;
+                            this.macro_edit_baseline = None;
+                        }
+                    }
+                }
+                cx.notify();
+            }
+        })
+        .detach();
         cx.subscribe(&this.ui_font_select, |this, _, event, cx| {
             if matches!(event, SelectEvent::Confirm(_)) {
                 this.schedule_save(cx);
@@ -480,6 +798,69 @@ impl SettingsView {
         cx.notify();
     }
 
+    fn build_macro_scope_picker(
+        &self,
+        scope_global: bool,
+        hosts: &[Uuid],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<ComboboxState<MacroScopeOptions>> {
+        let options = MacroScopeOptions::from_vault_hosts(self.vault.hosts());
+        let selected_indices: Vec<IndexPath> = if scope_global || hosts.is_empty() {
+            options
+                .position(&None)
+                .into_iter()
+                .collect()
+        } else {
+            hosts
+                .iter()
+                .filter_map(|host_id| options.position(&Some(*host_id)))
+                .collect()
+        };
+        cx.new(|cx| {
+            ComboboxState::new(options, selected_indices, window, cx)
+                .multiple(true)
+                .searchable(true)
+        })
+    }
+
+    fn wire_macro_scope_picker(
+        &mut self,
+        picker: &Entity<ComboboxState<MacroScopeOptions>>,
+        macro_id: Uuid,
+        cx: &mut Context<Self>,
+    ) {
+        cx.subscribe(picker, move |this, _, event, cx| {
+            let ComboboxEvent::Change(values) = event else {
+                return;
+            };
+            let Some(draft) = this.macro_drafts.iter_mut().find(|d| d.id == macro_id) else {
+                return;
+            };
+            draft.scope_global = values.contains(&None);
+            draft.hosts = values.iter().filter_map(|value| *value).collect();
+            this.schedule_save(cx);
+            cx.notify();
+        })
+        .detach();
+    }
+
+    fn sync_macro_scope_picker(
+        draft: &mut MacroDraft,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let values: Vec<Option<Uuid>> = if draft.scope_global || draft.hosts.is_empty() {
+            vec![None]
+        } else {
+            draft.hosts.iter().map(|id| Some(*id)).collect()
+        };
+        draft.scope_global = values.contains(&None);
+        draft.scope_picker.update(cx, |picker, cx| {
+            picker.set_selected_values(&values, window, cx);
+        });
+    }
+
     fn build_macro_draft(
         &mut self,
         macro_def: &Macro,
@@ -490,8 +871,11 @@ impl SettingsView {
             MacroScope::Global => (true, Vec::new()),
             MacroScope::Hosts(hosts) => (false, hosts.clone()),
         };
+        let macro_id = macro_def.id;
+        let scope_picker = self.build_macro_scope_picker(scope_global, &hosts, window, cx);
+        self.wire_macro_scope_picker(&scope_picker, macro_id, cx);
         MacroDraft {
-            id: macro_def.id,
+            id: macro_id,
             name: Self::tracked_input(window, cx, |window, cx| {
                 InputState::new(window, cx).default_value(macro_def.name.clone())
             }),
@@ -507,6 +891,7 @@ impl SettingsView {
                 .collect(),
             scope_global,
             hosts,
+            scope_picker,
         }
     }
 
@@ -545,7 +930,15 @@ impl SettingsView {
     }
 
     fn add_macro(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.macro_search.update(cx, |input, cx| {
+            input.set_value(String::new(), window, cx);
+        });
+        self.macro_host_filter.update(cx, |select, cx| {
+            select.set_selected_index(Some(IndexPath::new(0)), window, cx);
+        });
         let id = Uuid::new_v4();
+        let scope_picker = self.build_macro_scope_picker(true, &[], window, cx);
+        self.wire_macro_scope_picker(&scope_picker, id, cx);
         self.macro_drafts.push(MacroDraft {
             id,
             name: Self::tracked_input(window, cx, |window, cx| {
@@ -557,6 +950,7 @@ impl SettingsView {
             steps: Vec::new(),
             scope_global: true,
             hosts: Vec::new(),
+            scope_picker,
         });
         let index = self.macro_drafts.len().saturating_sub(1);
         self.expanded_macro = Some(index);
@@ -911,6 +1305,8 @@ impl SettingsView {
             })
             .collect();
         let id = Uuid::new_v4();
+        let scope_picker = self.build_macro_scope_picker(scope_global, &hosts, window, cx);
+        self.wire_macro_scope_picker(&scope_picker, id, cx);
         self.macro_drafts.push(MacroDraft {
             id,
             name: Self::tracked_input(window, cx, |window, cx| {
@@ -922,6 +1318,7 @@ impl SettingsView {
             steps,
             scope_global,
             hosts,
+            scope_picker,
         });
         let index = self.macro_drafts.len().saturating_sub(1);
         self.expanded_macro = Some(index);
@@ -1502,8 +1899,10 @@ impl Render for SettingsView {
         let two_columns = window.viewport_size().width >= px(1180.) && !self.compact;
         let muted = cx.theme().muted_foreground;
         let danger = cx.theme().danger;
-        let card_background = cx.theme().background;
+        let page_background = cx.theme().background;
+        let card_surface = cx.theme().popover;
         let card_radius = cx.theme().radius_lg;
+        let control_radius = cx.theme().radius;
         let version = env!("CARGO_PKG_VERSION");
         let update_state = update_status::entity(cx).read(cx).state().clone();
         let update_label = match &update_state {
@@ -1526,8 +1925,6 @@ impl Render for SettingsView {
                     .px(px(8.))
                     .py(px(1.))
                     .rounded_full()
-                    .border_1()
-                    .border_color(cx.theme().border)
                     .bg(cx.theme().secondary)
                     .text_xs()
                     .text_color(cx.theme().foreground)
@@ -1584,17 +1981,31 @@ impl Render for SettingsView {
         let term_weight_hint = font_weight_hint(&self.terminal_font_weight.read(cx).value());
         let editor_weight_hint = font_weight_hint(&self.editor_font_weight.read(cx).value());
 
+        let control_surface = |child: gpui_kit::gpui::AnyElement| {
+            div()
+                .rounded(control_radius)
+                .bg(secondary)
+                .child(child)
+                .into_any_element()
+        };
         let step_field = |label: &'static str, input: &Entity<InputState>| {
             v_flex()
                 .gap(px(6.))
                 .child(div().text_xs().text_color(foreground).child(label))
-                .child(Input::new(input).bordered(false))
+                .child(control_surface(
+                    Input::new(input).bordered(false).into_any_element(),
+                ))
         };
         let step_secret_field = |label: &'static str, input: &Entity<InputState>| {
             v_flex()
                 .gap(px(6.))
                 .child(div().text_xs().text_color(foreground).child(label))
-                .child(Input::new(input).mask_toggle().bordered(false))
+                .child(control_surface(
+                    Input::new(input)
+                        .mask_toggle()
+                        .bordered(false)
+                        .into_any_element(),
+                ))
                 .child(
                     div()
                         .text_xs()
@@ -1610,32 +2021,81 @@ impl Render for SettingsView {
             .map(|host| (host.id, host.name.clone()))
             .collect();
 
-        let macro_blocks = self.macro_drafts.iter().enumerate().map(|(mi, draft)| {
+        let macro_search_query = self.macro_search.read(cx).value().trim().to_string();
+        let macro_filter_label = self
+            .macro_host_filter
+            .read(cx)
+            .selected_value()
+            .cloned()
+            .unwrap_or_else(|| MACRO_FILTER_ALL.to_string());
+        let macro_list_filter = parse_macro_host_filter(&macro_filter_label, &host_choices);
+
+        if let Some(mi) = self.expanded_macro {
+            if let Some(draft) = self.macro_drafts.get(mi) {
+                let name = draft.name.read(cx).value().trim().to_string();
+                if !macro_visible_in_list(
+                    draft.scope_global,
+                    &draft.hosts,
+                    &name,
+                    &macro_search_query,
+                    macro_list_filter,
+                ) {
+                    self.expanded_macro = None;
+                    self.macro_edit_baseline = None;
+                }
+            }
+        }
+
+        let macro_visible_count = self
+            .macro_drafts
+            .iter()
+            .filter(|draft| {
+                let name = draft.name.read(cx).value().trim().to_string();
+                macro_visible_in_list(
+                    draft.scope_global,
+                    &draft.hosts,
+                    &name,
+                    &macro_search_query,
+                    macro_list_filter,
+                )
+            })
+            .count();
+
+        let macro_blocks = self
+            .macro_drafts
+            .iter()
+            .enumerate()
+            .filter_map(|(mi, draft)| {
             let expanded = self.expanded_macro == Some(mi);
             let step_count = draft.steps.len();
             let macro_name = draft.name.read(cx).value().trim().to_string();
+            if !macro_visible_in_list(
+                draft.scope_global,
+                &draft.hosts,
+                &macro_name,
+                &macro_search_query,
+                macro_list_filter,
+            ) {
+                return None;
+            }
             let title = if macro_name.is_empty() {
                 "New macro".to_string()
             } else {
                 macro_name
             };
             let description = draft.description.read(cx).value().trim().to_string();
-            let scope_label = if draft.scope_global {
-                "Global".to_string()
-            } else if draft.hosts.is_empty() {
-                "No hosts".to_string()
-            } else {
-                format!(
-                    "{} host{}",
-                    draft.hosts.len(),
-                    if draft.hosts.len() == 1 { "" } else { "s" }
-                )
-            };
+            let summary_line = format!(
+                "{} · {step_count} step{}",
+                macro_applies_to_summary(draft.scope_global, &draft.hosts, &host_choices),
+                if step_count == 1 { "" } else { "s" }
+            );
             let mut block = v_flex()
+                .id(("macro-card", mi))
+                .debug_selector(move || format!("#macro-card-{mi}"))
                 .rounded(cx.theme().radius_lg)
                 .bg(secondary)
                 .border_1()
-                .border_color(border)
+                .border_color(cx.theme().border)
                 .overflow_hidden()
                 .child(
                     h_flex()
@@ -1660,22 +2120,8 @@ impl Render for SettingsView {
                                 .child(
                                     v_flex()
                                         .gap(px(2.))
-                                        .child(
-                                            h_flex()
-                                                .items_center()
-                                                .gap(px(8.))
-                                                .child(div().text_sm().child(title))
-                                                .child(
-                                                    div()
-                                                        .px(px(6.))
-                                                        .py(px(2.))
-                                                        .rounded_full()
-                                                        .bg(primary.opacity(0.15))
-                                                        .text_xs()
-                                                        .text_color(foreground)
-                                                        .child(scope_label),
-                                                ),
-                                        )
+                                        .min_w_0()
+                                        .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(title))
                                         .when(!description.is_empty(), |column| {
                                             column.child(
                                                 div()
@@ -1684,10 +2130,12 @@ impl Render for SettingsView {
                                                     .child(description),
                                             )
                                         })
-                                        .child(div().text_xs().text_color(muted).child(format!(
-                                            "{step_count} step{}",
-                                            if step_count == 1 { "" } else { "s" }
-                                        ))),
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(muted)
+                                                .child(summary_line),
+                                        ),
                                 )
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.toggle_macro(mi, cx);
@@ -1761,8 +2209,7 @@ impl Render for SettingsView {
                                 .gap(px(8.))
                                 .p(px(16.))
                                 .rounded(px(8.))
-                                .border_1()
-                                .border_color(border)
+                                .bg(page_background)
                                 .child(
                                     h_flex()
                                         .items_center()
@@ -1791,7 +2238,7 @@ impl Render for SettingsView {
                                         .child(div().flex_1())
                                         .child(
                                             Button::new(("rm-step", mi * 1000 + si))
-                                                .icon(AssetIconName::Trash)
+                                                .icon(AssetIconName::CircleMinus)
                                                 .tooltip("Remove step")
                                                 .danger()
                                                 .cursor_pointer()
@@ -1829,64 +2276,60 @@ impl Render for SettingsView {
                     items
                 });
 
-                let host_rows =
-                    host_choices
-                        .iter()
-                        .enumerate()
-                        .map(|(hi, (host_id, host_name))| {
-                            let host_id = *host_id;
-                            let host_name = host_name.clone();
-                            Checkbox::new(("macro-host", mi * 1000 + hi))
-                                .label(host_name)
-                                .checked(draft.hosts.contains(&host_id))
-                                .on_change(cx.listener(move |this, checked: &bool, _, cx| {
-                                    let Some(draft) = this.macro_drafts.get_mut(mi) else {
-                                        return;
-                                    };
-                                    set_host_selected(&mut draft.hosts, host_id, *checked);
-                                    this.schedule_save(cx);
-                                    cx.notify();
-                                }))
-                        });
-
-                let global_button = {
-                    let button = Button::new(("macro-scope-global", mi))
-                        .label("Global")
-                        .icon(AssetIconName::Globe)
-                        .compact()
-                        .cursor_pointer()
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if let Some(draft) = this.macro_drafts.get_mut(mi) {
-                                draft.scope_global = true;
-                            }
-                            this.schedule_save(cx);
-                            cx.notify();
-                        }));
-                    if draft.scope_global {
-                        button.primary()
-                    } else {
-                        button.ghost()
-                    }
+                let settings = cx.entity().downgrade();
+                let scope_picker = draft.scope_picker.clone();
+                let scope_pill_theme = MacroScopePillTheme {
+                    bg: card_surface,
+                    fg: foreground,
+                    border,
+                    muted,
                 };
-                let hosts_button = {
-                    let button = Button::new(("macro-scope-hosts", mi))
-                        .label("Selected hosts")
-                        .icon(AssetIconName::Server)
-                        .compact()
-                        .cursor_pointer()
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if let Some(draft) = this.macro_drafts.get_mut(mi) {
-                                draft.scope_global = false;
-                            }
-                            this.schedule_save(cx);
-                            cx.notify();
-                        }));
-                    if draft.scope_global {
-                        button.ghost()
-                    } else {
-                        button.primary()
-                    }
-                };
+                let scope_control = control_surface(
+                    div()
+                        .w_full()
+                        .child(
+                            Combobox::new(&scope_picker)
+                                .placeholder(MACRO_SCOPE_GLOBAL_LABEL)
+                                .search_placeholder("Search hosts")
+                                .appearance(false)
+                                .w_full()
+                                .h_auto()
+                                .py(px(6.))
+                                .px(px(8.))
+                                .render_trigger(move |trigger, _window, _cx| {
+                                    h_flex()
+                                        .flex_wrap()
+                                        .gap(px(6.))
+                                        .children(trigger.selection().iter().enumerate().map(
+                                            |(chi, (_, item))| {
+                                                if item.value().is_none() {
+                                                    macro_scope_pill(
+                                                        mi,
+                                                        chi,
+                                                        SharedString::from("Global"),
+                                                        None,
+                                                        false,
+                                                        scope_pill_theme,
+                                                        settings.clone(),
+                                                    )
+                                                } else {
+                                                    macro_scope_pill(
+                                                        mi,
+                                                        chi,
+                                                        item.title(),
+                                                        *item.value(),
+                                                        true,
+                                                        scope_pill_theme,
+                                                        settings.clone(),
+                                                    )
+                                                }
+                                            },
+                                        ))
+                                        .into_any_element()
+                                }),
+                        )
+                        .into_any_element(),
+                );
 
                 let settings_column = v_flex()
                     .gap(px(12.))
@@ -1904,13 +2347,7 @@ impl Render for SettingsView {
                                 v_flex()
                                     .gap(px(6.))
                                     .child(div().text_sm().text_color(foreground).child("Apply to"))
-                                    .child(
-                                        h_flex()
-                                            .gap(px(4.))
-                                            .flex_wrap()
-                                            .child(global_button)
-                                            .child(hosts_button),
-                                    ),
+                                    .child(scope_control),
                             )
                             .child(
                                 div()
@@ -1919,10 +2356,9 @@ impl Render for SettingsView {
                                     .child(if draft.scope_global {
                                         "Applies to every host, including new ones."
                                     } else {
-                                        "Select the hosts this macro applies to:"
+                                        "Runs only on the selected hosts."
                                     }),
-                            )
-                            .when(!draft.scope_global, |column| column.children(host_rows)),
+                            ),
                     );
 
                 let steps_column = v_flex()
@@ -2009,7 +2445,7 @@ impl Render for SettingsView {
                         .px(px(12.))
                         .pt(px(8.))
                         .pb(px(12.))
-                        .bg(cx.theme().background)
+                        .bg(card_surface)
                         .child(editor_columns)
                         .child(
                             h_flex().justify_end().child(
@@ -2025,7 +2461,7 @@ impl Render for SettingsView {
                         ),
                 );
             }
-            block.into_any_element()
+            Some(block.into_any_element())
         });
 
         let error = self.error.clone().unwrap_or_default();
@@ -2070,7 +2506,7 @@ impl Render for SettingsView {
             v_flex()
                 .gap(px(12.))
                 .p(px(16.))
-                .bg(card_background)
+                .bg(card_surface)
                 .border_1()
                 .border_color(border)
                 .rounded(card_radius)
@@ -2128,8 +2564,11 @@ impl Render for SettingsView {
                         div()
                             .w(px(200.))
                             .flex_shrink_0()
-                            .child(Select::new(&self.theme_select))
-                            .w(px(200.))
+                            .child(control_surface(
+                                Select::new(&self.theme_select)
+                                    .appearance(false)
+                                    .into_any_element(),
+                            ))
                             .into_any_element(),
                     ))
                     .child(Separator::horizontal())
@@ -2140,8 +2579,11 @@ impl Render for SettingsView {
                         div()
                             .w(px(200.))
                             .flex_shrink_0()
-                            .child(Select::new(&self.ui_font_select))
-                            .w(px(200.))
+                            .child(control_surface(
+                                Select::new(&self.ui_font_select)
+                                    .appearance(false)
+                                    .into_any_element(),
+                            ))
                             .into_any_element(),
                     ))
                     .child(Separator::horizontal())
@@ -2150,7 +2592,11 @@ impl Render for SettingsView {
                         None,
                         div()
                             .w(px(140.))
-                            .child(NumberInput::new(&self.ui_font_size))
+                            .child(control_surface(
+                                NumberInput::new(&self.ui_font_size)
+                                    .appearance(false)
+                                    .into_any_element(),
+                            ))
                             .into_any_element(),
                     ))
                     .child(Separator::horizontal())
@@ -2159,7 +2605,11 @@ impl Render for SettingsView {
                         Some(ui_weight_hint),
                         div()
                             .w(px(140.))
-                            .child(NumberInput::new(&self.ui_font_weight))
+                            .child(control_surface(
+                                NumberInput::new(&self.ui_font_weight)
+                                    .appearance(false)
+                                    .into_any_element(),
+                            ))
                             .into_any_element(),
                     ))
                     .child(div().text_xs().text_color(muted)),
@@ -2177,8 +2627,11 @@ impl Render for SettingsView {
                         div()
                             .w(px(200.))
                             .flex_shrink_0()
-                            .child(Select::new(&self.terminal_font_select))
-                            .w(px(200.))
+                            .child(control_surface(
+                                Select::new(&self.terminal_font_select)
+                                    .appearance(false)
+                                    .into_any_element(),
+                            ))
                             .into_any_element(),
                     ))
                     .child(Separator::horizontal())
@@ -2187,7 +2640,11 @@ impl Render for SettingsView {
                         None,
                         div()
                             .w(px(140.))
-                            .child(NumberInput::new(&self.terminal_font_size))
+                            .child(control_surface(
+                                NumberInput::new(&self.terminal_font_size)
+                                    .appearance(false)
+                                    .into_any_element(),
+                            ))
                             .into_any_element(),
                     ))
                     .child(Separator::horizontal())
@@ -2196,7 +2653,11 @@ impl Render for SettingsView {
                         Some(term_weight_hint),
                         div()
                             .w(px(140.))
-                            .child(NumberInput::new(&self.terminal_font_weight))
+                            .child(control_surface(
+                                NumberInput::new(&self.terminal_font_weight)
+                                    .appearance(false)
+                                    .into_any_element(),
+                            ))
                             .into_any_element(),
                     )),
             )
@@ -2213,8 +2674,11 @@ impl Render for SettingsView {
                         div()
                             .w(px(200.))
                             .flex_shrink_0()
-                            .child(Select::new(&self.editor_font_select))
-                            .w(px(200.))
+                            .child(control_surface(
+                                Select::new(&self.editor_font_select)
+                                    .appearance(false)
+                                    .into_any_element(),
+                            ))
                             .into_any_element(),
                     ))
                     .child(Separator::horizontal())
@@ -2223,7 +2687,11 @@ impl Render for SettingsView {
                         None,
                         div()
                             .w(px(140.))
-                            .child(NumberInput::new(&self.editor_font_size))
+                            .child(control_surface(
+                                NumberInput::new(&self.editor_font_size)
+                                    .appearance(false)
+                                    .into_any_element(),
+                            ))
                             .into_any_element(),
                     ))
                     .child(Separator::horizontal())
@@ -2232,7 +2700,11 @@ impl Render for SettingsView {
                         Some(editor_weight_hint),
                         div()
                             .w(px(140.))
-                            .child(NumberInput::new(&self.editor_font_weight))
+                            .child(control_surface(
+                                NumberInput::new(&self.editor_font_weight)
+                                    .appearance(false)
+                                    .into_any_element(),
+                            ))
                             .into_any_element(),
                     ))
                     .child(Separator::horizontal())
@@ -2242,8 +2714,11 @@ impl Render for SettingsView {
                         div()
                             .w(px(200.))
                             .flex_shrink_0()
-                            .child(Select::new(&self.editor_line_height_select))
-                            .w(px(200.))
+                            .child(control_surface(
+                                Select::new(&self.editor_line_height_select)
+                                    .appearance(false)
+                                    .into_any_element(),
+                            ))
                             .into_any_element(),
                     )),
             )
@@ -2267,14 +2742,12 @@ impl Render for SettingsView {
                             .w(px(200.))
                             .px(px(10.))
                             .py(px(6.))
-                            .rounded(cx.theme().radius)
-                            .border_1()
-                            .border_color(if self.recording_shortcut {
-                                primary
+                            .rounded(control_radius)
+                            .bg(if self.recording_shortcut {
+                                primary.opacity(0.15)
                             } else {
-                                border
+                                secondary
                             })
-                            .bg(secondary)
                             .text_sm()
                             .text_color(if self.recording_shortcut {
                                 primary
@@ -2335,6 +2808,7 @@ impl Render for SettingsView {
                                 None,
                                 Switch::new(("palette-action", index))
                                     .checked(enabled)
+                                    .cursor_pointer()
                                     .on_click(cx.listener(move |this, checked: &bool, _, cx| {
                                         this.palette_enabled.insert(id_string.clone(), *checked);
                                         this.schedule_save(cx);
@@ -2362,8 +2836,11 @@ impl Render for SettingsView {
                         div()
                             .w(px(200.))
                             .flex_shrink_0()
-                            .child(Select::new(&self.host_select))
-                            .w(px(200.))
+                            .child(control_surface(
+                                Select::new(&self.host_select)
+                                    .appearance(false)
+                                    .into_any_element(),
+                            ))
                             .into_any_element(),
                     ))
                     .child(setting_row(
@@ -2371,6 +2848,7 @@ impl Render for SettingsView {
                         Some("Show the terminal button on this host's card.".to_string()),
                         Switch::new("host-terminal-enabled")
                             .checked(self.host_terminal_enabled)
+                            .cursor_pointer()
                             .on_click(cx.listener(|this, checked: &bool, _, cx| {
                                 this.host_terminal_enabled = *checked;
                                 this.schedule_save(cx);
@@ -2387,8 +2865,13 @@ impl Render for SettingsView {
                                  shell history."
                                     .to_string(),
                             ),
-                            Input::new(&self.host_terminal_cwd)
+                            div()
                                 .w(px(240.))
+                                .child(control_surface(
+                                    Input::new(&self.host_terminal_cwd)
+                                        .bordered(false)
+                                        .into_any_element(),
+                                ))
                                 .into_any_element(),
                         ))
                     })
@@ -2398,6 +2881,7 @@ impl Render for SettingsView {
                         Some("Show the SFTP button on this host's card.".to_string()),
                         Switch::new("host-sftp-enabled")
                             .checked(self.host_sftp_enabled)
+                            .cursor_pointer()
                             .on_click(cx.listener(|this, checked: &bool, _, cx| {
                                 this.host_sftp_enabled = *checked;
                                 this.schedule_save(cx);
@@ -2409,8 +2893,13 @@ impl Render for SettingsView {
                         card.child(setting_row(
                             "Default SFTP path",
                             Some("Directory opened when the SFTP tab starts.".to_string()),
-                            Input::new(&self.host_sftp_cwd)
+                            div()
                                 .w(px(240.))
+                                .child(control_surface(
+                                    Input::new(&self.host_sftp_cwd)
+                                        .bordered(false)
+                                        .into_any_element(),
+                                ))
                                 .into_any_element(),
                         ))
                     })
@@ -2420,6 +2909,7 @@ impl Render for SettingsView {
                         Some("Open this host's files read-only.".to_string()),
                         Switch::new("host-read-only")
                             .checked(self.host_read_only)
+                            .cursor_pointer()
                             .on_click(cx.listener(|this, checked: &bool, _, cx| {
                                 this.host_read_only = *checked;
                                 this.schedule_save(cx);
@@ -2435,22 +2925,46 @@ impl Render for SettingsView {
                             .id("settings-section-macros")
                             .child(section_title("Macros", muted)),
                     )
-                    .child(div().text_xs().text_color(muted).child(
-                        "Create macros and choose where to apply them. Macros can be \
-                                 applied globally or to specific hosts.",
-                    ))
                     .child(
-                        h_flex().justify_end().child(
-                            Button::new("add-macro")
-                                .label("Add Macro")
-                                .icon(IconName::Plus)
-                                .compact()
-                                .ghost()
-                                .cursor_pointer()
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.add_macro(window, cx);
-                                })),
-                        ),
+                        h_flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .id("macros-search")
+                                    .debug_selector(|| "#macros-search".to_string())
+                                    .child(control_surface(
+                                        Input::new(&self.macro_search)
+                                            .bordered(false)
+                                            .into_any_element(),
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .w(px(180.))
+                                    .flex_shrink_0()
+                                    .id("macros-host-filter")
+                                    .debug_selector(|| "#macros-host-filter".to_string())
+                                    .child(control_surface(
+                                        Select::new(&self.macro_host_filter)
+                                            .appearance(false)
+                                            .into_any_element(),
+                                    )),
+                            )
+                            .child(
+                                Button::new("add-macro")
+                                    .debug_selector(|| "#add-macro".to_string())
+                                    .label("Add Macro")
+                                    .icon(IconName::Plus)
+                                    .primary()
+                                    .compact()
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.add_macro(window, cx);
+                                    })),
+                            ),
                     )
                     .child(v_flex().gap(px(8.)).children(macro_blocks))
                     .when(self.macro_drafts.is_empty(), |card| {
@@ -2460,6 +2974,14 @@ impl Render for SettingsView {
                                 .text_color(muted)
                                 .child("No macros yet. Add one to get started."),
                         )
+                    })
+                    .when(!self.macro_drafts.is_empty() && macro_visible_count == 0, |card| {
+                        card.child(
+                            div()
+                                .text_xs()
+                                .text_color(muted)
+                                .child("No macros match your search or filter."),
+                        )
                     }),
             );
 
@@ -2467,7 +2989,7 @@ impl Render for SettingsView {
             .id("settings-view")
             .debug_selector(|| "#settings-view".to_string())
             .size_full()
-            .bg(cx.theme().popover)
+            .bg(page_background)
             .border_1()
             .border_color(cx.theme().border)
             .overflow_hidden()
@@ -2593,6 +3115,70 @@ impl Render for SettingsView {
         )
     }
 }
+#[derive(Clone, Copy)]
+struct MacroScopePillTheme {
+    bg: Hsla,
+    fg: Hsla,
+    border: Hsla,
+    muted: Hsla,
+}
+
+fn macro_scope_pill(
+    mi: usize,
+    chi: usize,
+    label: SharedString,
+    host_id: Option<Uuid>,
+    removable: bool,
+    theme: MacroScopePillTheme,
+    settings: WeakEntity<SettingsView>,
+) -> AnyElement {
+    let label = label.into_any_element();
+    let pill = Tag::custom(theme.bg, theme.fg, theme.border)
+        .small()
+        .rounded_full();
+    if !removable {
+        return pill.child(label).into_any_element();
+    }
+    let host_id = host_id.expect("removable scope pill needs a host id");
+    pill.child(
+        h_flex()
+            .items_center()
+            .gap(px(4.))
+            .child(label)
+            .child(
+                div()
+                    .id(("macro-scope-pill-rm", mi * 1000 + chi))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .size(px(14.))
+                    .rounded_full()
+                    .text_color(theme.muted)
+                    .hover(|style| style.text_color(theme.fg))
+                    .cursor_pointer()
+                    .child(Icon::new(IconName::Close).size(px(10.)))
+                    .on_click(move |_, window, cx| {
+                        cx.stop_propagation();
+                        settings
+                            .update(cx, |this, cx| {
+                                let Some(draft) = this.macro_drafts.get_mut(mi) else {
+                                    return;
+                                };
+                                set_host_selected(&mut draft.hosts, host_id, false);
+                                if draft.hosts.is_empty() {
+                                    draft.scope_global = true;
+                                }
+                                SettingsView::sync_macro_scope_picker(draft, window, cx);
+                                this.schedule_save(cx);
+                                cx.notify();
+                            })
+                            .ok();
+                    }),
+            ),
+    )
+    .into_any_element()
+}
+
 /// Add or remove one host from a macro's selected-host list.
 fn set_host_selected(hosts: &mut Vec<Uuid>, host_id: Uuid, selected: bool) {
     if selected {
@@ -2704,6 +3290,102 @@ mod tests {
             parse_font_weight_input("500").unwrap(),
             FontWeightSetting::Medium
         );
+    }
+
+    #[test]
+    fn macro_visible_in_list_filters_by_name_and_host() {
+        let lab = Uuid::new_v4();
+        let api = Uuid::new_v4();
+        let hosts = vec![(lab, "LAB".to_string()), (api, "API".to_string())];
+
+        assert!(macro_visible_in_list(
+            true,
+            &[],
+            "Deploy",
+            "",
+            MacroHostFilterKind::All,
+        ));
+        assert!(!macro_visible_in_list(
+            true,
+            &[],
+            "Deploy",
+            "backup",
+            MacroHostFilterKind::All,
+        ));
+        assert!(macro_visible_in_list(
+            true,
+            &[],
+            "Deploy",
+            "DEP",
+            MacroHostFilterKind::All,
+        ));
+        assert!(!macro_visible_in_list(
+            false,
+            &[lab],
+            "Deploy",
+            "",
+            MacroHostFilterKind::GlobalOnly,
+        ));
+        assert!(macro_visible_in_list(
+            false,
+            &[lab],
+            "Deploy",
+            "",
+            MacroHostFilterKind::Host(lab),
+        ));
+        assert!(macro_visible_in_list(
+            true,
+            &[],
+            "Deploy",
+            "",
+            MacroHostFilterKind::Host(lab),
+        ));
+        assert!(!macro_visible_in_list(
+            false,
+            &[api],
+            "Deploy",
+            "",
+            MacroHostFilterKind::Host(lab),
+        ));
+
+        assert_eq!(
+            parse_macro_host_filter(MACRO_FILTER_ALL, &hosts),
+            MacroHostFilterKind::All
+        );
+        assert_eq!(
+            parse_macro_host_filter(MACRO_FILTER_GLOBAL_ONLY, &hosts),
+            MacroHostFilterKind::GlobalOnly
+        );
+        assert_eq!(
+            parse_macro_host_filter("LAB", &hosts),
+            MacroHostFilterKind::Host(lab)
+        );
+        assert_eq!(
+            macro_applies_to_summary(true, &[], &hosts),
+            "Applies to: Global"
+        );
+        assert_eq!(
+            macro_applies_to_summary(false, &[lab, api], &hosts),
+            "Applies to: LAB, API"
+        );
+    }
+
+    #[test]
+    fn normalize_macro_scope_enforces_global_exclusivity() {
+        let lab = Uuid::new_v4();
+        let api = Uuid::new_v4();
+
+        let mut values = vec![Some(lab), Some(api)];
+        normalize_macro_scope(&mut values, Some(None));
+        assert_eq!(values, vec![None]);
+
+        values = vec![None, Some(lab), Some(api)];
+        normalize_macro_scope(&mut values, Some(Some(api)));
+        assert_eq!(values, vec![Some(lab), Some(api)]);
+
+        values = vec![];
+        normalize_macro_scope(&mut values, None);
+        assert_eq!(values, vec![None]);
     }
 
     #[test]

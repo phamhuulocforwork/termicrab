@@ -18,6 +18,7 @@ struct Spec {
     surface: u32,
     /// Hover / selected rows, muted and secondary fills.
     surface_alt: u32,
+    /// Hairline just off `surface`: dark themes add `#050708`, light themes subtract it.
     border: u32,
     muted_foreground: u32,
     accent: u32,
@@ -33,7 +34,7 @@ fn spec(id: ThemeId) -> Spec {
             cursor: 0xfa9457,
             surface: 0xf6f8fa,
             surface_alt: 0xeaeef2,
-            border: 0xd0d7de,
+            border: 0xf1f1f2,
             muted_foreground: 0x656d76,
             accent: 0xfa9457,
             ansi: [
@@ -48,7 +49,7 @@ fn spec(id: ThemeId) -> Spec {
             cursor: 0xfa9457,
             surface: 0x161b22,
             surface_alt: 0x21262d,
-            border: 0x30363d,
+            border: 0x1b222a,
             muted_foreground: 0x8b949e,
             accent: 0xfa9457,
             ansi: [
@@ -63,7 +64,7 @@ fn spec(id: ThemeId) -> Spec {
             cursor: 0xd8dee9,
             surface: 0x3b4252,
             surface_alt: 0x434c5e,
-            border: 0x4c566a,
+            border: 0x40495a,
             muted_foreground: 0x8f9bb3,
             accent: 0x88c0d0,
             ansi: [
@@ -78,7 +79,7 @@ fn spec(id: ThemeId) -> Spec {
             cursor: 0xf8f8f2,
             surface: 0x21222c,
             surface_alt: 0x44475a,
-            border: 0x44475a,
+            border: 0x262934,
             muted_foreground: 0x6272a4,
             accent: 0xbd93f9,
             ansi: [
@@ -93,7 +94,7 @@ fn spec(id: ThemeId) -> Spec {
             cursor: 0xebdbb2,
             surface: 0x3c3836,
             surface_alt: 0x504945,
-            border: 0x504945,
+            border: 0x413f3e,
             muted_foreground: 0x928374,
             accent: 0xd79921,
             ansi: [
@@ -108,7 +109,7 @@ fn spec(id: ThemeId) -> Spec {
             cursor: 0x93a1a1,
             surface: 0x073642,
             surface_alt: 0x0e4452,
-            border: 0x124a58,
+            border: 0x0c3d4a,
             muted_foreground: 0x657b83,
             accent: 0x268bd2,
             ansi: [
@@ -123,7 +124,7 @@ fn spec(id: ThemeId) -> Spec {
             cursor: 0xf5e0dc,
             surface: 0x181825,
             surface_alt: 0x313244,
-            border: 0x45475a,
+            border: 0x1d1f2d,
             muted_foreground: 0xa6adc8,
             accent: 0xcba6f7,
             ansi: [
@@ -138,7 +139,7 @@ fn spec(id: ThemeId) -> Spec {
             cursor: 0xf2d5cf,
             surface: 0x292c3c,
             surface_alt: 0x414559,
-            border: 0x51576d,
+            border: 0x2e3344,
             muted_foreground: 0xa5adce,
             accent: 0xca9ee6,
             ansi: [
@@ -153,7 +154,7 @@ fn spec(id: ThemeId) -> Spec {
             cursor: 0xf4dbd6,
             surface: 0x1e2030,
             surface_alt: 0x363a4f,
-            border: 0x494d64,
+            border: 0x232738,
             muted_foreground: 0xa5adcb,
             accent: 0xc6a0f6,
             ansi: [
@@ -168,7 +169,7 @@ fn spec(id: ThemeId) -> Spec {
             cursor: 0xdc8a78,
             surface: 0xe6e9ef,
             surface_alt: 0xccd0da,
-            border: 0xbcc0cc,
+            border: 0xe1e2e7,
             muted_foreground: 0x6c6f85,
             accent: 0x8839ef,
             ansi: [
@@ -183,7 +184,7 @@ fn spec(id: ThemeId) -> Spec {
             cursor: 0xc0caf5,
             surface: 0x16161e,
             surface_alt: 0x292e42,
-            border: 0x3b4261,
+            border: 0x1b1d26,
             muted_foreground: 0x565f89,
             accent: 0x7aa2f7,
             ansi: [
@@ -198,7 +199,7 @@ fn spec(id: ThemeId) -> Spec {
             cursor: 0x528bff,
             surface: 0x21252b,
             surface_alt: 0x2c313a,
-            border: 0x3e4451,
+            border: 0x262c33,
             muted_foreground: 0x7f848e,
             accent: 0x61afef,
             ansi: [

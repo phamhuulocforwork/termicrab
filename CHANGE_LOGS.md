@@ -1,5 +1,44 @@
 # Release Notes / Change Log
 
+## Version: v0.1.5
+
+**Release Date:** 2026-12-19
+
+---
+
+## New Features
+
+* Macros list: search macros by name and filter by host scope (All hosts / Global only / one host), with a "No macros match your search or filter" empty state
+* Macro scope is now a searchable multi-select combobox: pick Global or any set of hosts, selected hosts show as removable pills, Global stays exclusive with host selection and the scope is never empty
+* File viewer: filter log lines by level (trace…error)
+* File viewer: stack traces collapse into one row with a line-count badge, click to expand or collapse
+
+## Improvements
+
+* Macro cards summarise scope and size in one line ("Applies to: <hosts> · N steps") instead of a scope badge plus step count
+* An expanded macro collapses when it no longer matches the search or host filter
+* Settings controls (font selects, number inputs, text inputs, shortcut recorder) are borderless rounded surfaces on a secondary background; cards use the popover surface and macro step cards use the page background
+* Subtler theme border colors across every theme (a hairline just off the surface color)
+* Switches and interactive settings controls show a pointer cursor; the version badge is borderless
+* The macro step remove button uses a circle-minus icon instead of a trash icon
+
+## Bug Fixes
+
+* None
+
+## Database Changes
+
+* None
+
+## Known Issues
+
+* Dragging files out of the SFTP view is not supported on Windows yet (the GPUI Windows backend has no external drag source)
+* Windows self-update only covers the NSIS setup install; the portable exe and MSI are updated by downloading the release
+* macOS and Windows builds are not fully verified
+* File viewer is read-only; authentication is password and private key only (no keyboard-interactive/2FA, jump hosts, agent or port forwarding)
+
+---
+
 ## Version: v0.1.4
 
 **Release Date:** 2026-12-18
