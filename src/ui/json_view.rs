@@ -18,7 +18,8 @@ use gpui_kit::component::{ActiveTheme, Icon, IconName, h_flex, v_flex};
 use serde_json::Value;
 
 use super::editor_actions::{
-    EditorCopySelection, EditorPageDown, EditorPageUp, EditorSelectAll, ToggleSoftWrap,
+    EditorCopySelection, EditorPageDown, EditorPageUp, EditorSelectAll, EditorZoomIn,
+    EditorZoomOut, ToggleSoftWrap,
 };
 use super::editor_caret::{
     CaretSelection, TextPoint, caret_head_for_keystroke, caret_offset_on_line, clamp_offset,
@@ -98,6 +99,8 @@ pub struct JsonView {
     caret: Option<CaretSelection>,
     preferred_column: usize,
     pointer: EditorPointerState,
+    /// Transient Ctrl +/- zoom steps on top of the configured font size.
+    zoom_steps: i32,
 }
 
 impl JsonView {
@@ -155,6 +158,7 @@ impl JsonView {
             caret: None,
             preferred_column: 0,
             pointer: EditorPointerState::default(),
+            zoom_steps: 0,
         };
         cx.bind_keys([
             KeyBinding::new("pageup", EditorPageUp, Some("Editor")),
@@ -164,12 +168,28 @@ impl JsonView {
             KeyBinding::new("ctrl-a", EditorSelectAll, Some("Editor")),
             KeyBinding::new("cmd-a", EditorSelectAll, Some("Editor")),
             KeyBinding::new("alt-z", ToggleSoftWrap, Some("Editor")),
+            KeyBinding::new("ctrl-=", EditorZoomIn, Some("Editor")),
+            KeyBinding::new("ctrl-+", EditorZoomIn, Some("Editor")),
+            KeyBinding::new("ctrl--", EditorZoomOut, Some("Editor")),
         ]);
         view
     }
 
     pub fn pane_focus(&self) -> gpui_kit::gpui::FocusHandle {
         self.pane_focus.clone()
+    }
+
+    fn zoom(&mut self, steps: i32, cx: &mut Context<Self>) {
+        let base = Settings::load().editor_font_size_px();
+        let next = self.zoom_steps.saturating_add(steps);
+        // Stop at the clamp instead of piling up invisible steps that would
+        // have to be undone before the size moves again.
+        if super::editor_view::zoomed_font_size(base, next)
+            != super::editor_view::zoomed_font_size(base, self.zoom_steps)
+        {
+            self.zoom_steps = next;
+            cx.notify();
+        }
     }
 
     /// Current JSON text, for callers that open it in a tab.
@@ -976,14 +996,18 @@ impl Render for JsonView {
         };
 
         let font_settings = Settings::load();
+        let font_size = super::editor_view::zoomed_font_size(
+            font_settings.editor_font_size_px(),
+            self.zoom_steps,
+        );
         v_flex()
             .id("json-view")
             .size_full()
             .min_h_0()
             .font_family(font_settings.editor_font_family())
-            .text_size(px(font_settings.editor_font_size_px()))
+            .text_size(px(font_size))
             .font_weight(font_settings.editor_font_weight.to_gpui())
-            .line_height(px(font_settings.editor_line_height_px()))
+            .line_height(px(font_size * font_settings.editor_line_height.factor()))
             .track_focus(&self.pane_focus)
             .key_context("Editor")
             .on_action(cx.listener(|this, _: &EditorPageUp, window, cx| {
@@ -1001,6 +1025,8 @@ impl Render for JsonView {
             .on_action(cx.listener(|this, _: &ToggleSoftWrap, _, cx| {
                 this.toggle_soft_wrap(cx);
             }))
+            .on_action(cx.listener(|this, _: &EditorZoomIn, _, cx| this.zoom(1, cx)))
+            .on_action(cx.listener(|this, _: &EditorZoomOut, _, cx| this.zoom(-1, cx)))
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
                 if this.handle_caret_key(&event.keystroke, cx) {
                     cx.stop_propagation();

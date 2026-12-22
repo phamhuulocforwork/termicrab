@@ -8,17 +8,20 @@
 
 ## New Features
 
-* File viewer: Ctrl + and Ctrl - zoom the editor text size (per open editor, not persisted)
+* Workspace: every tab is a dock panel - drag a tab to a pane's edge to split the pane, onto another pane's center to move it, and resize the dividers between panes
+* File viewer: Ctrl + and Ctrl - zoom the editor and JSON text size (per open view, not persisted)
 * File viewer: several file popups can be open at once - each new popup cascades from the last, clicking a popup brings it to the front, and closing it or moving it to a tab only affects that popup
 
 ## Improvements
 
+* Workspace: the old tab strip is replaced by the dock tab bar with rich tab titles; Ctrl+W closes the active tab, and focus follows tab switches and new panels
 * Inline insert buttons are hidden at the very top and bottom of the host list and macro steps (the drag-to-reorder drop zones still work there)
 * The file popup resize corner shows a diagonal resize cursor instead of a pointer
 
 ## Bug Fixes
 
 * File viewer: the log level filter chips only appear for log files, not every text file
+* File viewer: double-clicking a line selects the word under the cursor
 
 ## Database Changes
 

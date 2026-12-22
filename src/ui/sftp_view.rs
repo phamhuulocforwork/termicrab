@@ -1225,7 +1225,7 @@ impl Render for SftpView {
                     .gap(px(8.))
                     .child(
                         Button::new("sftp-up")
-                            .icon(IconName::ChevronUp)
+                            .icon(IconName::ArrowLeft)
                             .tooltip("Go to parent directory")
                             .ghost().cursor_pointer()
                             .compact()

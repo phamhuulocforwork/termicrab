@@ -31,7 +31,7 @@ use super::editor_actions::{
 };
 use super::editor_caret::{
     CaretSelection, TextPoint, caret_head_for_keystroke, caret_offset_on_line, clamp_offset,
-    copy_between, move_document_end, move_document_start, selection_range_on_line,
+    copy_between, move_document_end, move_document_start, selection_range_on_line, word_range_at,
 };
 use super::editor_line::{EditorLineText, EditorPointerState};
 use super::file_icons::is_log_file;
@@ -225,9 +225,9 @@ fn line_row(
         pointer,
         {
             let editor = editor.clone();
-            move |line, offset, _click_count, shift, secondary, window, cx| {
+            move |line, offset, click_count, shift, secondary, window, cx| {
                 editor.update(cx, |view, cx| {
-                    view.on_line_press(line, offset, shift, secondary, window, cx)
+                    view.on_line_press(line, offset, click_count, shift, secondary, window, cx)
                 });
             }
         },
@@ -320,7 +320,7 @@ fn follow_after_scroll(follow: bool, lines: i32) -> bool {
 const MIN_ZOOM_FONT_SIZE: f32 = 8.0;
 const MAX_ZOOM_FONT_SIZE: f32 = 32.0;
 
-fn zoomed_font_size(base: f32, steps: i32) -> f32 {
+pub(crate) fn zoomed_font_size(base: f32, steps: i32) -> f32 {
     if steps == 0 {
         return base;
     }
@@ -1051,10 +1051,12 @@ impl EditorView {
         cx.notify();
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn on_line_press(
         &mut self,
         line: usize,
         offset: usize,
+        click_count: usize,
         shift: bool,
         secondary: bool,
         window: &mut Window,
@@ -1072,6 +1074,24 @@ impl EditorView {
                 offset,
             },
         );
+        if click_count >= 2 {
+            // Double click: select the word under the cursor.
+            let text = self.document.line_str(line).unwrap_or_default();
+            let word = word_range_at(&text, head.offset);
+            let anchor = TextPoint {
+                line,
+                offset: word.start,
+            };
+            let head = TextPoint {
+                line,
+                offset: word.end,
+            };
+            self.caret = Some(CaretSelection { anchor, head });
+            self.preferred_column = anchor.offset;
+            self.scroll_to_caret();
+            cx.notify();
+            return;
+        }
         self.caret = Some(if shift {
             let anchor = self
                 .caret
