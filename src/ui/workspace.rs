@@ -414,21 +414,6 @@ impl WorkspaceView {
         cx.notify();
     }
 
-    /// Release what a panel holds: the SSH channel for a terminal, the
-    /// autosave flush for settings. Returns false when it must stay open
-    /// (settings could not be saved).
-    fn release_panel(&mut self, panel: &Entity<AppPanel>, cx: &mut Context<Self>) -> bool {
-        let view = panel.read(cx).view().clone();
-        match view {
-            AppPanelView::Terminal(view) => {
-                view.update(cx, |view, cx| view.close_pty(cx));
-                true
-            }
-            AppPanelView::Settings(view) => view.update(cx, |view, cx| view.prepare_dismiss(cx)),
-            _ => true,
-        }
-    }
-
     /// Close a panel from the app side: release its resources, drop the record,
     /// then let the dock remove it.
     fn close_panel(
@@ -445,7 +430,7 @@ impl WorkspaceView {
             return false;
         };
         let panel = self.panels.remove(index);
-        if !self.release_panel(&panel, cx) {
+        if !panel.update(cx, |panel, cx| panel.release(cx)) {
             self.panels.insert(index, panel);
             return false;
         }
@@ -457,26 +442,17 @@ impl WorkspaceView {
     }
 
     /// A panel the dock closed on its own (tab close button, context menu,
-    /// drag away). Runs deferred, after the dock's update.
-    fn on_dock_removed(&mut self, view_id: EntityId, window: &mut Window, cx: &mut Context<Self>) {
+    /// drag away). Runs deferred, after the dock's update; the panel is still
+    /// borrowed then, so only its record is dropped here.
+    fn on_dock_removed(&mut self, panel_id: PanelId, cx: &mut Context<Self>) {
         let Some(index) = self
             .panels
             .iter()
-            .position(|panel| panel.read(cx).view_entity_id() == view_id)
+            .position(|panel| PanelId::from(panel.entity_id()) == panel_id)
         else {
             return;
         };
-        let panel = self.panels.remove(index);
-        if !self.release_panel(&panel, cx) {
-            // The dock cannot veto a close, so put the panel back rather than
-            // lose unsaved settings edits.
-            self.panels.insert(index, panel.clone());
-            let handle = panel_handle(panel);
-            self.dock.update(cx, |dock, cx| {
-                dock.add_panel_view(handle, DockPlacement::Center, None, window, cx)
-            });
-            return;
-        }
+        self.panels.remove(index);
         self.sync_sidebar_active_host(cx);
         cx.notify();
     }
@@ -494,11 +470,9 @@ impl WorkspaceView {
         let title = title.into();
         let accent_rgb = self.host_accent_rgb(host_id);
         let workspace = cx.weak_entity();
-        let on_removed: PanelRemoved = Rc::new(move |view_id, window, cx| {
+        let on_removed: PanelRemoved = Rc::new(move |panel_id, cx| {
             if let Some(workspace) = workspace.upgrade() {
-                workspace.update(cx, |workspace, cx| {
-                    workspace.on_dock_removed(view_id, window, cx)
-                });
+                workspace.update(cx, |workspace, cx| workspace.on_dock_removed(panel_id, cx));
             }
         });
         let panel = cx.new(|_| {
@@ -1558,6 +1532,16 @@ impl WorkspaceView {
         self.open_host_sftp_at(host, path, window, cx);
     }
 
+    /// What to reopen for a panel after a reconnect: terminals always, SFTP
+    /// tabs at their current directory, file previews and settings never.
+    fn reconnect_spec(request: &TabRequest, sftp_path: Option<String>) -> Option<TabRequest> {
+        match request {
+            TabRequest::Terminal => Some(TabRequest::Terminal),
+            TabRequest::Sftp(_) => sftp_path.map(TabRequest::Sftp),
+            TabRequest::File | TabRequest::Settings => None,
+        }
+    }
+
     pub fn reconnect_host(
         &mut self,
         host_id: Uuid,
@@ -1573,10 +1557,9 @@ impl WorkspaceView {
             .panels
             .iter()
             .filter(|panel| panel.read(cx).host_id() == host_id)
-            .filter_map(|panel| match panel.read(cx).request() {
-                TabRequest::Terminal => Some(TabRequest::Terminal),
-                TabRequest::Sftp(_) => panel.read(cx).sftp_path(cx).map(TabRequest::Sftp),
-                TabRequest::File | TabRequest::Settings => None,
+            .filter_map(|panel| {
+                let panel = panel.read(cx);
+                Self::reconnect_spec(panel.request(), panel.sftp_path(cx))
             })
             .collect();
         self.sessions.remove(&host_id);
@@ -2668,6 +2651,69 @@ mod tests {
         assert!(
             cx.debug_bounds("#settings-view").is_none(),
             "Escape must close settings"
+        );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn reconnect_specs_keep_terminals_and_live_sftp_paths() {
+        assert!(matches!(
+            WorkspaceView::reconnect_spec(&TabRequest::Terminal, None),
+            Some(TabRequest::Terminal)
+        ));
+        let spec = WorkspaceView::reconnect_spec(
+            &TabRequest::Sftp(".".into()),
+            Some("/srv/app".into()),
+        );
+        assert!(
+            matches!(spec, Some(TabRequest::Sftp(path)) if path == "/srv/app"),
+            "an SFTP tab must reopen at its current directory"
+        );
+        assert!(
+            WorkspaceView::reconnect_spec(&TabRequest::Sftp(".".into()), None).is_none(),
+            "an SFTP tab without a live view has nothing to reopen"
+        );
+        assert!(WorkspaceView::reconnect_spec(&TabRequest::File, None).is_none());
+        assert!(WorkspaceView::reconnect_spec(&TabRequest::Settings, None).is_none());
+    }
+
+    #[tokio::test]
+    async fn dock_close_removes_the_panel_record() {
+        let _guard = tokio::runtime::Handle::current().enter();
+        let mut cx = TestAppContext::single();
+        cx.update(gpui_kit::component::init);
+        let dir = std::env::temp_dir().join(format!("termicrab-dock-close-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let vault = Vault::create_at(dir.join("vault.bin"), "pw").unwrap();
+        let (view, cx) = open_workspace(&mut cx, vault);
+
+        view.update_in(cx, |this, window, cx| {
+            let terminal = cx.new(|cx| TerminalView::new(TerminalEngine::new(80, 24), cx));
+            this.open_panel(
+                AppPanelView::Terminal(terminal),
+                Uuid::new_v4(),
+                TabRequest::Terminal,
+                "test",
+                window,
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        assert_eq!(view.read_with(cx, |this, _| this.panels.len()), 1);
+
+        // Removing through the dock (not the app) must reach the workspace
+        // through the deferred `on_removed` callback.
+        let panel = view.read_with(cx, |this, _| this.panels[0].clone());
+        view.update_in(cx, |this, window, cx| {
+            this.dock
+                .update(cx, |dock, cx| dock.remove_panel(panel, window, cx));
+        });
+        cx.run_until_parked();
+
+        assert_eq!(
+            view.read_with(cx, |this, _| this.panels.len()),
+            0,
+            "a dock-initiated close must drop the workspace record"
         );
         std::fs::remove_dir_all(dir).ok();
     }

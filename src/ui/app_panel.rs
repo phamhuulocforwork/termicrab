@@ -2,7 +2,7 @@
 
 use std::rc::Rc;
 
-use gpui_kit::component::dock::{BasePanel, Panel, PanelEvent};
+use gpui_kit::component::dock::{BasePanel, Panel, PanelEvent, PanelId};
 use gpui_kit::component::{Icon, IconName, h_flex};
 use gpui_kit::gpui::prelude::*;
 use gpui_kit::gpui::{
@@ -75,7 +75,7 @@ impl AppPanelView {
 }
 
 /// Called after the dock removed the panel, once the outer update is over.
-pub type PanelRemoved = Rc<dyn Fn(EntityId, &mut Window, &mut App)>;
+pub type PanelRemoved = Rc<dyn Fn(PanelId, &mut App)>;
 
 /// One dock panel: a thin adapter that makes an existing tab view satisfy the
 /// dock's `Panel` traits.
@@ -87,6 +87,8 @@ pub struct AppPanel {
     accent_rgb: Option<u32>,
     view: AppPanelView,
     on_removed: Option<PanelRemoved>,
+    /// Resources (PTY channel, settings autosave) already released.
+    released: bool,
 }
 
 impl AppPanel {
@@ -105,6 +107,7 @@ impl AppPanel {
             accent_rgb,
             view,
             on_removed,
+            released: false,
         }
     }
 
@@ -133,6 +136,25 @@ impl AppPanel {
         }
     }
 
+    /// Release what the wrapped view holds: the SSH channel for a terminal,
+    /// the autosave flush for settings. Returns false when the view must stay
+    /// open (settings could not be saved).
+    pub fn release(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.released {
+            return true;
+        }
+        let released = match &self.view {
+            AppPanelView::Terminal(view) => {
+                view.update(cx, |view, cx| view.close_pty(cx));
+                true
+            }
+            AppPanelView::Settings(view) => view.update(cx, |view, cx| view.prepare_dismiss(cx)),
+            _ => true,
+        };
+        self.released = released;
+        released
+    }
+
     fn icon(&self) -> Icon {
         match &self.view {
             AppPanelView::Terminal(_) => Icon::new(IconName::SquareTerminal),
@@ -156,15 +178,17 @@ impl BasePanel for AppPanel {
     }
 
     fn on_removed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // The dock cannot veto a close, so release best-effort here.
+        self.release(cx);
         let Some(callback) = self.on_removed.clone() else {
             return;
         };
-        let view_id = self.view_entity_id();
+        let panel_id = PanelId::from(cx.entity_id());
         // The dock closes panels from inside its own update; calling back into
         // the workspace synchronously would re-enter it. Defer to after the
         // outer update unwinds.
-        cx.defer_in(window, move |_panel, window, cx| {
-            callback(view_id, window, cx);
+        cx.defer_in(window, move |_panel, _window, cx| {
+            callback(panel_id, cx);
         });
     }
 }
