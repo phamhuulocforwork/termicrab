@@ -1,3 +1,4 @@
+pub mod app_panel;
 pub mod command_palette;
 pub mod editor_actions;
 pub mod macro_runner;

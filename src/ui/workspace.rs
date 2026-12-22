@@ -35,6 +35,7 @@ use crate::{
 };
 
 use super::{
+    app_panel::TabRequest,
     command_palette::{
         CommandPalette, CommandPaletteEntry, CommandPaletteEvent, PaletteAction,
     },
@@ -86,17 +87,6 @@ struct PendingSftp {
     host_id: Uuid,
     client: SftpClient,
     path: String,
-}
-
-#[derive(Clone)]
-enum TabRequest {
-    Terminal,
-    Sftp(String),
-    /// A preview tab; it keeps `requests` aligned with `tabs` but is not
-    /// reopened after a reconnect (it is just a file view).
-    File,
-    /// The settings tab; kept aligned, not reopened after a reconnect.
-    Settings,
 }
 
 pub struct WorkspaceView {
