@@ -2,17 +2,21 @@
 
 use std::{
     collections::{HashMap, HashSet},
+    rc::Rc,
     sync::Arc,
     time::{Duration, Instant},
 };
 
 use gpui_kit::assets::IconName as AssetIconName;
 use gpui_kit::gpui::prelude::*;use gpui_kit::gpui::{
-    Context, Entity, FocusHandle, Hsla, InteractiveElement, KeyBinding, ObjectFit, Render,
-    StyledImage, Window, div, img, px, relative,
+    App, Context, Entity, EntityId, FocusHandle, Focusable, Hsla, InteractiveElement, KeyBinding,
+    ObjectFit, Render, SharedString, StyledImage, Window, div, img, px, relative,
     Image, ImageFormat, Rgba,
 };
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants};
+use gpui_kit::component::dock::{
+    DockArea, DockPlacement, DockSkin, PaneRef, PanelId, PanelStyle, panel_handle,
+};
 use gpui_kit::component::input::Escape;
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::WindowExt as _;
@@ -35,7 +39,7 @@ use crate::{
 };
 
 use super::{
-    app_panel::TabRequest,
+    app_panel::{AppPanel, AppPanelView, PanelRemoved, TabRequest},
     command_palette::{
         CommandPalette, CommandPaletteEntry, CommandPaletteEvent, PaletteAction,
     },
@@ -44,7 +48,6 @@ use super::{
     settings_view::{SettingsView, SettingsViewEvent},
     sftp_view::{SftpEvent, SftpView, format_size},
     sidebar::{HostStatus, SidebarEvent, SidebarView},
-    tabs::{AppTab, TabKind, TabStrip, TabsEvent},
     editor_actions::OpenJsonPreview,
     editor_view::EditorView,
     json_view::JsonView,
@@ -92,11 +95,12 @@ struct PendingSftp {
 pub struct WorkspaceView {
     vault: Vault,
     sessions: HashMap<Uuid, Arc<SshSession>>,
-    tabs: Vec<AppTab>,
-    requests: Vec<TabRequest>,
-    active: Option<usize>,
+    /// The dock holding every open tab as a panel; it owns ordering, splits,
+    /// drag/drop and focus.
+    dock: Entity<DockArea>,
+    /// Open panels in creation order, for host lookups and reconnect specs.
+    panels: Vec<Entity<AppPanel>>,
     sidebar: Entity<SidebarView>,
-    tab_strip: Entity<TabStrip>,
     notice_tx: mpsc::UnboundedSender<KeyPrompt>,
     /// Host-key prompts are queued so a second request cannot overwrite an
     /// unanswered first one. The id addresses one entry from its buttons.
@@ -195,15 +199,15 @@ impl WorkspaceView {
 
         let shell_focus = cx.focus_handle();
         let sidebar = cx.new(|cx| SidebarView::new(window, cx));
-        let tab_strip = cx.new(|_| TabStrip::new());
+        let (dock, dock_skin) = DockSkin::dock_area("workspace", None, window, cx);
+        dock_skin.set_close_button_visible(true, cx);
+        dock_skin.set_panel_style(PanelStyle::TabBar, cx);
         let mut this = Self {
             vault,
             sessions: HashMap::new(),
-            tabs: Vec::new(),
-            requests: Vec::new(),
-            active: None,
+            dock,
+            panels: Vec::new(),
             sidebar,
-            tab_strip,
             notice_tx,
             pending_prompt: Vec::new(),
             pending_warnings: Vec::new(),
@@ -232,7 +236,7 @@ impl WorkspaceView {
         };
         this.bind_shell_keys(cx);
         this.refresh_hosts(cx);
-        this.watch_connections(cx);
+        this.watch_connections(window, cx);
         this.watch_host_stats(cx);
         this.watch_host_ping(cx);
         this.sync_sidebar_statuses(cx);
@@ -271,12 +275,12 @@ impl WorkspaceView {
                 }
                 SidebarEvent::OpenTerminal(host) => {
                     if this.dismiss_settings_panel(cx) {
-                        this.open_host_terminal(host.clone(), cx);
+                        this.open_host_terminal(host.clone(), window, cx);
                     }
                 }
                 SidebarEvent::OpenSftp(host) => {
                     if this.dismiss_settings_panel(cx) {
-                        this.open_host_sftp(host.clone(), cx);
+                        this.open_host_sftp(host.clone(), window, cx);
                     }
                 }
                 SidebarEvent::Reorder(order) => {
@@ -289,101 +293,107 @@ impl WorkspaceView {
             }
         })
         .detach();
-        cx.subscribe_in(&this.tab_strip, window, |this, _, event, window, cx| match event {
-            TabsEvent::Select(index) => {
-                // Guard against a stale index emitted while a tab was closing.
-                this.active = if this.tabs.is_empty() {
-                    None
-                } else {
-                    Some((*index).min(this.tabs.len() - 1))
-                };
-                this.sync_tabs(cx);
-                this.focus_active_tab_content(window, cx);
-            }
-            TabsEvent::Close(index) => {
-                if *index < this.tabs.len() && this.close_tab(*index, cx) {
-                    this.remove_tab(*index, window, cx);
-                }
-            }
-            TabsEvent::Move { from, to } => {
-                if *from < this.tabs.len() && *to < this.tabs.len() && from != to {
-                    let tab = this.tabs.remove(*from);
-                    let req = this.requests.remove(*from);
-                    this.tabs.insert(*to, tab);
-                    this.requests.insert(*to, req);
-                    this.active = this.active.map(|active| {
-                        if active == *from {
-                            *to
-                        } else if *from < active && *to >= active {
-                            active - 1
-                        } else if *from > active && *to <= active {
-                            active + 1
-                        } else {
-                            active
-                        }
-                    });
-                    this.sync_tabs(cx);
-                }
-            }
-        })
-        .detach();
         this
     }
 
-    fn close_active_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(index) = self.active else {
+    fn close_active_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(panel_id) = self
+            .focused_panel_id(window, cx)
+            .or_else(|| self.first_active_panel(cx))
+        else {
             return;
         };
-        if index < self.tabs.len() && self.close_tab(index, cx) {
-            self.remove_tab(index, window, cx);
-        }
+        self.close_panel(panel_id, window, cx);
     }
 
-    /// Remove a tab after its view closed cleanly, keeping selection sane.
-    fn remove_tab(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
-        self.tabs.remove(index);
-        self.requests.remove(index);
-        self.active = if self.tabs.is_empty() {
-            None
-        } else {
-            Some(index.min(self.tabs.len() - 1))
-        };
-        self.sync_tabs(cx);
-        self.focus_active_tab_content(window, cx);
-    }
-
-    fn select_relative_tab(&mut self, delta: isize, window: &mut Window, cx: &mut Context<Self>) {
-        if self.tabs.is_empty() {
+    /// Cycle tabs inside the focused pane (or the last pane when focus is
+    /// elsewhere), wrapping around.
+    fn select_relative_panel(&mut self, delta: isize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(current) = self
+            .focused_panel_id(window, cx)
+            .or_else(|| self.first_active_panel(cx))
+        else {
             return;
+        };
+        let Some(next) = self.neighbor_panel_id(current, delta, cx) else {
+            return;
+        };
+        self.dock
+            .update(cx, |dock, cx| dock.select_panel(next, window, cx));
+        self.sync_sidebar_active_host(cx);
+    }
+
+    /// The next/previous tab in the same tab group as `current`.
+    fn neighbor_panel_id(&self, current: PanelId, delta: isize, cx: &App) -> Option<PanelId> {
+        let tree = self.dock.read(cx).layout(DockPlacement::Center)?;
+        let group = tree.find_node(tree.find_panel_node(current)?)?;
+        let PaneRef::Tabs { panels, active_ix } = group.kind() else {
+            return None;
+        };
+        if panels.is_empty() {
+            return None;
         }
-        let current = self.active.unwrap_or(0);
-        let len = self.tabs.len() as isize;
-        let next = (current as isize + delta).rem_euclid(len) as usize;
-        self.active = Some(next);
-        self.sync_tabs(cx);
-        self.focus_active_tab_content(window, cx);
+        let len = panels.len() as isize;
+        let next = (active_ix as isize + delta).rem_euclid(len) as usize;
+        panels.get(next).copied()
     }
 
-    /// Move focus into the active tab so key bindings route through a mounted
-    /// dispatch node (Ctrl+clicking a file leaves focus on the SFTP tree that
-    /// was just unmounted).
-    fn request_content_focus(&mut self, cx: &mut Context<Self>) {
-        self.pending_content_focus = true;
-        cx.notify();
+    /// The panel whose content currently holds focus, if any.
+    fn focused_panel(&self, window: &Window, cx: &App) -> Option<Entity<AppPanel>> {
+        self.panels
+            .iter()
+            .find(|panel| panel.read(cx).focus_handle(cx).is_focused(window))
+            .cloned()
     }
 
-    fn wire_terminal_tab(&self, view: Entity<TerminalView>, cx: &mut Context<Self>) {
-        cx.subscribe(&view, move |this, view, event, cx| {
+    fn focused_panel_id(&self, window: &Window, cx: &App) -> Option<PanelId> {
+        self.focused_panel(window, cx)
+            .map(|panel| PanelId::from(panel.entity_id()))
+    }
+
+    /// Active tab of the first tab group, used when nothing is focused yet.
+    fn first_active_panel(&self, cx: &App) -> Option<PanelId> {
+        let tree = self.dock.read(cx).layout(DockPlacement::Center)?;
+        let mut first = None;
+        tree.root().walk(&mut |node| {
+            if first.is_some() {
+                return;
+            }
+            if let PaneRef::Tabs { panels, active_ix } = node.kind() {
+                first = panels.get(active_ix).copied();
+            }
+        });
+        first
+    }
+
+    /// Host of the focused panel, falling back to the most recently opened one.
+    fn active_host_id(&self, window: &Window, cx: &App) -> Option<Uuid> {
+        self.focused_panel(window, cx)
+            .or_else(|| self.panels.last().cloned())
+            .map(|panel| panel.read(cx).host_id())
+    }
+
+    fn panel_for_view(&self, view_id: EntityId, cx: &App) -> Option<Entity<AppPanel>> {
+        self.panels
+            .iter()
+            .find(|panel| panel.read(cx).view_entity_id() == view_id)
+            .cloned()
+    }
+
+    fn wire_terminal_tab(
+        &self,
+        view: Entity<TerminalView>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        cx.subscribe_in(&view, window, move |this, view, event, window, cx| {
             if !matches!(event, TerminalEvent::PtyClosed) {
                 return;
             }
-            let index = this.tabs.iter().position(|tab| {
-                matches!(&tab.kind, TabKind::Terminal(entity) if entity == &view)
-            });
-            let Some(index) = index else {
+            let Some(panel) = this.panel_for_view(view.entity_id(), cx) else {
                 return;
             };
-            let host_id = this.tabs[index].host_id;
+            let host_id = panel.read(cx).host_id();
             let session_open = this
                 .sessions
                 .get(&host_id)
@@ -391,54 +401,118 @@ impl WorkspaceView {
             if !session_open {
                 return;
             }
-            this.close_terminal_tab_at(index, cx);
+            let panel_id = PanelId::from(panel.entity_id());
+            this.close_panel(panel_id, window, cx);
         })
         .detach();
     }
 
-    /// Close the SSH channel behind a terminal tab before removing it, so the
-    /// remote shell exits instead of leaking a server-side session (OpenSSH
-    /// allows only `MaxSessions`, 10 by default, per connection).
-    fn close_tab_pty(&mut self, index: usize, cx: &mut Context<Self>) {
-        let Some(TabKind::Terminal(view)) = self.tabs.get(index).map(|tab| &tab.kind) else {
-            return;
-        };
-        view.update(cx, |view, cx| view.close_pty(cx));
+    /// Ask for keyboard focus to return to the active panel on the next frame
+    /// (used when a dialog that held focus closes).
+    fn request_content_focus(&mut self, cx: &mut Context<Self>) {
+        self.pending_content_focus = true;
+        cx.notify();
     }
 
-    /// Release what a tab holds before removing it: the SSH channel for a
-    /// terminal, the autosave flush for settings. Returns false when the tab
-    /// must stay open (settings could not be saved).
-    fn close_tab(&mut self, index: usize, cx: &mut Context<Self>) -> bool {
-        match self.tabs.get(index).map(|tab| &tab.kind) {
-            Some(TabKind::Terminal(_)) => {
-                self.close_tab_pty(index, cx);
+    /// Release what a panel holds: the SSH channel for a terminal, the
+    /// autosave flush for settings. Returns false when it must stay open
+    /// (settings could not be saved).
+    fn release_panel(&mut self, panel: &Entity<AppPanel>, cx: &mut Context<Self>) -> bool {
+        let view = panel.read(cx).view().clone();
+        match view {
+            AppPanelView::Terminal(view) => {
+                view.update(cx, |view, cx| view.close_pty(cx));
                 true
             }
-            Some(TabKind::Settings(view)) => {
-                view.update(cx, |view, cx| view.prepare_dismiss(cx))
-            }
+            AppPanelView::Settings(view) => view.update(cx, |view, cx| view.prepare_dismiss(cx)),
             _ => true,
         }
     }
 
-    fn close_terminal_tab_at(&mut self, index: usize, cx: &mut Context<Self>) {
-        if index >= self.tabs.len() {
-            return;
-        }
-        if !matches!(self.tabs[index].kind, TabKind::Terminal(_)) {
-            return;
-        }
-        self.close_tab_pty(index, cx);
-        self.tabs.remove(index);
-        self.requests.remove(index);
-        self.active = if self.tabs.is_empty() {
-            None
-        } else {
-            Some(index.min(self.tabs.len() - 1))
+    /// Close a panel from the app side: release its resources, drop the record,
+    /// then let the dock remove it.
+    fn close_panel(
+        &mut self,
+        panel_id: PanelId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(index) = self
+            .panels
+            .iter()
+            .position(|panel| PanelId::from(panel.entity_id()) == panel_id)
+        else {
+            return false;
         };
-        self.sync_tabs(cx);
-        self.request_content_focus(cx);
+        let panel = self.panels.remove(index);
+        if !self.release_panel(&panel, cx) {
+            self.panels.insert(index, panel);
+            return false;
+        }
+        self.dock
+            .update(cx, |dock, cx| dock.remove_panel(panel, window, cx));
+        self.sync_sidebar_active_host(cx);
+        cx.notify();
+        true
+    }
+
+    /// A panel the dock closed on its own (tab close button, context menu,
+    /// drag away). Runs deferred, after the dock's update.
+    fn on_dock_removed(&mut self, view_id: EntityId, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(index) = self
+            .panels
+            .iter()
+            .position(|panel| panel.read(cx).view_entity_id() == view_id)
+        else {
+            return;
+        };
+        let panel = self.panels.remove(index);
+        if !self.release_panel(&panel, cx) {
+            // The dock cannot veto a close, so put the panel back rather than
+            // lose unsaved settings edits.
+            self.panels.insert(index, panel.clone());
+            let handle = panel_handle(panel);
+            self.dock.update(cx, |dock, cx| {
+                dock.add_panel_view(handle, DockPlacement::Center, None, window, cx)
+            });
+            return;
+        }
+        self.sync_sidebar_active_host(cx);
+        cx.notify();
+    }
+
+    /// Wrap a tab view in a dock panel and open it in the center area.
+    fn open_panel(
+        &mut self,
+        view: AppPanelView,
+        host_id: Uuid,
+        request: TabRequest,
+        title: impl Into<SharedString>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> PanelId {
+        let title = title.into();
+        let accent_rgb = self.host_accent_rgb(host_id);
+        let workspace = cx.weak_entity();
+        let on_removed: PanelRemoved = Rc::new(move |view_id, window, cx| {
+            if let Some(workspace) = workspace.upgrade() {
+                workspace.update(cx, |workspace, cx| {
+                    workspace.on_dock_removed(view_id, window, cx)
+                });
+            }
+        });
+        let panel = cx.new(|_| {
+            AppPanel::new(host_id, request, title, accent_rgb, view, Some(on_removed))
+        });
+        let panel_id = PanelId::from(panel.entity_id());
+        self.panels.push(panel.clone());
+        let handle = panel_handle(panel);
+        self.dock.update(cx, |dock, cx| {
+            dock.add_panel_view(handle, DockPlacement::Center, None, window, cx)
+        });
+        self.sync_sidebar_active_host(cx);
+        cx.notify();
+        panel_id
     }
 
     fn open_json_tab(
@@ -447,11 +521,7 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(host_id) = self
-            .active
-            .and_then(|index| self.tabs.get(index))
-            .map(|tab| tab.host_id)
-        else {
+        let Some(host_id) = self.active_host_id(window, cx) else {
             return;
         };
         self.push_json_tab(
@@ -473,16 +543,14 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) {
         let view = cx.new(|cx| JsonView::new(source, window, cx));
-        self.tabs.push(AppTab {
+        self.open_panel(
+            AppPanelView::Json(view),
             host_id,
+            TabRequest::File,
             title,
-            accent_rgb: self.host_accent_rgb(host_id),
-            kind: TabKind::Json(view),
-        });
-        self.requests.push(TabRequest::File);
-        self.active = Some(self.tabs.len() - 1);
-        self.sync_tabs(cx);
-        self.focus_active_tab_content(window, cx);
+            window,
+            cx,
+        );
     }
 
     /// The brand logo as a full-color image, tinted with the theme text color.
@@ -505,28 +573,6 @@ impl WorkspaceView {
         image
     }
 
-    fn focus_active_tab_content(&self, window: &mut Window, cx: &mut Context<Self>) {
-        let focus = self.active.and_then(|index| self.tabs.get(index)).map(|tab| {
-            match &tab.kind {
-                TabKind::Terminal(view) => view.read(cx).pane_focus(),
-                TabKind::Sftp(view) => view.read(cx).pane_focus(),
-                TabKind::File(view) => view.read(cx).pane_focus(),
-                TabKind::Json(view) => view.read(cx).pane_focus(),
-                TabKind::Settings(view) => view.read(cx).pane_focus(),
-            }
-        });
-        let Some(focus) = focus else {
-            let shell = self.shell_focus.clone();
-            cx.defer_in(window, move |_, window, cx| {
-                shell.focus(window, cx);
-            });
-            return;
-        };
-        cx.defer_in(window, move |_, window, cx| {
-            focus.focus(window, cx);
-        });
-    }
-
     fn refresh_hosts(&mut self, cx: &mut Context<Self>) {
         let hosts = self.vault.hosts().to_vec();
         self.sidebar.update(cx, |sidebar, cx| sidebar.set_hosts(hosts, cx));
@@ -542,10 +588,9 @@ impl WorkspaceView {
     }
 
     fn sync_sidebar_active_host(&mut self, cx: &mut Context<Self>) {
-        let active = self
-            .active
-            .and_then(|index| self.tabs.get(index))
-            .map(|tab| tab.host_id);
+        // Without a window this is the best available approximation; open and
+        // close paths update it right after the dock change.
+        let active = self.panels.last().map(|panel| panel.read(cx).host_id());
         self.sidebar.update(cx, |sidebar, cx| {
             sidebar.set_active_host(active, cx);
         });
@@ -582,31 +627,25 @@ impl WorkspaceView {
         }
     }
 
-    /// Deleting a host is destructive and irreversible, so it goes through a
-    /// modal confirmation instead of a one-click action.
-    fn active_terminal_tab(&self) -> Option<(Uuid, Entity<TerminalView>)> {
-        let index = self.active?;
-        let tab = self.tabs.get(index)?;
-        match &tab.kind {
-            TabKind::Terminal(view) => Some((tab.host_id, view.clone())),
+    /// Terminal used for macro actions: the focused terminal when there is
+    /// one, otherwise the first terminal panel (host macros follow it).
+    fn macro_target_tab(
+        &self,
+        window: &Window,
+        cx: &App,
+    ) -> Option<(Uuid, Entity<TerminalView>)> {
+        let terminal_of = |panel: &Entity<AppPanel>| match panel.read(cx).view() {
+            AppPanelView::Terminal(view) => Some((panel.read(cx).host_id(), view.clone())),
             _ => None,
-        }
+        };
+        self.focused_panel(window, cx)
+            .as_ref()
+            .and_then(terminal_of)
+            .or_else(|| self.panels.iter().find_map(terminal_of))
     }
 
-    /// Terminal used for macro actions: the active terminal when one is
-    /// focused, otherwise the first terminal tab (host macros follow it).
-    fn macro_target_tab(&self) -> Option<(Uuid, Entity<TerminalView>)> {
-        if let Some(target) = self.active_terminal_tab() {
-            return Some(target);
-        }
-        self.tabs.iter().find_map(|tab| match &tab.kind {
-            TabKind::Terminal(view) => Some((tab.host_id, view.clone())),
-            _ => None,
-        })
-    }
-
-    fn run_macro_enabled(&self) -> bool {
-        let Some((host_id, _)) = self.macro_target_tab() else {
+    fn run_macro_enabled(&self, window: &Window, cx: &App) -> bool {
+        let Some((host_id, _)) = self.macro_target_tab(window, cx) else {
             return false;
         };
         self.vault.macros_for_host(host_id).next().is_some()
@@ -628,19 +667,24 @@ impl WorkspaceView {
         ]);
     }
 
-    fn build_palette_actions(&self) -> Vec<PaletteAction> {
+    fn build_palette_actions(&self, window: &Window, cx: &App) -> Vec<PaletteAction> {
         let settings = Settings::load();
         vec![PaletteAction {
             id: "run-macro",
             label: "Run macro",
             icon: Some(AssetIconName::Play),
-            enabled: self.run_macro_enabled() && settings.palette_action_enabled("run-macro"),
+            enabled: self.run_macro_enabled(window, cx)
+                && settings.palette_action_enabled("run-macro"),
         }]
     }
 
     /// Macros that apply to the host owning the active terminal.
-    fn macro_palette_entries(&self) -> Vec<CommandPaletteEntry> {
-        let Some((host_id, _)) = self.macro_target_tab() else {
+    fn macro_palette_entries(
+        &self,
+        window: &Window,
+        cx: &App,
+    ) -> Vec<CommandPaletteEntry> {
+        let Some((host_id, _)) = self.macro_target_tab(window, cx) else {
             return Vec::new();
         };
         let host_name = self
@@ -678,7 +722,7 @@ impl WorkspaceView {
 
     fn open_command_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // The palette hosts macro actions; there is nothing to run without a terminal tab.
-        if self.macro_target_tab().is_none() {
+        if self.macro_target_tab(window, cx).is_none() {
             return;
         }
         if let Some(existing) = &self.command_palette {
@@ -689,7 +733,7 @@ impl WorkspaceView {
             return;
         }
         let entries: Vec<CommandPaletteEntry> = self
-            .build_palette_actions()
+            .build_palette_actions(window, cx)
             .into_iter()
             .map(PaletteAction::to_entry)
             .collect();
@@ -704,13 +748,13 @@ impl WorkspaceView {
                 }
                 CommandPaletteEvent::Selected { id } => {
                     if id == "run-macro" {
-                        let Some((_, _)) = this.macro_target_tab() else {
+                        let Some((_, _)) = this.macro_target_tab(window, cx) else {
                             this.command_palette = None;
                             this.focus_after_palette(window, cx);
                             cx.notify();
                             return;
                         };
-                        let macro_entries = this.macro_palette_entries();
+                        let macro_entries = this.macro_palette_entries(window, cx);
                         palette_handle.update(cx, |palette, cx| {
                             palette.configure("Run macro", macro_entries, window, cx);
                         });
@@ -720,7 +764,7 @@ impl WorkspaceView {
                         let Ok(macro_id) = Uuid::parse_str(raw_id) else {
                             return;
                         };
-                        let Some((host_id, terminal)) = this.macro_target_tab() else {
+                        let Some((host_id, terminal)) = this.macro_target_tab(window, cx) else {
                             this.command_palette = None;
                             this.focus_after_palette(window, cx);
                             cx.notify();
@@ -760,8 +804,9 @@ impl WorkspaceView {
 
     /// Restore keyboard focus after the command palette closes.
     fn focus_after_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.active.is_some() {
-            self.pending_content_focus = true;
+        if let Some(panel_id) = self.first_active_panel(cx) {
+            self.dock
+                .update(cx, |dock, cx| dock.select_panel(panel_id, window, cx));
         } else {
             self.shell_focus.focus(window, cx);
         }
@@ -784,10 +829,10 @@ impl WorkspaceView {
         if self.settings_panel.is_some() {
             return;
         }
-        if let Some(index) = self.settings_tab_index() {
-            self.active = Some(index);
-            self.sync_tabs(cx);
-            self.focus_active_tab_content(window, cx);
+        if let Some(panel_id) = self.settings_panel_id(cx) {
+            self.dock
+                .update(cx, |dock, cx| dock.select_panel(panel_id, window, cx));
+            self.sync_sidebar_active_host(cx);
             return;
         }
         let vault = self.vault.clone();
@@ -798,10 +843,8 @@ impl WorkspaceView {
                 if this.settings_panel.as_ref() == Some(view) {
                     this.settings_panel = None;
                     cx.notify();
-                } else if let Some(index) = this.settings_tab_index() {
-                    if this.close_tab(index, cx) {
-                        this.remove_tab(index, window, cx);
-                    }
+                } else if let Some(panel_id) = this.settings_panel_id(cx) {
+                    this.close_panel(panel_id, window, cx);
                 }
             }
             SettingsViewEvent::OpenAsTab => this.open_settings_as_tab(window, cx),
@@ -836,45 +879,39 @@ impl WorkspaceView {
         cx.notify();
     }
 
-    fn settings_tab_index(&self) -> Option<usize> {
-        self.tabs
-            .iter()
-            .position(|tab| matches!(tab.kind, TabKind::Settings(_)))
+    fn settings_panel_id(&self, cx: &App) -> Option<PanelId> {
+        self.panels.iter().find_map(|panel| {
+            matches!(panel.read(cx).view(), AppPanelView::Settings(_))
+                .then(|| PanelId::from(panel.entity_id()))
+        })
     }
 
     /// Move the settings popup into a workspace tab, or focus the settings tab
     /// that is already open. The same view entity is reused, so its pending
     /// edits and subscriptions carry over.
     fn open_settings_as_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(index) = self.settings_tab_index() {
+        if let Some(panel_id) = self.settings_panel_id(cx) {
             if !self.dismiss_settings_panel(cx) {
                 return;
             }
-            self.active = Some(index);
-            self.sync_tabs(cx);
-            self.focus_active_tab_content(window, cx);
+            self.dock
+                .update(cx, |dock, cx| dock.select_panel(panel_id, window, cx));
+            self.sync_sidebar_active_host(cx);
             return;
         }
         let Some(settings) = self.settings_panel.take() else {
             return;
         };
         settings.update(cx, |view, _| view.set_compact(false));
-        let host_id = self
-            .tabs
-            .get(self.active.unwrap_or(0))
-            .map(|tab| tab.host_id)
-            .unwrap_or_default();
-        self.tabs.push(AppTab {
+        let host_id = self.active_host_id(window, cx).unwrap_or_default();
+        self.open_panel(
+            AppPanelView::Settings(settings),
             host_id,
-            title: "Settings".to_string(),
-            accent_rgb: None,
-            kind: TabKind::Settings(settings),
-        });
-        self.requests.push(TabRequest::Settings);
-        self.active = Some(self.tabs.len() - 1);
-        self.sync_tabs(cx);
-        self.focus_active_tab_content(window, cx);
-        cx.notify();
+            TabRequest::Settings,
+            "Settings",
+            window,
+            cx,
+        );
     }
 
     fn toggle_light_dark_theme(&mut self, cx: &mut Context<Self>) {
@@ -985,10 +1022,10 @@ impl WorkspaceView {
 
     /// Poll the live sessions so a dropped SSH connection actually surfaces a
     /// toast with a reconnect action instead of going unnoticed.
-    fn watch_connections(&self, cx: &mut Context<Self>) {
-        cx.spawn(async move |this, cx| loop {
+    fn watch_connections(&self, window: &mut Window, cx: &mut Context<Self>) {
+        cx.spawn_in(window, async move |this, cx| loop {
             tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-            let updated = this.update(cx, |this, cx| {
+            let updated = this.update_in(cx, |this, window, cx| {
                 let mut newly_closed = Vec::new();
                 for (host_id, session) in &this.sessions {
                     if session.handle.is_closed() && !this.disconnected.contains(host_id) {
@@ -1001,7 +1038,7 @@ impl WorkspaceView {
                             this.mark_disconnected(host_id);
                             continue;
                         }
-                        this.on_session_lost(host_id, cx);
+                        this.on_session_lost(host_id, window, cx);
                     }
                     cx.notify();
                 }
@@ -1139,10 +1176,10 @@ impl WorkspaceView {
         }
     }
 
-    fn on_session_lost(&mut self, host_id: Uuid, cx: &mut Context<Self>) {
+    fn on_session_lost(&mut self, host_id: Uuid, window: &mut Window, cx: &mut Context<Self>) {
         self.mark_disconnected(host_id);
         self.push_disconnect_toast(host_id, cx);
-        self.schedule_auto_reconnect(host_id, cx);
+        self.schedule_auto_reconnect(host_id, window, cx);
     }
 
     fn push_disconnect_toast(&mut self, host_id: Uuid, cx: &mut Context<Self>) {
@@ -1171,11 +1208,16 @@ impl WorkspaceView {
                                     format!("disconnect-{id}"),
                                     cx,
                                 );
-                                if this_handle
-                                    .update(cx, |this, cx| {
+                                let this_handle = this_handle.clone();
+                                window.defer(cx, move |window, cx| {
+                                    let updated = this_handle.update(cx, |this, cx| {
                                         this.reconnect_attempts.remove(&id);
-                                        if this.tabs.iter().any(|tab| tab.host_id == id) {
-                                            this.reconnect_host(id, cx);
+                                        let open = this
+                                            .panels
+                                            .iter()
+                                            .any(|panel| panel.read(cx).host_id() == id);
+                                        if open {
+                                            this.reconnect_host(id, window, cx);
                                         } else if let Some(host) = this
                                             .vault
                                             .hosts()
@@ -1183,13 +1225,13 @@ impl WorkspaceView {
                                             .find(|host| host.id == id)
                                             .cloned()
                                         {
-                                            this.open_host_terminal(host, cx);
+                                            this.open_host_terminal(host, window, cx);
                                         }
-                                    })
-                                    .is_err()
-                                {
-                                    log::warn!("reconnect click: workspace is gone");
-                                }
+                                    });
+                                    if updated.is_err() {
+                                        log::warn!("reconnect click: workspace is gone");
+                                    }
+                                });
                             })
                     }
                 }),
@@ -1197,7 +1239,12 @@ impl WorkspaceView {
         cx.notify();
     }
 
-    fn schedule_auto_reconnect(&mut self, host_id: Uuid, cx: &mut Context<Self>) {
+    fn schedule_auto_reconnect(
+        &mut self,
+        host_id: Uuid,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         const MAX_ATTEMPTS: u32 = 5;
         let attempt = self.reconnect_attempts.entry(host_id).or_insert(0);
         if *attempt >= MAX_ATTEMPTS {
@@ -1205,9 +1252,9 @@ impl WorkspaceView {
         }
         *attempt += 1;
         let delay_secs = 2u64.saturating_pow((*attempt - 1).min(4));
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             tokio::time::sleep(std::time::Duration::from_secs(delay_secs)).await;
-            let updated = this.update(cx, |this, cx| {
+            let updated = this.update_in(cx, |this, window, cx| {
                 if this.suppress_auto_reconnect.contains(&host_id) {
                     return;
                 }
@@ -1218,7 +1265,7 @@ impl WorkspaceView {
                 if !closed {
                     return;
                 }
-                this.reconnect_host(host_id, cx);
+                this.reconnect_host(host_id, window, cx);
             });
             let _ = updated;
         })
@@ -1236,29 +1283,6 @@ impl WorkspaceView {
         self.sessions.remove(&host_id);
         self.disconnected.retain(|id| *id != host_id);
         self.refresh_hosts(cx);
-        cx.notify();
-    }
-
-    fn sync_tabs(&mut self, cx: &mut Context<Self>) {
-        let tabs = self
-            .tabs
-            .iter()
-            .map(|tab| AppTab {
-                host_id: tab.host_id,
-                title: tab.title.clone(),
-                accent_rgb: self.host_accent_rgb(tab.host_id),
-                kind: match &tab.kind {
-                    TabKind::Terminal(view) => TabKind::Terminal(view.clone()),
-                    TabKind::Sftp(view) => TabKind::Sftp(view.clone()),
-                    TabKind::File(view) => TabKind::File(view.clone()),
-                    TabKind::Json(view) => TabKind::Json(view.clone()),
-                    TabKind::Settings(view) => TabKind::Settings(view.clone()),
-                },
-            })
-            .collect();
-        self.tab_strip
-            .update(cx, |strip, cx| strip.set_tabs(tabs, self.active, cx));
-        self.sync_sidebar_active_host(cx);
         cx.notify();
     }
 
@@ -1410,21 +1434,26 @@ impl WorkspaceView {
         format!("cd -- '{}'\n", path.replace('\'', "'\\''")).into_bytes()
     }
 
-    pub fn open_host_terminal(&mut self, host: Host, cx: &mut Context<Self>) {
+    pub fn open_host_terminal(
+        &mut self,
+        host: Host,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let sessions = self.sessions.clone();
         let notice = self.notice_tx.clone();
         let terminal_cwd = host.terminal_cwd.clone();
         if let Some(session) = self.session_for(&host) {
-            self.push_terminal_tab(&host, session, cx);
+            self.push_terminal_tab(&host, session, window, cx);
             return;
         }
         self.connecting.insert(host.id);
         self.sync_sidebar_statuses(cx);
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             let session = match Self::connect_session_static(&host, sessions, notice).await {
                 Ok(session) => session,
                 Err(err) => {
-                    let _ = this.update(cx, |this, cx| {
+                    let _ = this.update_in(cx, |this, _window, cx| {
                         this.report_connect_failure(host.id, &host.name, err, cx);
                     });
                     return;
@@ -1433,7 +1462,7 @@ impl WorkspaceView {
             let pty = match Pty::open(session.handle.as_ref(), 80, 24).await {
                 Ok(pty) => pty,
                 Err(err) => {
-                    let _ = this.update(cx, |this, cx| {
+                    let _ = this.update_in(cx, |this, _window, cx| {
                         this.sessions.remove(&host.id);
                         this.mark_disconnected(host.id);
                         this.notify_error(format!("{}: {}", host.name, err), cx);
@@ -1441,7 +1470,7 @@ impl WorkspaceView {
                     return;
                 }
             };
-            let _ = this.update(cx, |this, cx| {
+            let _ = this.update_in(cx, |this, window, cx| {
                 this.connecting.remove(&host.id);
                 this.sessions.insert(host.id, session);
                 this.disconnected.retain(|id| *id != host.id);
@@ -1454,17 +1483,15 @@ impl WorkspaceView {
                         view.write_to_pty(Self::cd_command(dir), cx);
                     }
                 });
-                this.wire_terminal_tab(view.clone(), cx);
-                this.tabs.push(AppTab {
-                    host_id: host.id,
-                    title: host.name.clone(),
-                    accent_rgb: this.host_accent_rgb(host.id),
-                    kind: TabKind::Terminal(view),
-                });
-                this.requests.push(TabRequest::Terminal);
-                this.active = Some(this.tabs.len() - 1);
-                this.sync_tabs(cx);
-                this.request_content_focus(cx);
+                this.wire_terminal_tab(view.clone(), window, cx);
+                this.open_panel(
+                    AppPanelView::Terminal(view),
+                    host.id,
+                    TabRequest::Terminal,
+                    host.name.clone(),
+                    window,
+                    cx,
+                );
             });
         })
         .detach();
@@ -1481,16 +1508,22 @@ impl WorkspaceView {
         Ok(Arc::new(SshSession::connect_with_notice(host, notice).await?))
     }
 
-    fn push_terminal_tab(&mut self, host: &Host, session: Arc<SshSession>, cx: &mut Context<Self>) {
+    fn push_terminal_tab(
+        &mut self,
+        host: &Host,
+        session: Arc<SshSession>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let handle = session.handle.clone();
         let name = host.name.clone();
         let id = host.id;
         let terminal_cwd = host.terminal_cwd.clone();
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             let pty = match Pty::open(handle.as_ref(), 80, 24).await {
                 Ok(pty) => pty,
                 Err(err) => {
-                    let _ = this.update(cx, |this, cx| {
+                    let _ = this.update_in(cx, |this, _window, cx| {
                         this.sessions.remove(&id);
                         this.mark_disconnected(id);
                         this.notify_error(format!("{name}: {err}"), cx);
@@ -1498,7 +1531,7 @@ impl WorkspaceView {
                     return;
                 }
             };
-            let _ = this.update(cx, |this, cx| {
+            let _ = this.update_in(cx, |this, window, cx| {
                 let view = cx.new(|cx| TerminalView::new(TerminalEngine::new(80, 24), cx));
                 view.update(cx, |view, cx| {
                     view.attach_pty(pty, cx);
@@ -1506,82 +1539,85 @@ impl WorkspaceView {
                         view.write_to_pty(Self::cd_command(dir), cx);
                     }
                 });
-                this.wire_terminal_tab(view.clone(), cx);
-                this.tabs.push(AppTab {
-                    host_id: id,
-                    title: name,
-                    accent_rgb: this.host_accent_rgb(id),
-                    kind: TabKind::Terminal(view),
-                });
-                this.requests.push(TabRequest::Terminal);
-                this.active = Some(this.tabs.len() - 1);
-                this.sync_tabs(cx);
-                this.request_content_focus(cx);
+                this.wire_terminal_tab(view.clone(), window, cx);
+                this.open_panel(
+                    AppPanelView::Terminal(view),
+                    id,
+                    TabRequest::Terminal,
+                    name,
+                    window,
+                    cx,
+                );
             });
         })
         .detach();
     }
 
-    pub fn open_host_sftp(&mut self, host: Host, cx: &mut Context<Self>) {
+    pub fn open_host_sftp(&mut self, host: Host, window: &mut Window, cx: &mut Context<Self>) {
         let path = host.sftp_cwd.clone().unwrap_or_else(|| ".".to_string());
-        self.open_host_sftp_at(host, path, cx);
+        self.open_host_sftp_at(host, path, window, cx);
     }
 
-    pub fn reconnect_host(&mut self, host_id: Uuid, cx: &mut Context<Self>) {
+    pub fn reconnect_host(
+        &mut self,
+        host_id: Uuid,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(host) = self.vault.hosts().iter().find(|h| h.id == host_id).cloned() else {
             return;
         };
         log::debug!("reconnecting host {} ({})", host.name, host_id);
-        // Preserve each SFTP tab's current directory before tearing it down.
-        for (index, tab) in self.tabs.iter().enumerate() {
-            if let TabKind::Sftp(view) = &tab.kind {
-                if let Some(TabRequest::Sftp(path)) = self.requests.get_mut(index) {
-                    *path = view.read(cx).current_path();
-                }
-            }
-        }
+        // Preserve each SFTP panel's current directory before tearing it down.
         let specs: Vec<TabRequest> = self
-            .requests
+            .panels
             .iter()
-            .enumerate()
-            .filter(|(i, _)| self.tabs[*i].host_id == host_id)
-            .map(|(_, spec)| spec.clone())
+            .filter(|panel| panel.read(cx).host_id() == host_id)
+            .filter_map(|panel| match panel.read(cx).request() {
+                TabRequest::Terminal => Some(TabRequest::Terminal),
+                TabRequest::Sftp(_) => panel.read(cx).sftp_path(cx).map(TabRequest::Sftp),
+                TabRequest::File | TabRequest::Settings => None,
+            })
             .collect();
         self.sessions.remove(&host_id);
-        let indices: Vec<usize> = (0..self.tabs.len())
-            .filter(|i| self.tabs[*i].host_id == host_id)
+        let panel_ids: Vec<PanelId> = self
+            .panels
+            .iter()
+            .filter(|panel| panel.read(cx).host_id() == host_id)
+            .map(|panel| PanelId::from(panel.entity_id()))
             .collect();
-        for index in indices.into_iter().rev() {
-            self.close_tab_pty(index, cx);
-            self.tabs.remove(index);
-            self.requests.remove(index);
+        for panel_id in panel_ids {
+            self.close_panel(panel_id, window, cx);
         }
         self.pending_sftp.retain(|pending| pending.host_id != host_id);
-        self.active = None;
         self.disconnected.retain(|id| *id != host_id);
         for spec in specs {
             match spec {
-                TabRequest::Terminal => self.open_host_terminal(host.clone(), cx),
-                TabRequest::Sftp(path) => self.open_host_sftp_at(host.clone(), path, cx),
-                TabRequest::File => {}
-                TabRequest::Settings => {}
+                TabRequest::Terminal => self.open_host_terminal(host.clone(), window, cx),
+                TabRequest::Sftp(path) => self.open_host_sftp_at(host.clone(), path, window, cx),
+                TabRequest::File | TabRequest::Settings => {}
             }
         }
-        self.sync_tabs(cx);
     }
 
-    fn open_host_sftp_at(&mut self, host: Host, path: String, cx: &mut Context<Self>) {
+    fn open_host_sftp_at(
+        &mut self,
+        host: Host,
+        path: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let name = host.name.clone();
         let host_id = host.id;
         let sessions = self.sessions.clone();
         let notice = self.notice_tx.clone();
         self.connecting.insert(host_id);
         self.sync_sidebar_statuses(cx);
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             let session = match Self::connect_session_static(&host, sessions, notice).await {
                 Ok(session) => session,
                 Err(err) => {
-                    let _ = this.update(cx, |this, cx| {
+                    let _ = this.update_in(cx, |this, _window, cx| {
                         this.report_connect_failure(host_id, &name, err, cx);
                     });
                     return;
@@ -1590,7 +1626,7 @@ impl WorkspaceView {
             let client = match SftpClient::open(session.handle.clone()).await {
                 Ok(client) => client,
                 Err(err) => {
-                    let _ = this.update(cx, |this, cx| {
+                    let _ = this.update_in(cx, |this, _window, cx| {
                         this.connecting.remove(&host_id);
                         this.mark_disconnected(host_id);
                         this.notify_error(format!("{name}: {err}"), cx);
@@ -1598,7 +1634,7 @@ impl WorkspaceView {
                     return;
                 }
             };
-            let _ = this.update(cx, |this, cx| {
+            let _ = this.update_in(cx, |this, _window, cx| {
                 this.connecting.remove(&host_id);
                 this.sessions.insert(host_id, session);
                 this.disconnected.retain(|x| *x != host_id);
@@ -1641,16 +1677,14 @@ impl WorkspaceView {
         cx.subscribe_in(&view, window, move |this, _, event: &SftpEvent, window, cx| {
             match event {
                 SftpEvent::OpenFileInTab { name, editor } => {
-                    this.tabs.push(AppTab {
+                    this.open_panel(
+                        AppPanelView::File(editor.clone()),
                         host_id,
-                        title: file_tab_title(name, editor, cx),
-                        accent_rgb: this.host_accent_rgb(host_id),
-                        kind: TabKind::File(editor.clone()),
-                    });
-                    this.requests.push(TabRequest::File);
-                    this.active = Some(this.tabs.len() - 1);
-                    this.sync_tabs(cx);
-                    this.focus_active_tab_content(window, cx);
+                        TabRequest::File,
+                        file_tab_title(name, editor, cx),
+                        window,
+                        cx,
+                    );
                 }
                 SftpEvent::OpenJsonInTab { title, source } => {
                     this.push_json_tab(host_id, title.clone(), source.clone(), window, cx);
@@ -1658,19 +1692,14 @@ impl WorkspaceView {
             }
         })
         .detach();
-        self.tabs.push(AppTab {
+        self.open_panel(
+            AppPanelView::Sftp(view),
             host_id,
-            title: host_title,
-            accent_rgb: self.host_accent_rgb(host_id),
-            kind: TabKind::Sftp(view),
-        });
-        self.requests.push(TabRequest::Sftp(path));
-        self.active = Some(self.tabs.len() - 1);
-        self.sync_tabs(cx);
-        // Opening from the sidebar leaves focus on the sidebar (e.g. its
-        // search input, where Ctrl+W deletes a word), so move it into the
-        // new tab to make shell shortcuts like Ctrl+W close the tab.
-        self.focus_active_tab_content(window, cx);
+            TabRequest::Sftp(path),
+            host_title,
+            window,
+            cx,
+        );
     }
 
     fn dismiss_warning(&mut self, id: u64, cx: &mut Context<Self>) {
@@ -1712,9 +1741,12 @@ impl Render for WorkspaceView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.pending_content_focus {
             self.pending_content_focus = false;
-            cx.defer_in(window, |this, window, cx| {
-                this.focus_active_tab_content(window, cx);
-            });
+            if let Some(panel_id) = self.first_active_panel(cx) {
+                cx.defer_in(window, move |this, window, cx| {
+                    this.dock
+                        .update(cx, |dock, cx| dock.select_panel(panel_id, window, cx));
+                });
+            }
         }
         if !self.pending_sftp.is_empty() {
             let pending = std::mem::take(&mut self.pending_sftp);
@@ -1733,23 +1765,6 @@ impl Render for WorkspaceView {
             });
         }
         let logo_image = self.splash_logo_image(cx.theme().foreground);
-        let content = self.tabs.get(self.active.unwrap_or(0)).map(|tab| match &tab.kind {
-            TabKind::Terminal(view) => div().size_full().child(view.clone()),
-            TabKind::Sftp(view) => div().size_full().child(view.clone()),
-            TabKind::File(view) => div().size_full().child(view.clone()),
-            TabKind::Json(view) => div()
-                .size_full()
-                .min_h_0()
-                .flex_1()
-                .overflow_hidden()
-                .child(view.clone()),
-            TabKind::Settings(view) => div()
-                .size_full()
-                .min_h_0()
-                .flex_1()
-                .overflow_hidden()
-                .child(view.clone()),
-        });
 
         let shell_focus = self.shell_focus.clone();
         let app_settings = Settings::load();
@@ -1767,9 +1782,7 @@ impl Render for WorkspaceView {
         }
 
         let connected_host = self
-            .active
-            .and_then(|index| self.tabs.get(index))
-            .map(|tab| tab.host_id)
+            .active_host_id(window, cx)
             .filter(|host_id| self.sessions.contains_key(host_id));
         let host_stats = connected_host.and_then(|host_id| self.host_stats.get(&host_id).copied());
         let muted = cx.theme().muted_foreground;
@@ -1866,15 +1879,6 @@ impl Render for WorkspaceView {
                     }),
             )
             .child(header_actions);
-        let tab_row = h_flex()
-            .debug_selector(|| "#tab-strip".to_string())
-            .items_center()
-            .min_h(px(36.))
-            .px(px(16.))
-            .border_b_1()
-            .border_color(cx.theme().border)
-            .child(div().flex_1().min_w_0().child(self.tab_strip.clone()));
-
         let content_column = v_flex()
             .debug_selector(|| "#content-column".to_string())
             .flex_1()
@@ -1882,49 +1886,51 @@ impl Render for WorkspaceView {
             .h_full()
             .relative()
             .child(header_top)
-            .child(tab_row)
-            .child(
+            .child(if self.panels.is_empty() {
+                div().flex_1().min_h_0().child(
+                    v_flex()
+                        .relative()
+                        .size_full()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(12.))
+                        .child(
+                            img(logo_image)
+                                .w(px(220.))
+                                .h(px(58.))
+                                .object_fit(ObjectFit::Contain),
+                        )
+                        .child(
+                            div()
+                                .text_xl()
+                                .text_color(cx.theme().foreground)
+                                .child("Select a host to get started"),
+                        )
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(cx.theme().muted_foreground)
+                                .child("Click + Add host to get started"),
+                        )
+                        .child(
+                            div()
+                                .absolute()
+                                .bottom(px(16.))
+                                .left(px(0.))
+                                .right(px(0.))
+                                .text_center()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child("Pham Huu Loc"),
+                        ),
+                )
+            } else {
                 div()
+                    .debug_selector(|| "#dock-area".to_string())
                     .flex_1()
                     .min_h_0()
-                    .child(content.unwrap_or_else(|| {
-                        v_flex()
-                            .relative()
-                            .size_full()
-                            .items_center()
-                            .justify_center()
-                            .gap(px(12.))
-                            .child(
-                                img(logo_image)
-                                    .w(px(220.))
-                                    .h(px(58.))
-                                    .object_fit(ObjectFit::Contain),
-                            )
-                            .child(
-                                div()
-                                    .text_xl()
-                                    .text_color(cx.theme().foreground)
-                                    .child("Select a host to get started"),
-                            )
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child("Click + Add host to get started"),
-                            )
-                            .child(
-                                div()
-                                    .absolute()
-                                    .bottom(px(16.))
-                                    .left(px(0.))
-                                    .right(px(0.))
-                                    .text_center()
-                                    .text_xs()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child("Pham Huu Loc"),
-                            )
-                    })),
-            );
+                    .child(self.dock.clone())
+            });
         let sidebar_close = Button::new("sidebar-close")
             .icon(IconName::ChevronLeft)
             .tooltip("Hide sidebar")
@@ -2122,17 +2128,17 @@ impl Render for WorkspaceView {
         }
 
         root.on_action(cx.listener(|this, _: &CloseActiveTab, window, cx| {
-            this.close_active_tab(window, cx);
+            this.close_active_panel(window, cx);
         }))
         .on_action(cx.listener(|this, _: &NextTab, window, cx| {
-            this.select_relative_tab(1, window, cx);
+            this.select_relative_panel(1, window, cx);
         }))
         .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| {
             this.sidebar_collapsed = !this.sidebar_collapsed;
             cx.notify();
         }))
         .on_action(cx.listener(|this, _: &PrevTab, window, cx| {
-            this.select_relative_tab(-1, window, cx);
+            this.select_relative_panel(-1, window, cx);
         }))
         .on_action(cx.listener(|this, _: &OpenCommandPalette, window, cx| {
             this.open_command_palette(window, cx);
@@ -2151,6 +2157,7 @@ mod tests {
     use super::*;
     use crate::host::AuthMethod;
     use crate::vault::Vault;
+    use gpui_kit::component::Placement;
     use gpui_kit::gpui::{TestAppContext, VisualTestContext};
 
     /// Termicrab windows are mounted under gpui-base's `Root` (that is what
@@ -2173,33 +2180,6 @@ mod tests {
         let cx = VisualTestContext::from_window(window, cx).into_mut();
         cx.run_until_parked();
         (view, cx)
-    }
-
-    #[tokio::test]
-    async fn select_event_with_stale_index_keeps_active_valid() {
-        let _guard = tokio::runtime::Handle::current().enter();
-        let mut cx = TestAppContext::single();
-        cx.update(gpui_kit::component::init);
-        let dir = std::env::temp_dir().join(format!("termicrab-stale-select-{}", Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let vault = Vault::create_at(dir.join("vault.bin"), "pw").unwrap();
-        let (view, cx) = open_workspace(&mut cx, vault);
-
-        // A close click inside a Tab bubbles to the tab's own click handler in
-        // gpui-fast; the stale Select must never point past the tab list.
-        view.update(cx, |this, cx| {
-            this.tab_strip
-                .update(cx, |_, cx| cx.emit(TabsEvent::Select(99)));
-        });
-        cx.run_until_parked();
-
-        let active = cx.update(|_, app| view.read(app).active);
-        assert_eq!(
-            active,
-            None,
-            "selecting a missing tab must leave the workspace on no tab, not a dangling index"
-        );
-        std::fs::remove_dir_all(dir).ok();
     }
 
     #[tokio::test]
@@ -2393,13 +2373,28 @@ mod tests {
         let (view, cx) = open_workspace(&mut cx, vault);
         cx.run_until_parked();
 
+        view.update_in(cx, |this, window, cx| {
+            let terminal = cx.new(|cx| TerminalView::new(TerminalEngine::new(80, 24), cx));
+            this.open_panel(
+                AppPanelView::Terminal(terminal),
+                Uuid::new_v4(),
+                TabRequest::Terminal,
+                "test",
+                window,
+                cx,
+            );
+        });
+        cx.run_until_parked();
+
         let column = cx
             .debug_bounds("#content-column")
             .expect("content column must be rendered");
         let header = cx
             .debug_bounds("#workspace-header")
             .expect("workspace header must be rendered");
-        let strip = cx.debug_bounds("#tab-strip").expect("tab strip must be rendered");
+        let dock = cx
+            .debug_bounds("#dock-area")
+            .expect("dock area must be rendered once a panel is open");
 
         assert!(
             header.origin.y - column.origin.y <= px(2.),
@@ -2407,9 +2402,9 @@ mod tests {
              got header={header:?} column={column:?}"
         );
         assert!(
-            strip.origin.y >= header.bottom() - px(2.),
-            "tab strip must sit below the workspace header, \
-             got header={header:?} strip={strip:?}"
+            dock.origin.y >= header.bottom() - px(2.),
+            "dock must sit below the workspace header, \
+             got header={header:?} dock={dock:?}"
         );
         assert!(
             column.size.height > px(200.),
@@ -2420,6 +2415,107 @@ mod tests {
             "content column must start inside the window padding, got {column:?}"
         );
         let _ = view;
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn opening_two_panels_keeps_them_in_one_tab_group() {
+        let _guard = tokio::runtime::Handle::current().enter();
+        let mut cx = TestAppContext::single();
+        cx.update(gpui_kit::component::init);
+        let dir = std::env::temp_dir().join(format!("termicrab-dock-tabs-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let vault = Vault::create_at(dir.join("vault.bin"), "pw").unwrap();
+        let (view, cx) = open_workspace(&mut cx, vault);
+
+        view.update_in(cx, |this, window, cx| {
+            for _ in 0..2 {
+                let terminal = cx.new(|cx| TerminalView::new(TerminalEngine::new(80, 24), cx));
+                this.open_panel(
+                    AppPanelView::Terminal(terminal),
+                    Uuid::new_v4(),
+                    TabRequest::Terminal,
+                    "test",
+                    window,
+                    cx,
+                );
+            }
+        });
+        cx.run_until_parked();
+
+        view.update(cx, |this, cx| {
+            let tree = this
+                .dock
+                .read(cx)
+                .layout(DockPlacement::Center)
+                .expect("center layout");
+            let mut groups = Vec::new();
+            tree.root().walk(&mut |node| {
+                if let PaneRef::Tabs { panels, active_ix } = node.kind() {
+                    groups.push((panels.len(), active_ix));
+                }
+            });
+            assert_eq!(
+                groups,
+                vec![(2, 1)],
+                "both panels must share one tab group with the newest active"
+            );
+        });
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn moving_a_panel_to_a_split_creates_two_groups() {
+        let _guard = tokio::runtime::Handle::current().enter();
+        let mut cx = TestAppContext::single();
+        cx.update(gpui_kit::component::init);
+        let dir = std::env::temp_dir().join(format!("termicrab-dock-split-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let vault = Vault::create_at(dir.join("vault.bin"), "pw").unwrap();
+        let (view, cx) = open_workspace(&mut cx, vault);
+
+        view.update_in(cx, |this, window, cx| {
+            for _ in 0..2 {
+                let terminal = cx.new(|cx| TerminalView::new(TerminalEngine::new(80, 24), cx));
+                this.open_panel(
+                    AppPanelView::Terminal(terminal),
+                    Uuid::new_v4(),
+                    TabRequest::Terminal,
+                    "test",
+                    window,
+                    cx,
+                );
+            }
+            let first_id = PanelId::from(this.panels[0].entity_id());
+            let second_id = PanelId::from(this.panels[1].entity_id());
+            let node = {
+                let dock = this.dock.read(cx);
+                let tree = dock.layout(DockPlacement::Center).expect("center layout");
+                tree.find_panel_node(first_id).expect("first panel node")
+            };
+            this.dock.update(cx, |dock, cx| {
+                dock.split_at(node, second_id, Placement::Right, window, cx)
+            });
+        });
+        cx.run_until_parked();
+
+        view.update(cx, |this, cx| {
+            let tree = this
+                .dock
+                .read(cx)
+                .layout(DockPlacement::Center)
+                .expect("center layout");
+            let PaneRef::Split { children, .. } = tree.root().kind() else {
+                panic!("a split pane must become a split root");
+            };
+            assert_eq!(children.len(), 2, "the split must hold two tab groups");
+            for child in children {
+                assert!(
+                    matches!(child.kind(), PaneRef::Tabs { .. }),
+                    "each side of the split must be a tab group"
+                );
+            }
+        });
         std::fs::remove_dir_all(dir).ok();
     }
 
@@ -2442,16 +2538,16 @@ mod tests {
             "the palette must not open without a terminal tab"
         );
 
-        view.update(cx, |this, cx| {
+        view.update_in(cx, |this, window, cx| {
             let terminal = cx.new(|cx| TerminalView::new(TerminalEngine::new(80, 24), cx));
-            this.tabs.push(AppTab {
-                host_id: Uuid::new_v4(),
-                title: "test".into(),
-                accent_rgb: None,
-                kind: TabKind::Terminal(terminal),
-            });
-            this.active = Some(0);
-            cx.notify();
+            this.open_panel(
+                AppPanelView::Terminal(terminal),
+                Uuid::new_v4(),
+                TabRequest::Terminal,
+                "test",
+                window,
+                cx,
+            );
         });
         view.update_in(cx, |this, window, cx| this.open_command_palette(window, cx));
         cx.run_until_parked();
@@ -2528,24 +2624,23 @@ mod tests {
         cx.run_until_parked();
         view.update_in(cx, |this, window, cx| this.open_settings_as_tab(window, cx));
         cx.run_until_parked();
-        view.update_in(cx, |this, _, _| {
+        view.update(cx, |this, cx| {
             assert!(
                 this.settings_panel.is_none(),
                 "popup must close when settings move into a tab"
             );
-            assert!(this.settings_tab_index().is_some());
+            assert!(this.settings_panel_id(cx).is_some());
         });
 
         // Opening again focuses the existing tab instead of adding another.
-        let tab_count = view.update(cx, |this, _| this.tabs.len());
+        let panel_count = view.update(cx, |this, _| this.panels.len());
         view.update_in(cx, |this, window, cx| this.open_settings_as_tab(window, cx));
-        assert_eq!(view.update(cx, |this, _| this.tabs.len()), tab_count);
+        assert_eq!(view.update(cx, |this, _| this.panels.len()), panel_count);
 
         view.update_in(cx, |this, window, cx| {
-            let index = this.settings_tab_index().expect("settings tab");
-            assert!(this.close_tab(index, cx));
-            this.remove_tab(index, window, cx);
-            assert!(this.settings_tab_index().is_none());
+            let panel_id = this.settings_panel_id(cx).expect("settings panel");
+            assert!(this.close_panel(panel_id, window, cx));
+            assert!(this.settings_panel_id(cx).is_none());
         });
         std::fs::remove_dir_all(dir).ok();
     }

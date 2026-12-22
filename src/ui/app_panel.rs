@@ -31,6 +31,7 @@ pub enum TabRequest {
 }
 
 /// The workspace's tab payloads, one variant per tab kind.
+#[derive(Clone)]
 pub enum AppPanelView {
     Terminal(Entity<TerminalView>),
     Sftp(Entity<SftpView>),
@@ -113,6 +114,10 @@ impl AppPanel {
 
     pub fn request(&self) -> &TabRequest {
         &self.request
+    }
+
+    pub fn view(&self) -> &AppPanelView {
+        &self.view
     }
 
     /// The wrapped view's entity id, used to find this panel from view events.
