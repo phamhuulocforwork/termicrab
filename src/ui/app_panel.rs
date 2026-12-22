@@ -86,6 +86,10 @@ pub struct AppPanel {
     /// First host tag badge color (`0xRRGGBB`), if any.
     accent_rgb: Option<u32>,
     view: AppPanelView,
+    /// The inner view's focus handle, cached at construction: the dock and the
+    /// workspace ask for it at any time, including while that view is being
+    /// updated, when reading the view entity would panic.
+    focus: FocusHandle,
     on_removed: Option<PanelRemoved>,
     /// Resources (PTY channel, settings autosave) already released.
     released: bool,
@@ -99,13 +103,16 @@ impl AppPanel {
         accent_rgb: Option<u32>,
         view: AppPanelView,
         on_removed: Option<PanelRemoved>,
+        cx: &App,
     ) -> Self {
+        let focus = view.focus_handle(cx);
         Self {
             host_id,
             request,
             title: title.into(),
             accent_rgb,
             view,
+            focus,
             on_removed,
             released: false,
         }
@@ -226,8 +233,8 @@ impl Panel for AppPanel {
 impl EventEmitter<PanelEvent> for AppPanel {}
 
 impl Focusable for AppPanel {
-    fn focus_handle(&self, cx: &App) -> FocusHandle {
-        self.view.focus_handle(cx)
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus.clone()
     }
 }
 
@@ -257,7 +264,7 @@ mod tests {
     ) -> (Entity<AppPanel>, Entity<TerminalView>) {
         cx.update(|cx| {
             let view = cx.new(|cx| TerminalView::new(TerminalEngine::new(80, 24), cx));
-            let panel = cx.new(|_| {
+            let panel = cx.new(|cx| {
                 AppPanel::new(
                     Uuid::nil(),
                     TabRequest::Terminal,
@@ -265,6 +272,7 @@ mod tests {
                     None,
                     AppPanelView::Terminal(view.clone()),
                     None,
+                    cx,
                 )
             });
             (panel, view)

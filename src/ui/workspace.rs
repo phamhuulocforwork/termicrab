@@ -488,8 +488,8 @@ impl WorkspaceView {
                 workspace.update(cx, |workspace, cx| workspace.on_dock_removed(panel_id, cx));
             }
         });
-        let panel = cx.new(|_| {
-            AppPanel::new(host_id, request, title, accent_rgb, view, Some(on_removed))
+        let panel = cx.new(|cx| {
+            AppPanel::new(host_id, request, title, accent_rgb, view, Some(on_removed), cx)
         });
         let panel_id = PanelId::from(panel.entity_id());
         let focus = panel.read(cx).focus_handle(cx);
@@ -2644,6 +2644,44 @@ mod tests {
             cx.debug_bounds("#app-panel-title").is_some(),
             "the tab bar must draw the panel's title element (icon, accent), not just its name"
         );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn asking_for_the_active_host_inside_a_view_update_does_not_lease_it() {
+        let _guard = tokio::runtime::Handle::current().enter();
+        let mut cx = TestAppContext::single();
+        cx.update(gpui_kit::component::init);
+        let dir = std::env::temp_dir().join(format!("termicrab-dock-lease-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let vault = Vault::create_at(dir.join("vault.bin"), "pw").unwrap();
+        let (view, cx) = open_workspace(&mut cx, vault);
+
+        view.update_in(cx, |this, window, cx| {
+            let terminal = cx.new(|cx| TerminalView::new(TerminalEngine::new(80, 24), cx));
+            this.open_panel(
+                AppPanelView::Terminal(terminal),
+                Uuid::new_v4(),
+                TabRequest::Terminal,
+                "test",
+                window,
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        let terminal = view.read_with(cx, |this, cx| match this.panels[0].read(cx).view() {
+            AppPanelView::Terminal(view) => view.clone(),
+            _ => unreachable!("expected a terminal panel"),
+        });
+
+        // Ctrl+click on a JSON span dispatches an action from inside the
+        // editor's own update; the workspace listener then asks which panel is
+        // focused. That must not read the view that is mid-update.
+        terminal.update_in(cx, |_, window, cx| {
+            view.update(cx, |this, cx| {
+                let _ = this.active_host_id(window, cx);
+            });
+        });
         std::fs::remove_dir_all(dir).ok();
     }
 
