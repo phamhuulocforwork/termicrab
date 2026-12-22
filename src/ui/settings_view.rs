@@ -1001,14 +1001,15 @@ impl SettingsView {
         cx.notify();
     }
 
-    /// Gap between macro steps: hovering reveals an inline insert button that
-    /// opens a command/password step picker, and the gap is also the drop zone
-    /// for reordering. `boundary` is the insertion index (0 = before the first
-    /// step, `steps.len()` = after the last one).
+    /// Gap between macro steps: hovering reveals an inline insert button when
+    /// `insertable` that opens a command/password step picker, and the gap is
+    /// also the drop zone for reordering. `boundary` is the insertion index
+    /// (0 = before the first step, `steps.len()` = after the last one).
     fn macro_step_gap(
         macro_index: usize,
         boundary: usize,
         open: bool,
+        insertable: bool,
         cx: &Context<Self>,
     ) -> AnyElement {
         let primary = cx.theme().primary;
@@ -1022,12 +1023,13 @@ impl SettingsView {
                 .border_dashed()
                 .border_color(color)
         };
-        div()
+        let mut gap = div()
             .id(("macro-step-gap", key))
             .relative()
             .h(px(24.))
-            .w_full()
-            .child(
+            .w_full();
+        if insertable {
+            gap = gap.child(
                 h_flex()
                     .absolute()
                     .inset_0()
@@ -1132,7 +1134,9 @@ impl SettingsView {
                             }),
                     )
                     .child(line(muted)),
-            )
+            );
+        }
+        gap
             .child(
                 h_flex()
                     .absolute()
@@ -2262,6 +2266,7 @@ impl Render for SettingsView {
                         mi,
                         si,
                         open_insert_gap == Some(mi * 1000 + si),
+                        si > 0,
                         cx,
                     ));
                     items.push(row);
@@ -2270,6 +2275,7 @@ impl Render for SettingsView {
                             mi,
                             si + 1,
                             open_insert_gap == Some(mi * 1000 + si + 1),
+                            false,
                             cx,
                         ));
                     }

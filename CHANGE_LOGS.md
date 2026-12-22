@@ -1,5 +1,38 @@
 # Release Notes / Change Log
 
+## Version: v0.1.6
+
+**Release Date:** 2026-12-22
+
+---
+
+## New Features
+
+* File viewer: Ctrl + and Ctrl - zoom the editor text size (per open editor, not persisted)
+* File viewer: several file popups can be open at once - each new popup cascades from the last, clicking a popup brings it to the front, and closing it or moving it to a tab only affects that popup
+
+## Improvements
+
+* Inline insert buttons are hidden at the very top and bottom of the host list and macro steps (the drag-to-reorder drop zones still work there)
+* The file popup resize corner shows a diagonal resize cursor instead of a pointer
+
+## Bug Fixes
+
+* File viewer: the log level filter chips only appear for log files, not every text file
+
+## Database Changes
+
+* None
+
+## Known Issues
+
+* Dragging files out of the SFTP view is not supported on Windows yet (the GPUI Windows backend has no external drag source)
+* Windows self-update only covers the NSIS setup install; the portable exe and MSI are updated by downloading the release
+* macOS and Windows builds are not fully verified
+* File viewer is read-only; authentication is password and private key only (no keyboard-interactive/2FA, jump hosts, agent or port forwarding)
+
+---
+
 ## Version: v0.1.5
 
 **Release Date:** 2026-12-19

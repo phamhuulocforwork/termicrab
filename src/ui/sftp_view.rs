@@ -14,7 +14,7 @@ use std::{
 
 use gpui_kit::gpui::prelude::*;
 use gpui_kit::gpui::{
-    Bounds, Context, Entity, EventEmitter, ExternalDragPayload, FileDragPaths, KeyBinding,
+    Bounds, Context, Entity, EntityId, EventEmitter, ExternalDragPayload, FileDragPaths, KeyBinding,
     MouseButton, MouseDownEvent, Pixels, Render, Window, anchored, deferred, div, px,
 };
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants};
@@ -206,8 +206,10 @@ pub struct SftpView {
     transfer: Option<TransferState>,
     sort: SortOrder,
     scroll: gpui_kit::gpui::UniformListScrollHandle,
-    /// The single floating preview window, if one is open.
-    popup: Option<Entity<FilePopup>>,
+    /// Floating preview windows, bottom to top: the last one is topmost.
+    popups: Vec<Entity<FilePopup>>,
+    /// Monotonic id for popup layers, so each keeps its own element state.
+    next_popup_serial: usize,
     /// Bounds of the browser area in window coordinates, refreshed every frame
     /// so a maximized popup fills exactly this pane.
     content_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
@@ -277,7 +279,8 @@ impl SftpView {
             transfer: None,
             sort: SortOrder::default(),
             scroll: gpui_kit::gpui::UniformListScrollHandle::new(),
-            popup: None,
+            popups: Vec::new(),
+            next_popup_serial: 0,
             content_bounds: Rc::new(Cell::new(None)),
             search_name_input,
             search_ext_input,
@@ -691,41 +694,45 @@ impl SftpView {
         let read_only = self.read_only;
         let content_bounds = self.content_bounds.clone();
         cx.defer_in(window, move |this, window, cx| {
-            if let Some(popup) = this.popup.clone() {
-                popup.update(cx, |popup, cx| popup.show(entry, client, window, cx));
-                return;
-            }
+            let body = popup_body_for(entry.clone(), client, read_only, window, cx);
             let owner = cx.entity();
-            this.popup = Some(cx.new(move |cx| {
-                FilePopup::new(
-                    owner,
-                    read_only,
-                    content_bounds,
-                    client,
-                    entry,
-                    window,
-                    cx,
-                )
+            let serial = this.next_popup_serial;
+            this.next_popup_serial += 1;
+            this.popups.push(cx.new(move |_| {
+                FilePopup::new(owner, entry, body, content_bounds, serial, window)
             }));
             cx.notify();
         });
     }
 
-    /// Called by the preview window's close button.
-    pub(crate) fn close_preview(&mut self, cx: &mut Context<Self>) {
-        self.popup = None;
+    /// Called by a preview window's close button.
+    pub(crate) fn close_preview(&mut self, id: EntityId, cx: &mut Context<Self>) {
+        self.popups.retain(|popup| popup.entity_id() != id);
         cx.notify();
+    }
+
+    /// Bring a preview window to the front by moving it to the end.
+    pub(crate) fn raise_popup(&mut self, id: EntityId, cx: &mut Context<Self>) {
+        let Some(index) = self.popups.iter().position(|popup| popup.entity_id() == id) else {
+            return;
+        };
+        if index + 1 < self.popups.len() {
+            let popup = self.popups.remove(index);
+            self.popups.push(popup);
+            cx.notify();
+        }
     }
 
     /// Called by the preview window's "open in tab" button: the popup closes and
     /// the workspace installs the already-loaded editor as a new tab.
     pub(crate) fn open_preview_in_tab(
         &mut self,
+        id: EntityId,
         entry: FileMeta,
         editor: Entity<EditorView>,
         cx: &mut Context<Self>,
     ) {
-        self.popup = None;
+        self.popups.retain(|popup| popup.entity_id() != id);
         cx.emit(SftpEvent::OpenFileInTab {
             name: entry.name,
             editor,
@@ -1386,15 +1393,27 @@ impl Render for SftpView {
             );
         }
 
-        // The preview floats above the tree: `deferred` paints it after every
+        // The previews float above the tree: `deferred` paints each after every
         // ancestor, and `anchored` positions it in window coordinates so the
-        // browser underneath stays clickable.
+        // browser underneath stays clickable. One layer per popup, in stacking
+        // order, each with its own element id so their inner state stays apart.
         // Hand the current pane bounds to the popup before it renders, so a
         // maximized popup tracks window resizes without any extra plumbing.
-        let popup = self.popup.clone().map(|popup| {
-            let origin = popup.read(cx).origin();
-            deferred(anchored().position(origin).child(popup)).with_priority(1)
-        });
+        let popups = self
+            .popups
+            .iter()
+            .enumerate()
+            .map(|(index, popup)| {
+                let (origin, serial) = {
+                    let popup = popup.read(cx);
+                    (popup.origin(), popup.serial())
+                };
+                let layer = div()
+                    .id(("file-popup-layer", serial))
+                    .child(popup.clone());
+                deferred(anchored().position(origin).child(layer)).with_priority(index + 1)
+            })
+            .collect::<Vec<_>>();
         let content_bounds = self.content_bounds.clone();
         let mut shell = div()
             .on_children_prepainted(move |prepainted, _, _| {
@@ -1407,7 +1426,7 @@ impl Render for SftpView {
             .relative()
             .size_full()
             .child(root);
-        if let Some(popup) = popup {
+        for popup in popups {
             shell = shell.child(popup);
         }
         shell

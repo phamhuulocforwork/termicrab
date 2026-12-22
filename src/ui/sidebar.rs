@@ -109,9 +109,14 @@ impl SidebarView {
         }
     }
 
-    /// Gap between two host cards: hover shows an inline insert button, a card
-    /// drag shows the drop zone.
-    fn host_gap(boundary: usize, filter_active: bool, cx: &mut Context<Self>) -> AnyElement {
+    /// Gap between two host cards: hover shows an inline insert button when
+    /// `insertable`, a card drag always shows the drop zone.
+    fn host_gap(
+        boundary: usize,
+        filter_active: bool,
+        insertable: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let muted = cx.theme().muted_foreground;
         let primary = cx.theme().primary;
         let line = |color: Hsla| {
@@ -131,27 +136,29 @@ impl SidebarView {
             return gap.into_any_element();
         }
 
-        gap.child(
-            h_flex()
-                .absolute()
-                .inset_0()
-                .items_center()
-                .opacity(0.)
-                .hover(|style| style.opacity(1.))
-                .child(line(muted))
-                .child(
-                    div()
-                        .id(("host-gap-insert", boundary))
-                        .flex_shrink_0()
-                        .cursor_pointer()
-                        .text_color(muted)
-                        .child(Icon::new(AssetIconName::CirclePlus).size(px(14.)))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.emit_host(SidebarEvent::InsertHost(boundary), cx);
-                        })),
-                )
-                .child(line(muted)),
-        )
+        gap.when(insertable, |gap| {
+            gap.child(
+                h_flex()
+                    .absolute()
+                    .inset_0()
+                    .items_center()
+                    .opacity(0.)
+                    .hover(|style| style.opacity(1.))
+                    .child(line(muted))
+                    .child(
+                        div()
+                            .id(("host-gap-insert", boundary))
+                            .flex_shrink_0()
+                            .cursor_pointer()
+                            .text_color(muted)
+                            .child(Icon::new(AssetIconName::CirclePlus).size(px(14.)))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.emit_host(SidebarEvent::InsertHost(boundary), cx);
+                            })),
+                    )
+                    .child(line(muted)),
+            )
+        })
         .child(
             h_flex()
                 .absolute()
@@ -495,11 +502,12 @@ impl Render for SidebarView {
         let host_count = cards.len();
         let mut items: Vec<AnyElement> = Vec::with_capacity(host_count * 2 + 1);
         for (boundary, card) in cards.into_iter().enumerate() {
-            items.push(Self::host_gap(boundary, filter_active, cx));
+            let insertable = boundary > 0 && boundary < host_count;
+            items.push(Self::host_gap(boundary, filter_active, insertable, cx));
             items.push(card);
         }
         if host_count > 0 {
-            items.push(Self::host_gap(host_count, filter_active, cx));
+            items.push(Self::host_gap(host_count, filter_active, false, cx));
         }
 
         let list = if host_count == 0 {

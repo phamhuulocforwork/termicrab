@@ -249,6 +249,34 @@ pub fn is_text_previewable(name: &str, len: u64) -> bool {
     len <= limit
 }
 
+/// Whether a name looks like a log file: a `.log` segment anywhere in the
+/// name (`app.log`, `auth.log.1`, `auth.log.gz`) or one of the extensionless
+/// names classic loggers write, rotated or not (`syslog`, `syslog.1`).
+pub fn is_log_file(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    let mut segments = lower.split('.');
+    let stem = segments.next().unwrap_or("");
+    if segments.any(|segment| segment == "log") {
+        return true;
+    }
+    matches!(
+        stem,
+        "log"
+            | "syslog"
+            | "messages"
+            | "auth"
+            | "secure"
+            | "cron"
+            | "daemon"
+            | "kern"
+            | "dmesg"
+            | "wtmp"
+            | "btmp"
+            | "faillog"
+            | "lastlog"
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -290,6 +318,25 @@ mod tests {
         assert!(icon_path("src", true, false).as_ref().contains("folder.svg"));
         assert!(icon_path("src", true, true).as_ref().contains("folder_open.svg"));
         assert!(icon_path("main.rs", false, false).as_ref().contains("rust.svg"));
+    }
+
+    #[test]
+    fn log_names_are_recognised() {
+        for name in [
+            "app.log",
+            "auth.log.1",
+            "auth.log.gz",
+            "syslog",
+            "syslog.1",
+            "messages",
+            "messages.2024",
+            "dmesg",
+        ] {
+            assert!(is_log_file(name), "name: {name}");
+        }
+        for name in ["notes.txt", "main.rs", "README.md", "catalog", "logo.png"] {
+            assert!(!is_log_file(name), "name: {name}");
+        }
     }
 
     #[test]

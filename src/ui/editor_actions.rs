@@ -12,6 +12,8 @@ gpui_kit::gpui::actions!(
         EditorCopySelection,
         EditorSelectAll,
         ToggleSoftWrap,
+        EditorZoomIn,
+        EditorZoomOut,
     ]
 );
 

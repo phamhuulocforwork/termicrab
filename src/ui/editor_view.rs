@@ -27,13 +27,14 @@ use tokio_util::sync::CancellationToken;
 
 use super::editor_actions::{
     EditorClearSearch, EditorCopySelection, EditorFocusSearch, EditorPageDown, EditorPageUp,
-    EditorSelectAll, OpenJsonPreview, ToggleSoftWrap,
+    EditorSelectAll, EditorZoomIn, EditorZoomOut, OpenJsonPreview, ToggleSoftWrap,
 };
 use super::editor_caret::{
     CaretSelection, TextPoint, caret_head_for_keystroke, caret_offset_on_line, clamp_offset,
     copy_between, move_document_end, move_document_start, selection_range_on_line,
 };
 use super::editor_line::{EditorLineText, EditorPointerState};
+use super::file_icons::is_log_file;
 use crate::{
     editor::{
         Document, HighlightColors, HighlightContext, LineHighlighter, LogLevel, RowMap,
@@ -315,6 +316,17 @@ fn follow_after_scroll(follow: bool, lines: i32) -> bool {
     lines >= 0 && follow
 }
 
+/// Bounds for Ctrl +/- and Ctrl+wheel zoom in the editor.
+const MIN_ZOOM_FONT_SIZE: f32 = 8.0;
+const MAX_ZOOM_FONT_SIZE: f32 = 32.0;
+
+fn zoomed_font_size(base: f32, steps: i32) -> f32 {
+    if steps == 0 {
+        return base;
+    }
+    (base + steps as f32).clamp(MIN_ZOOM_FONT_SIZE, MAX_ZOOM_FONT_SIZE)
+}
+
 /// Matches inside `range`, paired with their index in the *full* match list.
 /// The index is what the current-match highlight must use: enumerating the
 /// filtered subset would renumber matches and highlight the wrong hit.
@@ -405,6 +417,10 @@ pub struct EditorView {
     preferred_column: usize,
     pointer: EditorPointerState,
     read_only: bool,
+    /// Whether the file is a log: only then the level filter chips are shown.
+    is_log: bool,
+    /// Transient Ctrl +/- zoom steps on top of the configured font size.
+    zoom_steps: i32,
     json_spans: HashMap<usize, Arc<[Range<usize>]>>,
     json_pending: HashSet<usize>,
     json_epoch: u64,
@@ -451,8 +467,12 @@ impl EditorView {
             KeyBinding::new("ctrl-a", EditorSelectAll, Some("Editor")),
             KeyBinding::new("cmd-a", EditorSelectAll, Some("Editor")),
             KeyBinding::new("alt-z", ToggleSoftWrap, Some("Editor")),
+            KeyBinding::new("ctrl-=", EditorZoomIn, Some("Editor")),
+            KeyBinding::new("ctrl-+", EditorZoomIn, Some("Editor")),
+            KeyBinding::new("ctrl--", EditorZoomOut, Some("Editor")),
         ]);
         let pane_focus = cx.focus_handle();
+        let is_log = is_log_file(path.rsplit('/').next().unwrap_or(""));
         let mut this = Self {
             client,
             document: Arc::new(Document::new(path.clone())),
@@ -481,6 +501,8 @@ impl EditorView {
             preferred_column: 0,
             pointer: EditorPointerState::default(),
             read_only,
+            is_log,
+            zoom_steps: 0,
             json_spans: HashMap::new(),
             json_pending: HashSet::new(),
             json_epoch: 0,
@@ -556,6 +578,18 @@ impl EditorView {
         // The wrapped list measures items itself; reset so heights are fresh.
         self.list_state.reset(self.visible_count());
         cx.notify();
+    }
+
+    /// Ctrl +/- zoom: a transient offset over the configured font size.
+    fn zoom(&mut self, steps: i32, cx: &mut Context<Self>) {
+        let base = Settings::load().editor_font_size_px();
+        let next = self.zoom_steps.saturating_add(steps);
+        // Stop at the clamp instead of piling up invisible steps that would
+        // have to be undone before the size moves again.
+        if zoomed_font_size(base, next) != zoomed_font_size(base, self.zoom_steps) {
+            self.zoom_steps = next;
+            cx.notify();
+        }
     }
 
     /// Re-sync the wrapped list and the scroll cursor with the row count.
@@ -1352,37 +1386,39 @@ impl Render for EditorView {
                     .child("Read-only"),
             );
         }
-        let mut level_chips = h_flex().items_center().gap(px(2.));
-        for (index, level) in [
-            LogLevel::Trace,
-            LogLevel::Debug,
-            LogLevel::Info,
-            LogLevel::Warn,
-            LogLevel::Error,
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let enabled = level_filter.contains(level);
-            let color = level_chip_color(level, danger, warning, info, muted);
-            level_chips = level_chips.child(
-                div()
-                    .id(("editor-level", index))
-                    .cursor_pointer()
-                    .rounded(px(3.))
-                    .px(px(4.))
-                    .py(px(1.))
-                    .text_xs()
-                    .when(enabled, |chip| chip.text_color(color).bg(color.opacity(0.12)))
-                    .when(!enabled, |chip| chip.text_color(muted.opacity(0.6)))
-                    .hover(|chip| chip.bg(color.opacity(0.08)))
-                    .child(level_chip_label(level))
-                    .on_click(
-                        cx.listener(move |this, _, _, cx| this.set_level_filter(level, cx)),
-                    ),
-            );
+        if self.is_log {
+            let mut level_chips = h_flex().items_center().gap(px(2.));
+            for (index, level) in [
+                LogLevel::Trace,
+                LogLevel::Debug,
+                LogLevel::Info,
+                LogLevel::Warn,
+                LogLevel::Error,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let enabled = level_filter.contains(level);
+                let color = level_chip_color(level, danger, warning, info, muted);
+                level_chips = level_chips.child(
+                    div()
+                        .id(("editor-level", index))
+                        .cursor_pointer()
+                        .rounded(px(3.))
+                        .px(px(4.))
+                        .py(px(1.))
+                        .text_xs()
+                        .when(enabled, |chip| chip.text_color(color).bg(color.opacity(0.12)))
+                        .when(!enabled, |chip| chip.text_color(muted.opacity(0.6)))
+                        .hover(|chip| chip.bg(color.opacity(0.08)))
+                        .child(level_chip_label(level))
+                        .on_click(
+                            cx.listener(move |this, _, _, cx| this.set_level_filter(level, cx)),
+                        ),
+                );
+            }
+            toolbar = toolbar.child(level_chips);
         }
-        toolbar = toolbar.child(level_chips);
         toolbar = toolbar
             .child(
                 div()
@@ -1544,15 +1580,16 @@ impl Render for EditorView {
         };
 
         let font_settings = Settings::load();
+        let font_size = zoomed_font_size(font_settings.editor_font_size_px(), self.zoom_steps);
         let mut root = v_flex()
             .id("editor-view")
             .debug_selector(|| "#editor-view".to_string())
             .size_full()
             .min_h_0()
             .font_family(font_settings.editor_font_family())
-            .text_size(px(font_settings.editor_font_size_px()))
+            .text_size(px(font_size))
             .font_weight(font_settings.editor_font_weight.to_gpui())
-            .line_height(px(font_settings.editor_line_height_px()))
+            .line_height(px(font_size * font_settings.editor_line_height.factor()))
             .track_focus(&self.pane_focus)
             .key_context("Editor")
             .on_action(cx.listener(|this, _: &EditorFocusSearch, window, cx| {
@@ -1574,6 +1611,8 @@ impl Render for EditorView {
             }))
             .on_action(cx.listener(|this, _: &EditorSelectAll, _, cx| this.select_all(cx)))
             .on_action(cx.listener(|this, _: &ToggleSoftWrap, _, cx| this.toggle_soft_wrap(cx)))
+            .on_action(cx.listener(|this, _: &EditorZoomIn, _, cx| this.zoom(1, cx)))
+            .on_action(cx.listener(|this, _: &EditorZoomOut, _, cx| this.zoom(-1, cx)))
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
                 if this.handle_caret_key(&event.keystroke, cx) {
                     cx.stop_propagation();
@@ -1701,6 +1740,17 @@ mod tests {
         for ix in [0, 44, 1247, 1999] {
             assert!(document.line_str(ix).is_some());
         }
+    }
+
+    #[test]
+    fn zoomed_font_size_clamps_to_readable_range() {
+        assert_eq!(zoomed_font_size(13.0, 0), 13.0);
+        assert_eq!(zoomed_font_size(13.0, 1), 14.0);
+        assert_eq!(zoomed_font_size(13.0, -2), 11.0);
+        assert_eq!(zoomed_font_size(13.0, 100), MAX_ZOOM_FONT_SIZE);
+        assert_eq!(zoomed_font_size(13.0, -100), MIN_ZOOM_FONT_SIZE);
+        // An unzoomed view keeps whatever size the settings file has.
+        assert_eq!(zoomed_font_size(96.0, 0), 96.0);
     }
 
     #[test]

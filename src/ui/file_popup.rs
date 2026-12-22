@@ -12,8 +12,8 @@ use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{ActiveTheme, Sizable, h_flex, v_flex};
 use gpui_kit::gpui::{
-    AppContext, Bounds, Context, DragMoveEvent, Entity, InteractiveElement, IntoElement,
-    MouseButton, MouseDownEvent, ParentElement, Pixels, Point, Render, Size,
+    AppContext, Bounds, Context, CursorStyle, DragMoveEvent, Entity, InteractiveElement,
+    IntoElement, MouseButton, MouseDownEvent, ParentElement, Pixels, Point, Render, Size,
     StatefulInteractiveElement, Styled, Window, div, px, svg,
 };
 
@@ -28,16 +28,27 @@ use crate::ui::sftp_view::{SftpView, format_size};
 /// Default and minimum sizes, in pixels.
 const DEFAULT_SIZE: (f32, f32) = (720., 480.);
 const MIN_SIZE: (f32, f32) = (360., 240.);
+/// Offset between cascaded popup origins, in pixels.
+const CASCADE_OFFSET: f32 = 24.;
 /// How much of the popup must stay on screen, so it can always be grabbed back.
 const KEEP_VISIBLE: f32 = 96.;
 const TITLE_BAR_HEIGHT: f32 = 32.;
 
-/// Payloads that make gpui report pointer moves outside the element under the
-/// pointer: one for the title bar, one for the resize grip.
-#[derive(Clone)]
-pub struct PopupDrag;
-#[derive(Clone)]
-pub struct PopupResizeDrag;
+/// Payload for the title-bar move and the corner resize gestures. It carries
+/// the popup that started the drag: `on_drag_move` fires for every listener in
+/// the window, so each popup must ignore drags its siblings started.
+#[derive(Clone, Copy)]
+pub struct PopupDrag {
+    serial: usize,
+    resize: bool,
+}
+
+impl PopupDrag {
+    /// Whether this payload is the given gesture of the popup with `serial`.
+    fn owns(self, serial: usize, resize: bool) -> bool {
+        self.serial == serial && self.resize == resize
+    }
+}
 
 /// Empty element drawn under the cursor while dragging.
 struct PopupGhost;
@@ -60,7 +71,8 @@ pub enum PopupBody {
 
 pub struct FilePopup {
     owner: Entity<SftpView>,
-    read_only: bool,
+    /// Layer id: keeps each popup's element state separate from its siblings'.
+    serial: usize,
     entry: FileMeta,
     body: PopupBody,
     /// Top-left corner in window coordinates.
@@ -82,30 +94,31 @@ pub struct FilePopup {
 impl FilePopup {
     pub fn new(
         owner: Entity<SftpView>,
-        read_only: bool,
-        content_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
-        client: SftpClient,
         entry: FileMeta,
+        body: PopupBody,
+        content_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+        serial: usize,
         window: &mut Window,
-        cx: &mut Context<Self>,
     ) -> Self {
-        let body = popup_body_for(entry.clone(), client, read_only, window, cx);
         let viewport = window.viewport_size();
         let size = clamp_size(
             Size::new(px(DEFAULT_SIZE.0), px(DEFAULT_SIZE.1)),
             viewport,
         );
+        // Cascade successive popups so a new one does not sit exactly behind
+        // the previous one.
+        let offset = (serial % 8) as f32 * CASCADE_OFFSET;
         let origin = clamp_origin(
             Point::new(
-                px((f32::from(viewport.width) - f32::from(size.width)) * 0.5),
-                px((f32::from(viewport.height) - f32::from(size.height)) * 0.5),
+                px((f32::from(viewport.width) - f32::from(size.width)) * 0.5 + offset),
+                px((f32::from(viewport.height) - f32::from(size.height)) * 0.5 + offset),
             ),
             size,
             viewport,
         );
         Self {
             owner,
-            read_only,
+            serial,
             entry,
             body,
             origin,
@@ -118,17 +131,9 @@ impl FilePopup {
         }
     }
 
-    /// Show another file in the same window: position and size stay put.
-    pub fn show(
-        &mut self,
-        entry: FileMeta,
-        client: SftpClient,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.body = popup_body_for(entry.clone(), client, self.read_only, window, cx);
-        self.entry = entry;
-        cx.notify();
+    /// Stable layer id of this popup.
+    pub fn serial(&self) -> usize {
+        self.serial
     }
 
     /// Top-left corner where the popup is drawn, taking maximize into account.
@@ -172,6 +177,13 @@ impl FilePopup {
         }
     }
 
+    /// Bring this popup to the front of the stack.
+    fn raise(&self, cx: &mut Context<Self>) {
+        let owner = self.owner.clone();
+        let id = cx.entity().entity_id();
+        owner.update(cx, |this, cx| this.raise_popup(id, cx));
+    }
+
     /// Close, maximize and "open as tab" buttons, right-aligned in the title bar.
     fn title_actions(
         &self,
@@ -189,6 +201,7 @@ impl FilePopup {
                     .compact()
                     .on_click(cx.listener(|this: &mut Self, _, _, cx| {
                         let owner = this.owner.clone();
+                        let id = cx.entity().entity_id();
                         let title = this.entry.name.clone();
                         match &this.body {
                             PopupBody::Text(_) => {
@@ -197,7 +210,7 @@ impl FilePopup {
                                 };
                                 let entry = this.entry.clone();
                                 owner.update(cx, |this, cx| {
-                                    this.open_preview_in_tab(entry, editor, cx)
+                                    this.open_preview_in_tab(id, entry, editor, cx)
                                 });
                             }
                             PopupBody::Json(view) => {
@@ -237,13 +250,20 @@ impl FilePopup {
                     .compact()
                     .on_click(cx.listener(|this: &mut Self, _, _, cx| {
                         let owner = this.owner.clone();
-                        owner.update(cx, |this, cx| this.close_preview(cx));
+                        let id = cx.entity().entity_id();
+                        owner.update(cx, |this, cx| this.close_preview(id, cx));
                     })),
             )
             .id("file-popup-actions")
             // Stop the press here so a button never starts a title-bar drag of
             // the whole window.
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this: &mut Self, _, _, cx| {
+                    this.raise(cx);
+                    cx.stop_propagation();
+                }),
+            )
     }
 
     fn start_drag(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
@@ -401,9 +421,22 @@ impl Render for FilePopup {
                     this.start_drag(event.position, cx);
                 }),
             )
-            .on_drag(PopupDrag, |_, _, _, cx| cx.new(|_| PopupGhost))
+            .on_drag(
+                PopupDrag {
+                    serial: self.serial,
+                    resize: false,
+                },
+                |_, _, _, cx| cx.new(|_| PopupGhost),
+            )
             .on_drag_move::<PopupDrag>(cx.listener(
                 |this: &mut Self, event: &DragMoveEvent<PopupDrag>, window, cx| {
+                    if !event
+                        .dragged_item()
+                        .downcast_ref::<PopupDrag>()
+                        .is_some_and(|drag| drag.owns(this.serial, false))
+                    {
+                        return;
+                    }
                     let viewport = window.viewport_size();
                     this.drag_to(event.event.position, viewport, cx);
                 },
@@ -461,16 +494,32 @@ impl Render for FilePopup {
             .bottom(px(0.))
             .w(px(16.))
             .h(px(16.))
-            .cursor_pointer()
+            // The bottom-right corner grows down-right, so it wants the
+            // nwse-resize cursor (the other diagonal is for the top-right and
+            // bottom-left corners).
+            .cursor(CursorStyle::ResizeUpLeftDownRight)
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this: &mut Self, event: &MouseDownEvent, _window, cx| {
                     this.start_resize(event.position, cx);
                 }),
             )
-            .on_drag(PopupResizeDrag, |_, _, _, cx| cx.new(|_| PopupGhost))
-            .on_drag_move::<PopupResizeDrag>(cx.listener(
-                |this: &mut Self, event: &DragMoveEvent<PopupResizeDrag>, window, cx| {
+            .on_drag(
+                PopupDrag {
+                    serial: self.serial,
+                    resize: true,
+                },
+                |_, _, _, cx| cx.new(|_| PopupGhost),
+            )
+            .on_drag_move::<PopupDrag>(cx.listener(
+                |this: &mut Self, event: &DragMoveEvent<PopupDrag>, window, cx| {
+                    if !event
+                        .dragged_item()
+                        .downcast_ref::<PopupDrag>()
+                        .is_some_and(|drag| drag.owns(this.serial, true))
+                    {
+                        return;
+                    }
                     let viewport = window.viewport_size();
                     this.resize_to(event.event.position, viewport, cx);
                 },
@@ -490,6 +539,11 @@ impl Render for FilePopup {
             // Clicks, hover and wheel inside the popup must not reach the tree
             // drawn behind it (`HitboxBehavior::BlockMouse`).
             .occlude()
+            // Any press anywhere on the surface brings this popup to the front.
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this: &mut Self, _, _, cx| this.raise(cx)),
+            )
             // The JSON span action is normally handled by the workspace, but
             // this popup is drawn deferred: take it here, hand the tab request
             // to the browser, and stop it so the workspace does not open a
@@ -497,12 +551,13 @@ impl Render for FilePopup {
             .on_action(cx.listener(
                 |this: &mut Self, action: &OpenJsonPreview, _window, cx| {
                     let owner = this.owner.clone();
+                    let id = cx.entity().entity_id();
                     let title = action.title.to_string();
                     let source = action.source.clone();
                     cx.stop_propagation();
                     owner.update(cx, |this, cx| {
                         this.open_json_in_tab(title, source, cx);
-                        this.close_preview(cx);
+                        this.close_preview(id, cx);
                     });
                 },
             ))
@@ -637,6 +692,20 @@ mod tests {
         cx.simulate_click(point(px(20.), px(20.)), Modifiers::default());
         assert_eq!(under.get(), 1);
         assert_eq!(over.get(), 1);
+    }
+
+    #[test]
+    fn a_popup_only_follows_its_own_drag() {
+        let title_drag = PopupDrag {
+            serial: 2,
+            resize: false,
+        };
+        assert!(title_drag.owns(2, false));
+        assert!(
+            !title_drag.owns(3, false),
+            "a sibling popup must ignore this drag"
+        );
+        assert!(!title_drag.owns(2, true), "a title drag must not resize");
     }
 
     #[test]
