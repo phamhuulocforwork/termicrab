@@ -2618,6 +2618,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn tab_bar_renders_the_panel_title_element() {
+        let _guard = tokio::runtime::Handle::current().enter();
+        let mut cx = TestAppContext::single();
+        cx.update(gpui_kit::component::init);
+        let dir = std::env::temp_dir().join(format!("termicrab-dock-title-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let vault = Vault::create_at(dir.join("vault.bin"), "pw").unwrap();
+        let (view, cx) = open_workspace(&mut cx, vault);
+
+        view.update_in(cx, |this, window, cx| {
+            let terminal = cx.new(|cx| TerminalView::new(TerminalEngine::new(80, 24), cx));
+            this.open_panel(
+                AppPanelView::Terminal(terminal),
+                Uuid::new_v4(),
+                TabRequest::Terminal,
+                "test",
+                window,
+                cx,
+            );
+        });
+        cx.run_until_parked();
+
+        assert!(
+            cx.debug_bounds("#app-panel-title").is_some(),
+            "the tab bar must draw the panel's title element (icon, accent), not just its name"
+        );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
     async fn moving_a_panel_to_a_split_creates_two_groups() {
         let _guard = tokio::runtime::Handle::current().enter();
         let mut cx = TestAppContext::single();

@@ -155,8 +155,16 @@ impl AppPanel {
         released
     }
 
-    fn icon(&self) -> Icon {
-        match &self.view {
+    /// The tab label: the title, or an ellipsis when it is empty.
+    fn title_label(&self) -> SharedString {
+        if self.title.is_empty() {
+            SharedString::from("…")
+        } else {
+            self.title.clone()
+        }
+    }
+
+    fn icon(&self) -> Icon {        match &self.view {
             AppPanelView::Terminal(_) => Icon::new(IconName::SquareTerminal),
             AppPanelView::Sftp(_) => Icon::new(IconName::Folder),
             AppPanelView::File(_) => Icon::new(IconName::FileText),
@@ -194,20 +202,13 @@ impl BasePanel for AppPanel {
 }
 
 impl Panel for AppPanel {
-    fn tab_name(&self, _: &App) -> Option<SharedString> {
-        Some(if self.title.is_empty() {
-            "…".into()
-        } else {
-            self.title.clone()
-        })
-    }
-
     fn title(
         &mut self,
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> impl gpui_kit::gpui::IntoElement {
         let mut title = h_flex()
+            .debug_selector(|| "#app-panel-title".to_string())
             .h_full()
             .w_full()
             .items_center()
@@ -217,7 +218,8 @@ impl Panel for AppPanel {
             // The host's tag colour as a bottom border, like the old tab strip.
             title = title.border_b_2().border_color(rgb(accent));
         }
-        title.child(self.title.clone())
+        let label = self.title_label();
+        title.child(label)
     }
 }
 
@@ -274,7 +276,7 @@ mod tests {
         let mut cx = TestAppContext::single();
         let (panel, _) = terminal_panel(&mut cx, "");
         cx.update(|cx| {
-            assert_eq!(panel.read(cx).tab_name(cx).as_deref(), Some("…"));
+            assert_eq!(panel.read(cx).title_label().as_ref(), "…");
         });
     }
 
