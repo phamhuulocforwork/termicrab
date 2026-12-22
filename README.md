@@ -54,6 +54,11 @@ Linux first. macOS and Windows are untested.
   horizontal scrolling.
 - Parallel range reads; files larger than 256 MB show only the last 64 MB.
 
+### Workspace
+- Every tab (terminal, SFTP, file, JSON, settings) is a dock panel: drag a tab
+  to a pane's edge to split it, onto another pane's center to move it, and
+  resize the dividers. Splitting needs a second tab open.
+
 ### Host key verification
 - Trust on first use: the SHA256 fingerprint is shown in a dialog and saved to
   the app's `known_hosts`; changed host keys are rejected.
@@ -159,7 +164,7 @@ src/
     ├── sidebar.rs          # host list
     ├── host_dialog.rs      # add/edit host
     ├── host_list.rs        # SFTP host list
-    ├── tabs.rs             # tab strip
+    ├── app_panel.rs        # dock panel wrapping a tab view
     ├── terminal_view.rs    # terminal view
     ├── sftp_view.rs        # SFTP browser
     ├── editor_view.rs      # file viewer
