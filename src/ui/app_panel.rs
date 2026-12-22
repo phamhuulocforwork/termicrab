@@ -207,9 +207,15 @@ impl Panel for AppPanel {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> impl gpui_kit::gpui::IntoElement {
-        let mut title = h_flex().items_center().gap(px(6.)).child(self.icon());
+        let mut title = h_flex()
+            .h_full()
+            .w_full()
+            .items_center()
+            .gap(px(6.))
+            .child(self.icon());
         if let Some(accent) = self.accent_rgb {
-            title = title.child(div().w(px(6.)).h(px(6.)).rounded_full().bg(rgb(accent)));
+            // The host's tag colour as a bottom border, like the old tab strip.
+            title = title.border_b_2().border_color(rgb(accent));
         }
         title.child(self.title.clone())
     }

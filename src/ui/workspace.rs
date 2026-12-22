@@ -15,7 +15,7 @@ use gpui_kit::gpui::prelude::*;use gpui_kit::gpui::{
 };
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants};
 use gpui_kit::component::dock::{
-    ClosePanel, DockArea, DockPlacement, DockSkin, PaneRef, PanelId, PanelStyle, panel_handle,
+    DockArea, DockPlacement, DockSkin, PaneRef, PanelId, PanelStyle, panel_handle,
 };
 use gpui_kit::component::input::Escape;
 use gpui_kit::component::notification::Notification;
@@ -53,7 +53,7 @@ use super::{
     json_view::JsonView,
     terminal_view::{TerminalEvent, TerminalView},
     workspace_actions::{
-        NextTab, OpenCommandPalette, OpenSettings, PrevTab, ToggleSidebar,
+        CloseActiveTab, NextTab, OpenCommandPalette, OpenSettings, PrevTab, ToggleSidebar,
     },
     update_status,
 };
@@ -119,13 +119,13 @@ pub struct WorkspaceView {
     /// Keyboard dispatch target when no nested input should keep focus (tab
     /// shortcuts, and after switching away from an unmounted tab).
     shell_focus: FocusHandle,
-    /// Set when a tab becomes active outside a `Window` task; flushed in `render`.
-    pending_content_focus: bool,
     settings_panel: Option<Entity<SettingsView>>,
     /// Where the add-host dialog should insert the new host, if it was opened
     /// from a gap in the sidebar host list.
     pending_host_insert: Option<usize>,
     command_palette: Option<Entity<CommandPalette>>,
+    /// Panel focused when the palette opened, restored when it closes.
+    palette_return_panel: Option<PanelId>,
     sidebar_collapsed: bool,
     /// Startup update prompt: shown once per session when a newer release is found.
     update_prompted: bool,
@@ -218,10 +218,10 @@ impl WorkspaceView {
             reconnect_attempts: HashMap::new(),
             pending_notices: Vec::new(),
             shell_focus,
-            pending_content_focus: false,
             settings_panel: None,
             pending_host_insert: None,
             command_palette: None,
+            palette_return_panel: None,
             sidebar_collapsed: false,
             update_prompted: false,
             restart_prompted: false,
@@ -308,24 +308,40 @@ impl WorkspaceView {
         let Some(next) = self.neighbor_panel_id(current, delta, cx) else {
             return;
         };
-        self.dock
-            .update(cx, |dock, cx| dock.select_panel(next, window, cx));
+        self.focus_panel(next, window, cx);
         self.sync_sidebar_active_host(cx);
     }
 
-    /// The next/previous tab in the same tab group as `current`.
+    /// The next/previous tab in the same tab group as `current`, wrapping
+    /// around. Relative to `current`, not to the group's active tab.
     fn neighbor_panel_id(&self, current: PanelId, delta: isize, cx: &App) -> Option<PanelId> {
         let tree = self.dock.read(cx).layout(DockPlacement::Center)?;
         let group = tree.find_node(tree.find_panel_node(current)?)?;
-        let PaneRef::Tabs { panels, active_ix } = group.kind() else {
+        let PaneRef::Tabs { panels, .. } = group.kind() else {
             return None;
         };
-        if panels.is_empty() {
-            return None;
-        }
         let len = panels.len() as isize;
-        let next = (active_ix as isize + delta).rem_euclid(len) as usize;
+        let current_ix = panels.iter().position(|panel| *panel == current)? as isize;
+        let next = (current_ix + delta).rem_euclid(len) as usize;
         panels.get(next).copied()
+    }
+
+    /// Select `panel_id` in the dock and move keyboard focus into its content.
+    ///
+    /// `DockArea::select_panel` only changes the layout's active tab; focus is
+    /// reconciled a frame later, so nudge it like `open_panel` does.
+    fn focus_panel(&self, panel_id: PanelId, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(panel) = self
+            .panels
+            .iter()
+            .find(|panel| PanelId::from(panel.entity_id()) == panel_id)
+        else {
+            return;
+        };
+        let focus = panel.read(cx).focus_handle(cx);
+        self.dock
+            .update(cx, |dock, cx| dock.select_panel(panel_id, window, cx));
+        cx.defer_in(window, move |_, window, cx| focus.focus(window, cx));
     }
 
     /// The panel whose content currently holds focus, if any.
@@ -397,11 +413,18 @@ impl WorkspaceView {
         .detach();
     }
 
-    /// Ask for keyboard focus to return to the active panel on the next frame
-    /// (used when a dialog that held focus closes).
-    fn request_content_focus(&mut self, cx: &mut Context<Self>) {
-        self.pending_content_focus = true;
-        cx.notify();
+    /// Close the focused panel (or the first active one) from the app side.
+    ///
+    /// The dock's own `ClosePanel` refuses to close a group's last visible
+    /// panel, so ctrl-w goes through this instead.
+    fn close_active_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(panel_id) = self
+            .focused_panel_id(window, cx)
+            .or_else(|| self.first_active_panel(cx))
+        else {
+            return;
+        };
+        self.close_panel(panel_id, window, cx);
     }
 
     /// Close a panel from the app side: release its resources, drop the record,
@@ -623,7 +646,7 @@ impl WorkspaceView {
         let palette_shortcut: &'static str =
             Box::leak(Settings::load().normalized_palette_shortcut().into_boxed_str());
         cx.bind_keys([
-            KeyBinding::new("ctrl-w", ClosePanel, None),
+            KeyBinding::new("ctrl-w", CloseActiveTab, None),
             KeyBinding::new("ctrl-b", ToggleSidebar, None),
             KeyBinding::new("ctrl-tab", NextTab, None),
             KeyBinding::new("ctrl-shift-tab", PrevTab, None),
@@ -700,6 +723,7 @@ impl WorkspaceView {
             });
             return;
         }
+        self.palette_return_panel = self.focused_panel_id(window, cx);
         let entries: Vec<CommandPaletteEntry> = self
             .build_palette_actions(window, cx)
             .into_iter()
@@ -772,9 +796,17 @@ impl WorkspaceView {
 
     /// Restore keyboard focus after the command palette closes.
     fn focus_after_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(panel_id) = self.first_active_panel(cx) {
-            self.dock
-                .update(cx, |dock, cx| dock.select_panel(panel_id, window, cx));
+        let target = self
+            .palette_return_panel
+            .take()
+            .filter(|panel_id| {
+                self.panels
+                    .iter()
+                    .any(|panel| PanelId::from(panel.entity_id()) == *panel_id)
+            })
+            .or_else(|| self.first_active_panel(cx));
+        if let Some(panel_id) = target {
+            self.focus_panel(panel_id, window, cx);
         } else {
             self.shell_focus.focus(window, cx);
         }
@@ -798,8 +830,7 @@ impl WorkspaceView {
             return;
         }
         if let Some(panel_id) = self.settings_panel_id(cx) {
-            self.dock
-                .update(cx, |dock, cx| dock.select_panel(panel_id, window, cx));
+            self.focus_panel(panel_id, window, cx);
             self.sync_sidebar_active_host(cx);
             return;
         }
@@ -862,8 +893,7 @@ impl WorkspaceView {
             if !self.dismiss_settings_panel(cx) {
                 return;
             }
-            self.dock
-                .update(cx, |dock, cx| dock.select_panel(panel_id, window, cx));
+            self.focus_panel(panel_id, window, cx);
             self.sync_sidebar_active_host(cx);
             return;
         }
@@ -916,9 +946,9 @@ impl WorkspaceView {
         let steps = macro_def.steps.clone();
         let name = macro_def.name.clone();
         let terminal_weak = terminal.downgrade();
+        let terminal_close = terminal.downgrade();
         let workspace = cx.entity().downgrade();
         window.open_alert_dialog(cx, move |alert, _, _| {
-            let workspace_close = workspace.clone();
             alert
                 .title("Run macro?")
                 .description(format!(
@@ -941,12 +971,15 @@ impl WorkspaceView {
                         true
                     }
                 })
-                .on_close(move |_, _, cx| {
-                    // The dialog keeps focus while it is open; hand it back to
-                    // the terminal once it closes (Run or Cancel).
-                    workspace_close
-                        .update(cx, |this, cx| this.request_content_focus(cx))
-                        .ok();
+                .on_close({
+                    let terminal_close = terminal_close.clone();
+                    move |_, window, cx| {
+                        // The dialog keeps focus while it is open; hand it back
+                        // to the terminal once it closes (Run or Cancel).
+                        if let Some(terminal) = terminal_close.upgrade() {
+                            terminal.read(cx).pane_focus().focus(window, cx);
+                        }
+                    }
                 })
         });
     }
@@ -1716,15 +1749,6 @@ impl WorkspaceView {
 
 impl Render for WorkspaceView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if self.pending_content_focus {
-            self.pending_content_focus = false;
-            if let Some(panel_id) = self.first_active_panel(cx) {
-                cx.defer_in(window, move |this, window, cx| {
-                    this.dock
-                        .update(cx, |dock, cx| dock.select_panel(panel_id, window, cx));
-                });
-            }
-        }
         if !self.pending_sftp.is_empty() {
             let pending = std::mem::take(&mut self.pending_sftp);
             cx.defer_in(window, move |this, window, cx| {
@@ -2104,7 +2128,10 @@ impl Render for WorkspaceView {
             );
         }
 
-        root.on_action(cx.listener(|this, _: &NextTab, window, cx| {
+        root.on_action(cx.listener(|this, _: &CloseActiveTab, window, cx| {
+            this.close_active_panel(window, cx);
+        }))
+        .on_action(cx.listener(|this, _: &NextTab, window, cx| {
             this.select_relative_panel(1, window, cx);
         }))
         .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| {
@@ -2468,6 +2495,125 @@ mod tests {
                 "a newly opened panel must take focus"
             );
         });
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn selecting_the_next_tab_moves_focus() {
+        let _guard = tokio::runtime::Handle::current().enter();
+        let mut cx = TestAppContext::single();
+        cx.update(gpui_kit::component::init);
+        let dir = std::env::temp_dir().join(format!("termicrab-dock-next-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let vault = Vault::create_at(dir.join("vault.bin"), "pw").unwrap();
+        let (view, cx) = open_workspace(&mut cx, vault);
+
+        view.update_in(cx, |this, window, cx| {
+            for _ in 0..2 {
+                let terminal = cx.new(|cx| TerminalView::new(TerminalEngine::new(80, 24), cx));
+                this.open_panel(
+                    AppPanelView::Terminal(terminal),
+                    Uuid::new_v4(),
+                    TabRequest::Terminal,
+                    "test",
+                    window,
+                    cx,
+                );
+            }
+        });
+        cx.run_until_parked();
+
+        view.update_in(cx, |this, window, cx| this.select_relative_panel(1, window, cx));
+        cx.run_until_parked();
+
+        view.update_in(cx, |this, window, cx| {
+            assert_eq!(
+                this.focused_panel_id(window, cx),
+                Some(PanelId::from(this.panels[0].entity_id())),
+                "switching tabs must move keyboard focus onto the newly active tab"
+            );
+        });
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn neighbor_panel_id_is_relative_to_the_given_panel() {
+        let _guard = tokio::runtime::Handle::current().enter();
+        let mut cx = TestAppContext::single();
+        cx.update(gpui_kit::component::init);
+        let dir = std::env::temp_dir().join(format!("termicrab-dock-neighbor-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let vault = Vault::create_at(dir.join("vault.bin"), "pw").unwrap();
+        let (view, cx) = open_workspace(&mut cx, vault);
+
+        view.update_in(cx, |this, window, cx| {
+            for _ in 0..2 {
+                let terminal = cx.new(|cx| TerminalView::new(TerminalEngine::new(80, 24), cx));
+                this.open_panel(
+                    AppPanelView::Terminal(terminal),
+                    Uuid::new_v4(),
+                    TabRequest::Terminal,
+                    "test",
+                    window,
+                    cx,
+                );
+            }
+        });
+        cx.run_until_parked();
+
+        view.update(cx, |this, cx| {
+            let first = PanelId::from(this.panels[0].entity_id());
+            let second = PanelId::from(this.panels[1].entity_id());
+            assert_eq!(
+                this.neighbor_panel_id(first, 1, cx),
+                Some(second),
+                "the next tab after the first is the second, even when another is active"
+            );
+            assert_eq!(
+                this.neighbor_panel_id(first, -1, cx),
+                Some(second),
+                "previous wraps from the first tab to the last"
+            );
+            assert_eq!(
+                this.neighbor_panel_id(second, 1, cx),
+                Some(first),
+                "next wraps from the last tab to the first"
+            );
+        });
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn ctrl_w_closes_the_last_panel() {
+        let _guard = tokio::runtime::Handle::current().enter();
+        let mut cx = TestAppContext::single();
+        cx.update(gpui_kit::component::init);
+        let dir = std::env::temp_dir().join(format!("termicrab-dock-ctrl-w-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let vault = Vault::create_at(dir.join("vault.bin"), "pw").unwrap();
+        let (view, cx) = open_workspace(&mut cx, vault);
+
+        view.update_in(cx, |this, window, cx| {
+            let terminal = cx.new(|cx| TerminalView::new(TerminalEngine::new(80, 24), cx));
+            this.open_panel(
+                AppPanelView::Terminal(terminal),
+                Uuid::new_v4(),
+                TabRequest::Terminal,
+                "test",
+                window,
+                cx,
+            );
+        });
+        cx.run_until_parked();
+
+        view.update_in(cx, |this, window, cx| this.close_active_panel(window, cx));
+        cx.run_until_parked();
+
+        assert_eq!(
+            view.read_with(cx, |this, _| this.panels.len()),
+            0,
+            "ctrl-w must close the workspace's last remaining tab"
+        );
         std::fs::remove_dir_all(dir).ok();
     }
 
