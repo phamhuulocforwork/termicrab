@@ -16,10 +16,12 @@
 ## Improvements
 
 * SFTP preview popups and "open in tab" report the file path to the workspace so history entries point at the right file
+* Settings: the macro editor and the "Run macro" palette action are hidden when the terminal action is off
 
 ## Bug Fixes
 
 * Keyboard shortcuts (including the command palette) work immediately after unlocking instead of only after clicking somewhere in the workspace
+* Terminal: double-click selects the word under the cursor and triple-click selects the line
 
 ## Database Changes
 
