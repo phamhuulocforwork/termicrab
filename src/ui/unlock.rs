@@ -1,3 +1,6 @@
+use std::sync::Arc;
+
+use crate::assets::splash_logo;
 use crate::keystore;
 use crate::secret::SecretString;
 use crate::vault::Vault;
@@ -21,6 +24,8 @@ pub struct UnlockView {
     /// Mirrors the "remember password" checkbox: the owner writes the value
     /// the checkbox asked for, then repaints.
     remember: bool,
+    /// Brand wordmark, already tinted with the theme text color.
+    logo: Arc<Image>,
 }
 
 impl UnlockView {
@@ -38,11 +43,24 @@ impl UnlockView {
         })
         .detach();
 
+        let logo = {
+            let rgba: Rgba = cx.theme().foreground.into();
+            let hex = format!(
+                "#{:02x}{:02x}{:02x}",
+                (rgba.r * 255.0).round() as u8,
+                (rgba.g * 255.0).round() as u8,
+                (rgba.b * 255.0).round() as u8
+            );
+            let svg = splash_logo().replace("currentColor", &hex);
+            Arc::new(Image::from_bytes(ImageFormat::Svg, svg.into_bytes()))
+        };
+
         Self {
             password_input,
             error: None,
             vault_exists: Vault::exists(),
             remember: false,
+            logo,
         }
     }
 
@@ -125,23 +143,39 @@ impl Render for UnlockView {
             .size_full()
             .items_center()
             .justify_center()
+            .gap(px(24.))
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
             .child(
+                div()
+                    .debug_selector(|| "#unlock-logo".to_string())
+                    .child(
+                        img(self.logo.clone())
+                            .w(px(200.))
+                            .h(px(52.))
+                            .object_fit(ObjectFit::Contain),
+                    ),
+            )
+            .child(
                 v_flex()
-                    .w(px(360.))
-                    .gap_3()
-                    .p(px(16.))
+                    .w(px(400.))
+                    .gap(px(16.))
+                    .p(px(24.))
                     .bg(cx.theme().popover)
                     .border_1()
                     .border_color(cx.theme().border)
                     .rounded(cx.theme().radius_lg)
-                    .child(div().text_xl().child(title))
+                    .shadow_lg()
                     .child(
-                        div()
-                            .text_sm()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(hint),
+                        v_flex()
+                            .gap(px(4.))
+                            .child(div().text_2xl().child(title))
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(hint),
+                            ),
                     )
                     .child(Input::new(&self.password_input))
                     .child(
@@ -168,5 +202,38 @@ impl Render for UnlockView {
                             })),
                     ),
             )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(concat!("Termicrab v", env!("CARGO_PKG_VERSION"))),
+            )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui_kit::gpui::{TestAppContext, VisualTestContext};
+
+    #[tokio::test]
+    async fn unlock_screen_shows_the_brand_logo() {
+        let _guard = tokio::runtime::Handle::current().enter();
+        let cx = TestAppContext::single();
+        cx.update(gpui_kit::component::init);
+        let (window, _view) = cx.update(|cx| {
+            gpui_kit::open_window(
+                gpui_kit::gpui::WindowOptions::default(),
+                cx,
+                |window, cx| cx.new(|cx| UnlockView::new(window, cx)),
+            )
+            .expect("open test window")
+        });
+        let cx = VisualTestContext::from_window(window, &cx).into_mut();
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds("#unlock-logo").is_some(),
+            "the unlock screen must show the brand logo"
+        );
     }
 }
