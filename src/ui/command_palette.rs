@@ -7,7 +7,7 @@ use gpui_kit::component::{ActiveTheme, Icon, h_flex, v_flex};
 use gpui_kit::Focusable;
 use gpui_kit::gpui::prelude::*;
 use gpui_kit::gpui::{
-    Context, Entity, EventEmitter, FocusHandle, KeyDownEvent, Render, Window, div, px,
+    App, Context, Entity, EventEmitter, FocusHandle, KeyDownEvent, Render, Window, div, px,
 };
 
 /// One row in the palette list.
@@ -23,12 +23,12 @@ pub struct CommandPaletteEntry {
 
 /// What the palette is currently listing.
 ///
-/// `Commands` is the Zed-style default: actions stay hidden until the query
-/// starts with `>`. `Entries` is a plain filterable list (macros after
-/// selecting "Run macro").
+/// `Launcher` is the app-wide default: recent files, filtered as you type;
+/// a query starting with `>` switches to the command list. `Entries` is a
+/// plain filterable list (macro or host pick after selecting a command).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PaletteMode {
-    Commands,
+    Launcher,
     Entries,
 }
 
@@ -65,6 +65,8 @@ impl EventEmitter<CommandPaletteEvent> for CommandPalette {}
 
 pub struct CommandPalette {
     entries: Vec<CommandPaletteEntry>,
+    /// Command rows, shown once the launcher query starts with `>`.
+    commands: Vec<CommandPaletteEntry>,
     query_input: Entity<InputState>,
     /// Index into the filtered list (disabled rows included, so arrows always move).
     selected: usize,
@@ -72,13 +74,43 @@ pub struct CommandPalette {
     mode: PaletteMode,
 }
 
-/// Query used to match entries. In `Commands` mode actions are hidden until
-/// the query starts with `>`; the marker itself is not matched.
-fn effective_query(mode: PaletteMode, query: &str) -> Option<String> {
+/// How many history rows the launcher shows before the user types.
+const HISTORY_PREVIEW_LIMIT: usize = 3;
+
+/// The list the current query filters, the query used for matching, and
+/// whether the result should be capped to [`HISTORY_PREVIEW_LIMIT`].
+fn active_list<'a>(
+    mode: PaletteMode,
+    query: &'a str,
+    entries: &'a [CommandPaletteEntry],
+    commands: &'a [CommandPaletteEntry],
+) -> (&'a [CommandPaletteEntry], &'a str, bool) {
     match mode {
-        PaletteMode::Commands => query.strip_prefix('>').map(|rest| rest.trim().to_string()),
-        PaletteMode::Entries => Some(query.to_string()),
+        PaletteMode::Launcher => match query.strip_prefix('>') {
+            Some(rest) => (commands, rest.trim(), false),
+            None => (entries, query, query.trim().is_empty()),
+        },
+        PaletteMode::Entries => (entries, query, false),
     }
+}
+
+fn visible_indices(
+    mode: PaletteMode,
+    query: &str,
+    entries: &[CommandPaletteEntry],
+    commands: &[CommandPaletteEntry],
+) -> Vec<usize> {
+    let (list, query, cap) = active_list(mode, query, entries, commands);
+    let mut indices: Vec<usize> = list
+        .iter()
+        .enumerate()
+        .filter(|(_, entry)| fuzzy_match(query, &entry.label))
+        .map(|(index, _)| index)
+        .collect();
+    if cap {
+        indices.truncate(HISTORY_PREVIEW_LIMIT);
+    }
+    indices
 }
 
 /// Substring or ordered-subsequence match (light fuzzy filter).
@@ -107,11 +139,12 @@ pub fn fuzzy_match(query: &str, label: &str) -> bool {
 impl CommandPalette {
     pub fn new(
         _title: impl Into<String>,
-        entries: Vec<CommandPaletteEntry>,
+        history: Vec<CommandPaletteEntry>,
+        commands: Vec<CommandPaletteEntry>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let placeholder = "Type > for commands…".to_string();
+        let placeholder = "Search files or type > for commands…".to_string();
         let query_input =
             cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
         let focus = cx.focus_handle();
@@ -126,11 +159,12 @@ impl CommandPalette {
         })
         .detach();
         Self {
-            entries,
+            entries: history,
+            commands,
             query_input,
             selected: 0,
             focus,
-            mode: PaletteMode::Commands,
+            mode: PaletteMode::Launcher,
         }
     }
 
@@ -159,17 +193,9 @@ impl CommandPalette {
         cx.notify();
     }
 
-    fn filtered_indices(&self, cx: &Context<Self>) -> Vec<usize> {
+    fn filtered_indices(&self, cx: &App) -> Vec<usize> {
         let query = self.query_input.read(cx).value();
-        let Some(query) = effective_query(self.mode, &query) else {
-            return Vec::new();
-        };
-        self.entries
-            .iter()
-            .enumerate()
-            .filter(|(_, entry)| fuzzy_match(&query, &entry.label))
-            .map(|(index, _)| index)
-            .collect()
+        visible_indices(self.mode, &query, &self.entries, &self.commands)
     }
 
     fn clamp_selected(&mut self, cx: &Context<Self>) {
@@ -200,11 +226,24 @@ impl CommandPalette {
     }
 
     fn activate_index(&mut self, entry_index: usize, cx: &mut Context<Self>) {
-        if !self.entries.get(entry_index).is_some_and(|e| e.enabled) {
+        let query = self.query_input.read(cx).value();
+        let (list, _, _) = active_list(self.mode, &query, &self.entries, &self.commands);
+        if !list.get(entry_index).is_some_and(|e| e.enabled) {
             return;
         }
-        let id = self.entries[entry_index].id.clone();
+        let id = list[entry_index].id.clone();
         cx.emit(CommandPaletteEvent::Selected { id });
+    }
+
+    /// Labels currently shown, for tests.
+    #[cfg(test)]
+    pub(crate) fn visible_labels(&self, cx: &App) -> Vec<String> {
+        let query = self.query_input.read(cx).value();
+        let (list, _, _) = active_list(self.mode, &query, &self.entries, &self.commands);
+        self.filtered_indices(cx)
+            .into_iter()
+            .map(|index| list[index].label.clone())
+            .collect()
     }
 }
 
@@ -212,6 +251,7 @@ impl Render for CommandPalette {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.clamp_selected(cx);
         let query = self.query_input.read(cx).value();
+        let (list, _, _) = active_list(self.mode, &query, &self.entries, &self.commands);
         let filtered = self.filtered_indices(cx);
         let highlighted_entry = filtered.get(self.selected).copied();
 
@@ -221,19 +261,20 @@ impl Render for CommandPalette {
 
         let empty_hint: Option<&'static str> = if filtered.is_empty() {
             match self.mode {
-                PaletteMode::Commands if !query.trim_start().starts_with('>') => {
-                    Some("Type > for commands")
+                PaletteMode::Launcher if query.trim_start().starts_with('>') => {
+                    Some("No matching commands")
                 }
-                PaletteMode::Commands => Some("No matching commands"),
-                PaletteMode::Entries if self.entries.is_empty() => Some("No macros available"),
-                PaletteMode::Entries => Some("No matching macros"),
+                PaletteMode::Launcher if self.entries.is_empty() => Some("No recent files"),
+                PaletteMode::Launcher => Some("No matching files"),
+                PaletteMode::Entries if self.entries.is_empty() => Some("Nothing available"),
+                PaletteMode::Entries => Some("No matching entries"),
             }
         } else {
             None
         };
 
         let rows = filtered.into_iter().map(|index| {
-            let entry = &self.entries[index];
+            let entry = &list[index];
             let active = highlighted_entry == Some(index);
             let text_color = if entry.enabled { foreground } else { muted };
             h_flex()
@@ -327,7 +368,7 @@ impl Render for CommandPalette {
                         div()
                             .text_xs()
                             .text_color(muted)
-                            .child("↑↓ navigate · Enter run · Esc close"),
+                            .child("↑↓ navigate · Enter open · Esc close"),
                     ),
             )
     }
@@ -346,19 +387,67 @@ mod tests {
     }
 
     #[test]
-    fn commands_need_gt_prefix() {
-        assert_eq!(effective_query(PaletteMode::Commands, "run"), None);
+    fn launcher_routes_gt_query_to_commands() {
+        let entries = vec![entry("main.rs")];
+        let commands = vec![entry("Open terminal")];
         assert_eq!(
-            effective_query(PaletteMode::Commands, ">run").as_deref(),
-            Some("run")
+            active_list(PaletteMode::Launcher, "main", &entries, &commands).0[0].label,
+            "main.rs"
         );
         assert_eq!(
-            effective_query(PaletteMode::Commands, ">").as_deref(),
-            Some("")
+            active_list(PaletteMode::Launcher, ">term", &entries, &commands).0[0].label,
+            "Open terminal"
         );
         assert_eq!(
-            effective_query(PaletteMode::Entries, "run").as_deref(),
-            Some("run")
+            active_list(PaletteMode::Entries, ">term", &entries, &commands).0[0].label,
+            "main.rs"
+        );
+    }
+
+    fn entry(label: &str) -> CommandPaletteEntry {
+        CommandPaletteEntry {
+            id: label.to_string(),
+            label: label.to_string(),
+            icon: None,
+            detail: None,
+            enabled: true,
+        }
+    }
+
+    #[test]
+    fn launcher_caps_history_and_filters_all() {
+        let entries: Vec<_> = ["a.rs", "b.rs", "c.rs", "d.rs"]
+            .iter()
+            .map(|s| entry(s))
+            .collect();
+        let commands = vec![entry("Open terminal")];
+        assert_eq!(
+            visible_indices(PaletteMode::Launcher, "", &entries, &commands),
+            vec![0, 1, 2]
+        );
+        assert_eq!(
+            visible_indices(PaletteMode::Launcher, "rs", &entries, &commands),
+            vec![0, 1, 2, 3]
+        );
+    }
+
+    #[test]
+    fn gt_prefix_routes_to_commands() {
+        let entries = vec![entry("main.rs")];
+        let commands = vec![entry("Open terminal"), entry("Open SFTP")];
+        assert_eq!(
+            visible_indices(PaletteMode::Launcher, ">term", &entries, &commands),
+            vec![0]
+        );
+        assert!(visible_indices(PaletteMode::Launcher, ">zzz", &entries, &commands).is_empty());
+    }
+
+    #[test]
+    fn entries_mode_never_caps() {
+        let entries: Vec<_> = ["a", "b", "c", "d"].iter().map(|s| entry(s)).collect();
+        assert_eq!(
+            visible_indices(PaletteMode::Entries, "", &entries, &[]),
+            vec![0, 1, 2, 3]
         );
     }
 }

@@ -683,13 +683,27 @@ impl WorkspaceView {
 
     fn build_palette_actions(&self, window: &Window, cx: &App) -> Vec<PaletteAction> {
         let settings = Settings::load();
-        vec![PaletteAction {
-            id: "run-macro",
-            label: "Run macro",
-            icon: Some(AssetIconName::Play),
-            enabled: self.run_macro_enabled(window, cx)
-                && settings.palette_action_enabled("run-macro"),
-        }]
+        vec![
+            PaletteAction {
+                id: "run-macro",
+                label: "Run macro",
+                icon: Some(AssetIconName::Play),
+                enabled: self.run_macro_enabled(window, cx)
+                    && settings.palette_action_enabled("run-macro"),
+            },
+            PaletteAction {
+                id: "open-terminal",
+                label: "Open terminal",
+                icon: Some(AssetIconName::SquareTerminal),
+                enabled: self.vault.hosts().iter().any(|host| host.terminal_enabled),
+            },
+            PaletteAction {
+                id: "open-sftp",
+                label: "Open SFTP",
+                icon: Some(AssetIconName::Folder),
+                enabled: self.vault.hosts().iter().any(|host| host.sftp_enabled),
+            },
+        ]
     }
 
     /// Macros that apply to the host owning the active terminal.
@@ -734,11 +748,59 @@ impl WorkspaceView {
         entries.into_iter().map(|(_, _, entry)| entry).collect()
     }
 
+    /// Recent files as launcher rows, newest first.
+    fn history_palette_entries(&self) -> Vec<CommandPaletteEntry> {
+        self.vault
+            .recent_files()
+            .iter()
+            .map(|recent| CommandPaletteEntry {
+                id: format!("recent:{}:{}", recent.host_id, recent.path),
+                label: recent.name.clone(),
+                icon: Some(AssetIconName::FileText),
+                detail: Some(
+                    self.vault
+                        .hosts()
+                        .iter()
+                        .find(|host| host.id == recent.host_id)
+                        .map(|host| host.name.clone())
+                        .unwrap_or_else(|| "Host".to_string()),
+                ),
+                enabled: true,
+            })
+            .collect()
+    }
+
+    /// Hosts for the terminal or SFTP picker.
+    fn host_palette_entries(&self, sftp: bool) -> Vec<CommandPaletteEntry> {
+        self.vault
+            .hosts()
+            .iter()
+            .filter(|host| {
+                if sftp {
+                    host.sftp_enabled
+                } else {
+                    host.terminal_enabled
+                }
+            })
+            .map(|host| CommandPaletteEntry {
+                id: format!(
+                    "host-{}:{}",
+                    if sftp { "sftp" } else { "terminal" },
+                    host.id
+                ),
+                label: host.name.clone(),
+                icon: Some(if sftp {
+                    AssetIconName::Folder
+                } else {
+                    AssetIconName::SquareTerminal
+                }),
+                detail: Some(format!("{}@{}:{}", host.username, host.address, host.port)),
+                enabled: true,
+            })
+            .collect()
+    }
+
     fn open_command_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        // The palette hosts macro actions; there is nothing to run without a terminal tab.
-        if self.macro_target_tab(window, cx).is_none() {
-            return;
-        }
         if let Some(existing) = &self.command_palette {
             let existing = existing.clone();
             cx.defer_in(window, move |_, window, cx| {
@@ -747,12 +809,14 @@ impl WorkspaceView {
             return;
         }
         self.palette_return_panel = self.focused_panel_id(window, cx);
-        let entries: Vec<CommandPaletteEntry> = self
+        let history = self.history_palette_entries();
+        let commands: Vec<CommandPaletteEntry> = self
             .build_palette_actions(window, cx)
             .into_iter()
             .map(PaletteAction::to_entry)
             .collect();
-        let palette = cx.new(|cx| CommandPalette::new("Commands", entries, window, cx));
+        let palette =
+            cx.new(|cx| CommandPalette::new("Commands", history, commands, window, cx));
         let palette_handle = palette.clone();
         cx.subscribe_in(&palette, window, move |this, _, event, window, cx| {
             match event {
@@ -773,6 +837,61 @@ impl WorkspaceView {
                         palette_handle.update(cx, |palette, cx| {
                             palette.configure("Run macro", macro_entries, window, cx);
                         });
+                        return;
+                    }
+                    if id == "open-terminal" || id == "open-sftp" {
+                        let sftp = id == "open-sftp";
+                        let entries = this.host_palette_entries(sftp);
+                        let title = if sftp { "Open SFTP" } else { "Open terminal" };
+                        palette_handle.update(cx, |palette, cx| {
+                            palette.configure(title, entries, window, cx);
+                        });
+                        return;
+                    }
+                    if let Some(raw_id) = id.strip_prefix("host-") {
+                        let Some((kind, raw_uuid)) = raw_id.split_once(':') else {
+                            return;
+                        };
+                        let Ok(host_id) = Uuid::parse_str(raw_uuid) else {
+                            return;
+                        };
+                        let Some(host) = this
+                            .vault
+                            .hosts()
+                            .iter()
+                            .find(|host| host.id == host_id)
+                            .cloned()
+                        else {
+                            return;
+                        };
+                        let sftp = kind == "sftp";
+                        this.command_palette = None;
+                        let can_open = this.dismiss_settings_panel(cx);
+                        this.focus_after_palette(window, cx);
+                        cx.notify();
+                        if can_open {
+                            if sftp {
+                                this.open_host_sftp(host, window, cx);
+                            } else {
+                                this.open_host_terminal(host, window, cx);
+                            }
+                        }
+                        return;
+                    }
+                    if let Some(raw_id) = id.strip_prefix("recent:") {
+                        let Some((raw_host, path)) = raw_id.split_once(':') else {
+                            return;
+                        };
+                        let Ok(host_id) = Uuid::parse_str(raw_host) else {
+                            return;
+                        };
+                        this.command_palette = None;
+                        let can_open = this.dismiss_settings_panel(cx);
+                        this.focus_after_palette(window, cx);
+                        cx.notify();
+                        if can_open {
+                            this.open_recent_file(host_id, path.to_string(), window, cx);
+                        }
                         return;
                     }
                     if let Some(raw_id) = id.strip_prefix("macro:") {
@@ -2940,50 +3059,63 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn command_palette_floats_and_closes_on_escape() {
+    async fn command_palette_opens_everywhere_and_routes_hosts() {
         let _guard = tokio::runtime::Handle::current().enter();
         let mut cx = TestAppContext::single();
         cx.update(gpui_kit::component::init);
         let dir = std::env::temp_dir().join(format!("termicrab-palette-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
-        let vault = Vault::create_at(dir.join("vault.bin"), "pw").unwrap();
+        let mut vault = Vault::create_at(dir.join("vault.bin"), "pw").unwrap();
+        let mut enabled = Host::new(
+            "DIGIN VN",
+            "127.0.0.1",
+            22,
+            "root",
+            AuthMethod::Password(crate::secret::SecretString::new("pw")),
+        );
+        enabled.terminal_enabled = true;
+        let disabled = Host::new(
+            "DIGIN API",
+            "127.0.0.2",
+            22,
+            "deploy",
+            AuthMethod::Password(crate::secret::SecretString::new("pw")),
+        );
+        vault.add_host(enabled).unwrap();
+        vault.add_host(disabled).unwrap();
         let (view, cx) = open_workspace(&mut cx, vault);
 
         assert!(cx.debug_bounds("#command-palette").is_none());
-        // The palette only hosts macro actions: without a terminal tab it stays closed.
         view.update_in(cx, |this, window, cx| this.open_command_palette(window, cx));
         cx.run_until_parked();
-        assert!(
-            cx.debug_bounds("#command-palette").is_none(),
-            "the palette must not open without a terminal tab"
-        );
-
-        view.update_in(cx, |this, window, cx| {
-            let terminal = cx.new(|cx| TerminalView::new(TerminalEngine::new(80, 24), cx));
-            this.open_panel(
-                AppPanelView::Terminal(terminal),
-                Uuid::new_v4(),
-                TabRequest::Terminal,
-                "test",
-                window,
-                cx,
-            );
-        });
-        view.update_in(cx, |this, window, cx| this.open_command_palette(window, cx));
-        cx.run_until_parked();
-
         assert!(
             cx.debug_bounds("#command-palette").is_some(),
-            "the palette shortcut must render the floating command palette"
+            "the palette must open without a terminal tab"
         );
         assert!(
             !cx.update(|window, cx| window.has_active_dialog(cx)),
             "the command palette must float over the workspace, not open a modal dialog"
         );
 
+        cx.simulate_input(">terminal");
+        cx.run_until_parked();
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        let labels = view.update_in(cx, |this, _window, cx| {
+            this.command_palette
+                .as_ref()
+                .expect("the palette stays open on the host list")
+                .read(cx)
+                .visible_labels(cx)
+        });
+        assert_eq!(
+            labels,
+            vec!["DIGIN VN".to_string()],
+            "only terminal-enabled hosts are listed"
+        );
+
         cx.simulate_keystrokes("escape");
         cx.run_until_parked();
-
         assert!(
             cx.debug_bounds("#command-palette").is_none(),
             "Escape must close the command palette"
