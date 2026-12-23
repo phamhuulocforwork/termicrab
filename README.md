@@ -161,7 +161,7 @@ src/
 └── ui/
     ├── root.rs             # startup / unlock flow
     ├── workspace.rs        # main window, tabs, actions
-    ├── sidebar.rs          # host list
+    ├── sidebar.rs          # host list + recent file history
     ├── host_dialog.rs      # add/edit host
     ├── host_list.rs        # SFTP host list
     ├── app_panel.rs        # dock panel wrapping a tab view

@@ -30,12 +30,12 @@ use crate::{
     settings::{Settings, ThemeId},
     ssh::{
         known_hosts::{host_key_changed_message, known_hosts_path},
-        HostKeyChanged, HostStats, KeyPrompt, Pty, SftpClient, SshSession,
+        FileMeta, HostKeyChanged, HostStats, KeyPrompt, Pty, SftpClient, SshSession,
     },
     terminal::TerminalEngine,
     theme,
     update::UpdateInfo,
-    vault::Vault,
+    vault::{RecentFile, Vault},
 };
 
 use super::{
@@ -44,10 +44,11 @@ use super::{
         CommandPalette, CommandPaletteEntry, CommandPaletteEvent, PaletteAction,
     },
     host_dialog::{HostDialog, HostDialogEvent, HostDialogMode},
+    file_popup::{PopupBody, popup_body_for},
     macro_runner,
     settings_view::{SettingsView, SettingsViewEvent},
     sftp_view::{SftpEvent, SftpView, format_size},
-    sidebar::{HostStatus, SidebarEvent, SidebarView},
+    sidebar::{HostStatus, RecentEntry, SidebarEvent, SidebarView},
     editor_actions::OpenJsonPreview,
     editor_view::EditorView,
     json_view::JsonView,
@@ -92,6 +93,13 @@ struct PendingSftp {
     path: String,
 }
 
+/// A file read for a history entry, waiting for the next frame to become a tab.
+struct PendingFileOpen {
+    host_id: Uuid,
+    client: SftpClient,
+    entry: FileMeta,
+}
+
 pub struct WorkspaceView {
     vault: Vault,
     sessions: HashMap<Uuid, Arc<SshSession>>,
@@ -109,6 +117,7 @@ pub struct WorkspaceView {
     pending_warnings: Vec<(u64, String)>,
     next_prompt_id: u64,
     pending_sftp: Vec<PendingSftp>,
+    pending_file_opens: Vec<PendingFileOpen>,
     disconnected: Vec<Uuid>,
     /// User chose Disconnect: do not auto-reconnect when the handle closes.
     suppress_auto_reconnect: Vec<Uuid>,
@@ -213,6 +222,7 @@ impl WorkspaceView {
             pending_warnings: Vec::new(),
             next_prompt_id: 0,
             pending_sftp: Vec::new(),
+            pending_file_opens: Vec::new(),
             disconnected: Vec::new(),
             suppress_auto_reconnect: Vec::new(),
             reconnect_attempts: HashMap::new(),
@@ -288,6 +298,18 @@ impl WorkspaceView {
                         this.notify_error(format!("Could not reorder hosts: {err}"), cx);
                     } else {
                         this.refresh_hosts(cx);
+                    }
+                }
+                SidebarEvent::OpenRecent { host_id, path } => {
+                    if this.dismiss_settings_panel(cx) {
+                        this.open_recent_file(*host_id, path.clone(), window, cx);
+                    }
+                }
+                SidebarEvent::ClearRecent => {
+                    if let Err(err) = this.vault.clear_recent_files() {
+                        this.notify_error(format!("Could not clear history: {err}"), cx);
+                    } else {
+                        this.refresh_recent_files(cx);
                     }
                 }
             }
@@ -567,6 +589,7 @@ impl WorkspaceView {
     fn refresh_hosts(&mut self, cx: &mut Context<Self>) {
         let hosts = self.vault.hosts().to_vec();
         self.sidebar.update(cx, |sidebar, cx| sidebar.set_hosts(hosts, cx));
+        self.refresh_recent_files(cx);
     }
 
     fn host_accent_rgb(&self, host_id: Uuid) -> Option<u32> {
@@ -1686,7 +1709,7 @@ impl WorkspaceView {
         // here with the host it belongs to.
         cx.subscribe_in(&view, window, move |this, _, event: &SftpEvent, window, cx| {
             match event {
-                SftpEvent::OpenFileInTab { name, editor } => {
+                SftpEvent::OpenFileInTab { name, path, editor } => {
                     this.open_panel(
                         AppPanelView::File(editor.clone()),
                         host_id,
@@ -1695,9 +1718,13 @@ impl WorkspaceView {
                         window,
                         cx,
                     );
+                    this.record_recent_file(host_id, path.clone(), name.clone(), cx);
                 }
                 SftpEvent::OpenJsonInTab { title, source } => {
                     this.push_json_tab(host_id, title.clone(), source.clone(), window, cx);
+                }
+                SftpEvent::PreviewOpened { name, path } => {
+                    this.record_recent_file(host_id, path.clone(), name.clone(), cx);
                 }
             }
         })
@@ -1710,6 +1737,170 @@ impl WorkspaceView {
             window,
             cx,
         );
+    }
+
+    fn refresh_recent_files(&mut self, cx: &mut Context<Self>) {
+        let entries: Vec<RecentEntry> = self
+            .vault
+            .recent_files()
+            .iter()
+            .map(|recent| RecentEntry {
+                host_id: recent.host_id,
+                host_name: self
+                    .vault
+                    .hosts()
+                    .iter()
+                    .find(|host| host.id == recent.host_id)
+                    .map(|host| host.name.clone())
+                    .unwrap_or_else(|| "Host".to_string()),
+                path: recent.path.clone(),
+                name: recent.name.clone(),
+                opened_at: recent.opened_at,
+            })
+            .collect();
+        self.sidebar.update(cx, |sidebar, cx| sidebar.set_recent_files(entries, cx));
+    }
+
+    fn record_recent_file(
+        &mut self,
+        host_id: Uuid,
+        path: String,
+        name: String,
+        cx: &mut Context<Self>,
+    ) {
+        let opened_at = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_secs())
+            .unwrap_or_default();
+        let entry = RecentFile {
+            host_id,
+            path,
+            name,
+            opened_at,
+        };
+        if let Err(err) = self.vault.record_recent_file(entry) {
+            self.notify_error(format!("Could not save history: {err}"), cx);
+        } else {
+            self.refresh_recent_files(cx);
+        }
+    }
+
+    /// Reopen a file from the history list as a tab, skipping the SFTP browser.
+    fn open_recent_file(
+        &mut self,
+        host_id: Uuid,
+        path: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(host) = self
+            .vault
+            .hosts()
+            .iter()
+            .find(|host| host.id == host_id)
+            .cloned()
+        else {
+            self.notify_error("Host no longer exists", cx);
+            return;
+        };
+        let name = host.name.clone();
+        let sessions = self.sessions.clone();
+        let notice = self.notice_tx.clone();
+        self.connecting.insert(host_id);
+        self.sync_sidebar_statuses(cx);
+        cx.spawn_in(window, async move |this, cx| {
+            let session = match Self::connect_session_static(&host, sessions, notice).await {
+                Ok(session) => session,
+                Err(err) => {
+                    let _ = this.update_in(cx, |this, _window, cx| {
+                        this.report_connect_failure(host_id, &name, err, cx);
+                    });
+                    return;
+                }
+            };
+            let client = match SftpClient::open(session.handle.clone()).await {
+                Ok(client) => client,
+                Err(err) => {
+                    let _ = this.update_in(cx, |this, _window, cx| {
+                        this.connecting.remove(&host_id);
+                        this.mark_disconnected(host_id);
+                        this.notify_error(format!("{name}: {err}"), cx);
+                    });
+                    return;
+                }
+            };
+            let entry = match client.metadata(&path).await {
+                Ok(entry) => entry,
+                Err(err) => {
+                    let _ = this.update_in(cx, |this, _window, cx| {
+                        this.connecting.remove(&host_id);
+                        this.notify_error(format!("{name}: {err}"), cx);
+                    });
+                    return;
+                }
+            };
+            let _ = this.update_in(cx, |this, _window, cx| {
+                this.connecting.remove(&host_id);
+                this.sessions.insert(host_id, session);
+                this.disconnected.retain(|id| *id != host_id);
+                this.reconnect_attempts.remove(&host_id);
+                this.suppress_auto_reconnect.retain(|id| *id != host_id);
+                this.pending_file_opens.push(PendingFileOpen {
+                    host_id,
+                    client,
+                    entry,
+                });
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn install_file_tab(
+        &mut self,
+        pending: PendingFileOpen,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let PendingFileOpen {
+            host_id,
+            client,
+            entry,
+        } = pending;
+        let read_only = self
+            .vault
+            .hosts()
+            .iter()
+            .find(|host| host.id == host_id)
+            .is_some_and(|host| host.read_only);
+        match popup_body_for(entry.clone(), client, read_only, window, cx) {
+            PopupBody::Text(editor) => {
+                let title = file_tab_title(&entry.name, &editor, cx);
+                self.open_panel(
+                    AppPanelView::File(editor),
+                    host_id,
+                    TabRequest::File,
+                    title,
+                    window,
+                    cx,
+                );
+                self.record_recent_file(host_id, entry.path, entry.name, cx);
+            }
+            PopupBody::Json(view) => {
+                self.open_panel(
+                    AppPanelView::Json(view),
+                    host_id,
+                    TabRequest::File,
+                    entry.name.clone(),
+                    window,
+                    cx,
+                );
+                self.record_recent_file(host_id, entry.path, entry.name, cx);
+            }
+            PopupBody::Binary => {
+                self.notify_error(format!("{}: can't preview this file", entry.name), cx);
+            }
+        }
     }
 
     fn dismiss_warning(&mut self, id: u64, cx: &mut Context<Self>) {
@@ -1754,6 +1945,14 @@ impl Render for WorkspaceView {
             cx.defer_in(window, move |this, window, cx| {
                 for pending in pending {
                     this.install_sftp(pending, window, cx);
+                }
+            });
+        }
+        if !self.pending_file_opens.is_empty() {
+            let pending = std::mem::take(&mut self.pending_file_opens);
+            cx.defer_in(window, move |this, window, cx| {
+                for pending in pending {
+                    this.install_file_tab(pending, window, cx);
                 }
             });
         }

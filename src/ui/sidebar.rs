@@ -1,13 +1,13 @@
 //! Host list sidebar.
 
 use std::collections::{HashMap, HashSet};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use gpui_kit::assets::IconName as AssetIconName;
 use gpui_kit::gpui::prelude::*;
 use gpui_kit::gpui::{
     Animation, AnimationExt, AnyElement, Context, Entity, EventEmitter, FocusHandle, Hsla, Render,
-    StatefulInteractiveElement, Window, div, px,
+    StatefulInteractiveElement, Window, div, linear_color_stop, linear_gradient, px,
 };
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Input, InputState};
@@ -27,6 +27,10 @@ pub enum SidebarEvent {
     OpenSftp(Host),
     /// Vault host order after a drag-and-drop reorder.
     Reorder(Vec<Uuid>),
+    /// Reopen a file from the history list.
+    OpenRecent { host_id: Uuid, path: String },
+    /// Clear the history list.
+    ClearRecent,
 }
 
 impl EventEmitter<SidebarEvent> for SidebarView {}
@@ -53,6 +57,17 @@ impl Render for HostCardDragGhost {
     }
 }
 
+/// One row of the sidebar history list.
+#[derive(Clone)]
+pub struct RecentEntry {
+    pub host_id: Uuid,
+    pub host_name: String,
+    pub path: String,
+    pub name: String,
+    /// Unix seconds when the file was last opened.
+    pub opened_at: u64,
+}
+
 pub struct SidebarView {
     query: Entity<InputState>,
     hosts: Vec<Host>,
@@ -60,6 +75,10 @@ pub struct SidebarView {
     host_statuses: HashMap<Uuid, HostStatus>,
     /// Per-card toggle to show full IPv4 (in-memory only).
     reveal_address: HashSet<Uuid>,
+    /// Recently opened files, newest first (shown above the footer).
+    recent: Vec<RecentEntry>,
+    /// History section collapsed to its header line.
+    history_collapsed: bool,
     _focus: FocusHandle,
 }
 
@@ -71,6 +90,8 @@ impl SidebarView {
             active_host_id: None,
             host_statuses: HashMap::new(),
             reveal_address: HashSet::new(),
+            recent: Vec::new(),
+            history_collapsed: false,
             _focus: cx.focus_handle(),
         }
     }
@@ -98,8 +119,162 @@ impl SidebarView {
         }
     }
 
+    pub fn set_recent_files(&mut self, recent: Vec<RecentEntry>, cx: &mut Context<Self>) {
+        self.recent = recent;
+        cx.notify();
+    }
+
     fn emit_host(&self, event: SidebarEvent, cx: &mut Context<Self>) {
         cx.emit(event);
+    }
+
+    /// History section above the footer: a header line that expands into the
+    /// list of recently opened files.
+    fn render_history(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        let (muted, border, foreground, hover) = (
+            theme.muted_foreground,
+            theme.border,
+            theme.foreground,
+            theme.list_hover,
+        );
+        let collapsed = self.history_collapsed;
+        let rows = self.recent.iter().enumerate().map(|(index, entry)| {
+            let host_id = entry.host_id;
+            let path = entry.path.clone();
+            h_flex()
+                .id(("recent-file", index))
+                .px(px(8.))
+                .py(px(6.))
+                .gap(px(8.))
+                .items_center()
+                .rounded(px(4.))
+                .cursor_pointer()
+                .hover(|style| style.bg(hover))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.emit_host(
+                        SidebarEvent::OpenRecent {
+                            host_id,
+                            path: path.clone(),
+                        },
+                        cx,
+                    )
+                }))
+                .child(Icon::new(AssetIconName::FileText).size(px(14.)).text_color(muted))
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .gap(px(2.))
+                        .child(
+                            h_flex()
+                                .justify_between()
+                                .gap(px(8.))
+                                .child(
+                                    div()
+                                        .text_size(px(13.))
+                                        .text_color(foreground)
+                                        .truncate()
+                                        .child(entry.name.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(10.))
+                                        .text_color(muted)
+                                        .child(format_ago(entry.opened_at)),
+                                ),
+                        )
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .gap(px(4.))
+                                .child(
+                                    div()
+                                        .text_size(px(11.))
+                                        .text_color(muted)
+                                        .child(entry.host_name.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .w(px(3.))
+                                        .h(px(3.))
+                                        .rounded_full()
+                                        .bg(muted.opacity(0.6)),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.))
+                                        .text_color(muted)
+                                        .truncate()
+                                        .child(short_path(&entry.path)),
+                                ),
+                        ),
+                )
+        });
+        let header = h_flex()
+            .h(px(32.))
+            .w_full()
+            .items_center()
+            .gap(px(8.))
+            .px(px(4.))
+            .child(Icon::new(AssetIconName::Clock).size(px(14.)).text_color(muted))
+            .child(div().text_xs().text_color(muted).child("History"))
+            .child(div().flex_1())
+            .when(!collapsed && !self.recent.is_empty(), |el| {
+                el.child(
+                    div()
+                        .id("history-clear")
+                        .text_size(px(11.))
+                        .text_color(muted)
+                        .cursor_pointer()
+                        .hover(|style| style.text_color(foreground))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.emit_host(SidebarEvent::ClearRecent, cx)
+                        }))
+                        .child("Clear"),
+                )
+            })
+            .child(
+                div()
+                    .id("history-toggle")
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.history_collapsed = !this.history_collapsed;
+                        cx.notify();
+                    }))
+                    .child(
+                        Icon::new(if collapsed {
+                            IconName::ChevronUp
+                        } else {
+                            IconName::ChevronDown
+                        })
+                        .size(px(14.))
+                        .text_color(muted),
+                    ),
+            );
+        let mut section = v_flex()
+            .w_full()
+            .border_t_1()
+            .border_color(border)
+            .child(header);
+        if !collapsed && !self.recent.is_empty() {
+            section = section.flex_1().min_h_0().child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .child(
+                        div()
+                            .id("history-scroll")
+                            .size_full()
+                            .overflow_y_scroll()
+                            .child(v_flex().gap(px(6.)).children(rows)),
+                    )
+                    .child(scroll_fade_top(theme.sidebar))
+                    .child(scroll_fade(theme.sidebar)),
+            );
+        }
+        section.into_any_element()
     }
 
     fn reorder_host_to(&self, from_id: Uuid, boundary: usize, cx: &mut Context<Self>) {
@@ -569,18 +744,88 @@ impl Render for SidebarView {
             .child(Input::new(&self.query).prefix(Icon::new(IconName::Search)))
             .child(
                 div()
-                    .id("sidebar-scroll")
+                    .relative()
                     .flex_1()
                     .min_h_0()
-                    .overflow_y_scroll()
-                    .child(list),
+                    .child(
+                        div()
+                            .id("sidebar-scroll")
+                            .size_full()
+                            .overflow_y_scroll()
+                            .child(list),
+                    )
+                    .child(scroll_fade_top(cx.theme().sidebar))
+                    .child(scroll_fade(cx.theme().sidebar)),
             )
+            .child(self.render_history(cx))
             .child(
                 div()
                     .text_xs()
                     .text_color(muted)
                     .child(concat!("Termicrab v", env!("CARGO_PKG_VERSION"))),
             )
+    }
+}
+
+/// Bottom edge fade hinting that a scroll area has more content below.
+fn scroll_fade(color: Hsla) -> impl IntoElement {
+    div()
+        .absolute()
+        .bottom_0()
+        .left_0()
+        .right_0()
+        .h(px(32.))
+        .bg(linear_gradient(
+            0.,
+            linear_color_stop(color, 0.),
+            linear_color_stop(color.opacity(0.), 1.),
+        ))
+}
+
+/// Top edge fade hinting that a scroll area has content above.
+fn scroll_fade_top(color: Hsla) -> impl IntoElement {
+    div()
+        .absolute()
+        .top_0()
+        .left_0()
+        .right_0()
+        .h(px(32.))
+        .bg(linear_gradient(
+            180.,
+            linear_color_stop(color, 0.),
+            linear_color_stop(color.opacity(0.), 1.),
+        ))
+}
+
+/// Path shortened to its last two segments: `/home/u/hello.txt` → `.../u/hello.txt`.
+fn short_path(path: &str) -> String {
+    let parts: Vec<&str> = path.split('/').filter(|part| !part.is_empty()).collect();
+    match parts.len() {
+        0 => "/".to_string(),
+        1 => format!("/{}", parts[0]),
+        2 => format!("/{}/{}", parts[0], parts[1]),
+        n => format!(".../{}/{}", parts[n - 2], parts[n - 1]),
+    }
+}
+
+/// Relative age of a unix timestamp, as shown in the history rows.
+fn format_ago(opened_at: u64) -> String {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(opened_at);
+    humanize_age(now.saturating_sub(opened_at))
+}
+
+fn humanize_age(secs: u64) -> String {
+    if secs < 60 {
+        "now".to_string()
+    } else if secs < 3_600 {
+        format!("{}m", secs / 60)
+    } else if secs < 86_400 {
+        format!("{}h", secs / 3_600)
+    } else {
+        format!("{}d", secs / 86_400)
     }
 }
 
@@ -592,6 +837,22 @@ mod tests {
     fn masks_ipv4_last_octet_only() {
         assert_eq!(mask_ipv4_address("203.0.113.10"), "***.***.***.10");
         assert_eq!(mask_ipv4_address("example.com"), "example.com");
+    }
+
+    #[test]
+    fn short_path_keeps_last_two_segments() {
+        assert_eq!(short_path("/home/sftpuser/hello.txt"), ".../sftpuser/hello.txt");
+        assert_eq!(short_path("/etc/hosts.json"), "/etc/hosts.json");
+        assert_eq!(short_path("/tmp"), "/tmp");
+        assert_eq!(short_path("/"), "/");
+    }
+
+    #[test]
+    fn age_buckets_read_like_the_history_rows() {
+        assert_eq!(humanize_age(30), "now");
+        assert_eq!(humanize_age(300), "5m");
+        assert_eq!(humanize_age(7_200), "2h");
+        assert_eq!(humanize_age(90_000), "1d");
     }
 
     #[test]

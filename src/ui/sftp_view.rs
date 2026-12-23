@@ -46,11 +46,14 @@ pub enum SftpEvent {
     /// already loaded so the search box and the followed position stay put.
     OpenFileInTab {
         name: String,
+        path: String,
         editor: Entity<EditorView>,
     },
     /// A JSON span was opened from the preview window; only the workspace can
     /// create the JSON tab.
     OpenJsonInTab { title: String, source: Arc<str> },
+    /// A preview popup opened; the workspace remembers it for the history list.
+    PreviewOpened { name: String, path: String },
 }
 
 impl EventEmitter<SftpEvent> for SftpView {}
@@ -525,6 +528,7 @@ impl SftpView {
         };
         cx.emit(SftpEvent::OpenFileInTab {
             name: entry.name.clone(),
+            path: entry.path.clone(),
             editor,
         });
     }
@@ -693,6 +697,10 @@ impl SftpView {
         let client = self.client.clone();
         let read_only = self.read_only;
         let content_bounds = self.content_bounds.clone();
+        cx.emit(SftpEvent::PreviewOpened {
+            name: entry.name.clone(),
+            path: entry.path.clone(),
+        });
         cx.defer_in(window, move |this, window, cx| {
             let body = popup_body_for(entry.clone(), client, read_only, window, cx);
             let owner = cx.entity();
@@ -733,8 +741,10 @@ impl SftpView {
         cx: &mut Context<Self>,
     ) {
         self.popups.retain(|popup| popup.entity_id() != id);
+        let FileMeta { name, path, .. } = entry;
         cx.emit(SftpEvent::OpenFileInTab {
-            name: entry.name,
+            name,
+            path,
             editor,
         });
         cx.notify();

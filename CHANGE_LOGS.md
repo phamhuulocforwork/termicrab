@@ -1,5 +1,37 @@
 # Release Notes / Change Log
 
+## Version: v0.1.7
+
+**Release Date:** 2026-12-23
+
+---
+
+## New Features
+
+* Sidebar history: the 10 most recently opened files at the bottom of the left sidebar, with host, shortened path and relative time; the section collapses to its header, clicking an entry reopens the file as a tab directly, and the header's Clear button empties the list
+* Recent files are stored in the encrypted vault, so the history survives restarts
+
+## Improvements
+
+* SFTP preview popups and "open in tab" report the file path to the workspace so history entries point at the right file
+
+## Bug Fixes
+
+* None
+
+## Database Changes
+
+* Vault: new optional `recent_files` field (old vaults load unchanged)
+
+## Known Issues
+
+* Dragging files out of the SFTP view is not supported on Windows yet (the GPUI Windows backend has no external drag source)
+* Windows self-update only covers the NSIS setup install; the portable exe and MSI are updated by downloading the release
+* macOS and Windows builds are not fully verified
+* File viewer is read-only; authentication is password and private key only (no keyboard-interactive/2FA, jump hosts, agent or port forwarding)
+
+---
+
 ## Version: v0.1.6
 
 **Release Date:** 2026-12-22

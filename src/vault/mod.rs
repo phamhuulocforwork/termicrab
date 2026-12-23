@@ -8,6 +8,16 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
+/// A file opened recently, remembered across restarts.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RecentFile {
+    pub host_id: Uuid,
+    pub path: String,
+    pub name: String,
+    /// Unix seconds when the file was last opened.
+    pub opened_at: u64,
+}
+
 #[derive(Default, Clone, Serialize, Deserialize)]
 struct VaultData {
     hosts: Vec<Host>,
@@ -18,6 +28,9 @@ struct VaultData {
     /// Every macro, each carrying its own scope.
     #[serde(default)]
     macros: Vec<Macro>,
+    /// Recently opened files, newest first.
+    #[serde(default)]
+    recent_files: Vec<RecentFile>,
 }
 
 /// An unlocked vault, held only in memory. `key` never touches disk; what's
@@ -201,6 +214,29 @@ impl Vault {
         self.save()
     }
 
+    /// How many recently opened files the vault keeps.
+    pub const RECENT_FILES_LIMIT: usize = 10;
+
+    pub fn recent_files(&self) -> &[RecentFile] {
+        &self.data.recent_files
+    }
+
+    /// Move `entry` to the front (one row per host + path) and drop the oldest
+    /// entries past the limit.
+    pub fn record_recent_file(&mut self, entry: RecentFile) -> Result<()> {
+        self.data
+            .recent_files
+            .retain(|recent| !(recent.host_id == entry.host_id && recent.path == entry.path));
+        self.data.recent_files.insert(0, entry);
+        self.data.recent_files.truncate(Self::RECENT_FILES_LIMIT);
+        self.save()
+    }
+
+    pub fn clear_recent_files(&mut self) -> Result<()> {
+        self.data.recent_files.clear();
+        self.save()
+    }
+
     pub fn add_host(&mut self, host: Host) -> Result<()> {
         self.data.hosts.push(host);
         self.save()
@@ -329,6 +365,34 @@ mod tests {
         assert_eq!(opened.hosts()[0].name, "box");
         assert_eq!(opened.hosts()[0].address, "example.com");
         assert_eq!(opened.hosts()[0].username, "root");
+    }
+
+    #[test]
+    fn recent_files_dedupe_cap_and_persist() {
+        let tmp = TempVault::new();
+        let mut vault = Vault::create_at(tmp.path(), "correct horse").unwrap();
+        let host_id = Uuid::new_v4();
+        let entry = |path: &str, at: u64| RecentFile {
+            host_id,
+            path: path.to_string(),
+            name: path.rsplit('/').next().unwrap().to_string(),
+            opened_at: at,
+        };
+        vault.record_recent_file(entry("/a.txt", 1)).unwrap();
+        vault.record_recent_file(entry("/b.txt", 2)).unwrap();
+        vault.record_recent_file(entry("/a.txt", 3)).unwrap();
+        assert_eq!(vault.recent_files().len(), 2);
+        assert_eq!(vault.recent_files()[0].opened_at, 3);
+        for i in 0..15 {
+            vault
+                .record_recent_file(entry(&format!("/f{i}.txt"), 10 + i))
+                .unwrap();
+        }
+        assert_eq!(vault.recent_files().len(), Vault::RECENT_FILES_LIMIT);
+        let reopened = Vault::unlock_at(tmp.path(), "correct horse").unwrap();
+        assert_eq!(reopened.recent_files()[0].path, "/f14.txt");
+        vault.clear_recent_files().unwrap();
+        assert!(vault.recent_files().is_empty());
     }
 
     #[test]
