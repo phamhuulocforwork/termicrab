@@ -2296,29 +2296,6 @@ impl Render for WorkspaceView {
                     )
                 }),
         );
-        // The palette is anchored to the whole window (not the content column)
-        // so it stays centered over the app, Zed-style.
-        if let Some(palette) = self.command_palette.clone() {
-            root = root.child(
-                v_flex()
-                    .absolute()
-                    .inset_0()
-                    .items_center()
-                    .pt(px(96.))
-                    .child(
-                        div()
-                            .id("command-palette-backdrop")
-                            .absolute()
-                            .inset_0()
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.command_palette = None;
-                                this.focus_after_palette(window, cx);
-                                cx.notify();
-                            })),
-                    )
-                    .child(v_flex().w(px(640.)).occlude().child(palette)),
-            );
-        }
         // Settings floats over the whole app, not just the content column.
         if let Some(settings) = self.settings_panel.clone() {
             root = root.child(
@@ -2349,6 +2326,30 @@ impl Render for WorkspaceView {
                             .occlude()
                             .child(settings),
                     ),
+            );
+        }
+        // The palette is anchored to the whole window (not the content column)
+        // so it stays centered over the app, Zed-style. It is added after the
+        // settings overlay so it paints, and receives input, on top of it.
+        if let Some(palette) = self.command_palette.clone() {
+            root = root.child(
+                v_flex()
+                    .absolute()
+                    .inset_0()
+                    .items_center()
+                    .pt(px(96.))
+                    .child(
+                        div()
+                            .id("command-palette-backdrop")
+                            .absolute()
+                            .inset_0()
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.command_palette = None;
+                                this.focus_after_palette(window, cx);
+                                cx.notify();
+                            })),
+                    )
+                    .child(v_flex().w(px(640.)).occlude().child(palette)),
             );
         }
 
