@@ -147,6 +147,9 @@ impl RootView {
         let workspace = cx.new(|cx| WorkspaceView::new(vault.clone(), window, cx));
         cx.subscribe_in(&workspace, window, |this, _, event, window, cx| {
             let WorkspaceEvent::LockRequested = event;
+            // Logging out forgets the remembered password, so auto-unlock only
+            // comes back once the user ticks "Remember password" again.
+            let _ = keystore::clear();
             this.state = Self::locked_state(window, cx);
             cx.notify();
         })
