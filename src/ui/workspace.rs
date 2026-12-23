@@ -9,7 +9,7 @@ use std::{
 
 use gpui_kit::assets::IconName as AssetIconName;
 use gpui_kit::gpui::prelude::*;use gpui_kit::gpui::{
-    App, Context, Entity, EntityId, FocusHandle, Focusable, Hsla, InteractiveElement, KeyBinding,
+    App, Context, Entity, EntityId, EventEmitter, FocusHandle, Focusable, Hsla, InteractiveElement, KeyBinding,
     ObjectFit, Render, SharedString, StyledImage, Window, div, img, px, relative,
     Image, ImageFormat, Rgba,
 };
@@ -99,6 +99,14 @@ struct PendingFileOpen {
     client: SftpClient,
     entry: FileMeta,
 }
+
+/// Events the workspace raises to the root view.
+pub enum WorkspaceEvent {
+    /// The user asked to log out: drop the workspace and show the lock screen.
+    LockRequested,
+}
+
+impl EventEmitter<WorkspaceEvent> for WorkspaceView {}
 
 pub struct WorkspaceView {
     vault: Vault,
@@ -317,6 +325,11 @@ impl WorkspaceView {
                         this.notify_error(format!("Could not clear history: {err}"), cx);
                     } else {
                         this.refresh_recent_files(cx);
+                    }
+                }
+                SidebarEvent::Logout => {
+                    if this.dismiss_settings_panel(cx) {
+                        this.confirm_logout(window, cx);
                     }
                 }
             }
@@ -710,6 +723,12 @@ impl WorkspaceView {
                 icon: Some(AssetIconName::Folder),
                 enabled: self.vault.hosts().iter().any(|host| host.sftp_enabled),
             },
+            PaletteAction {
+                id: "logout",
+                label: "Log out",
+                icon: Some(AssetIconName::LogOut),
+                enabled: true,
+            },
         ]
     }
 
@@ -844,6 +863,13 @@ impl WorkspaceView {
                         palette_handle.update(cx, |palette, cx| {
                             palette.configure("Run macro", macro_entries, window, cx);
                         });
+                        return;
+                    }
+                    if id == "logout" {
+                        this.command_palette = None;
+                        this.focus_after_palette(window, cx);
+                        this.confirm_logout(window, cx);
+                        cx.notify();
                         return;
                     }
                     if id == "open-terminal" || id == "open-sftp" {
@@ -1164,6 +1190,24 @@ impl WorkspaceView {
                 .cancel_text("Cancel")
                 .on_ok(move |_, _, cx| {
                     this.update(cx, |this, cx| this.delete_host(host_id, cx))
+                        .ok();
+                    true
+                })
+        });
+    }
+
+    fn confirm_logout(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let this = cx.entity().downgrade();
+        window.open_alert_dialog(cx, move |alert, _, _| {
+            let this = this.clone();
+            alert
+                .title("Log out?")
+                .description("All open tabs and SSH sessions will be closed.")
+                .ok_text("Log out")
+                .ok_variant(ButtonVariant::Danger)
+                .cancel_text("Cancel")
+                .on_ok(move |_, _, cx| {
+                    this.update(cx, |_, cx| cx.emit(WorkspaceEvent::LockRequested))
                         .ok();
                     true
                 })
@@ -3311,6 +3355,29 @@ mod tests {
             view.read_with(cx, |this, _| this.panels.len()),
             0,
             "a dock-initiated close must drop the workspace record"
+        );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn logout_asks_for_confirmation_first() {
+        let _guard = tokio::runtime::Handle::current().enter();
+        let mut cx = TestAppContext::single();
+        cx.update(gpui_kit::component::init);
+        let dir = std::env::temp_dir().join(format!("termicrab-logout-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let vault = Vault::create_at(dir.join("vault.bin"), "pw").unwrap();
+        let (view, cx) = open_workspace(&mut cx, vault);
+
+        view.update_in(cx, |this, _window, cx| {
+            this.sidebar
+                .update(cx, |_, cx| cx.emit(SidebarEvent::Logout));
+        });
+        cx.run_until_parked();
+
+        assert!(
+            cx.update(|window, cx| window.has_active_dialog(cx)),
+            "logging out must ask for confirmation first"
         );
         std::fs::remove_dir_all(dir).ok();
     }

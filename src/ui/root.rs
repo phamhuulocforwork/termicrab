@@ -10,7 +10,11 @@ use crate::secret::SecretString;
 use crate::vault::Vault;
 
 use super::terminal_view::{TerminalCtrlW, TerminalTab, TerminalTabPrev};
-use super::{unlock::UnlockEvent, workspace::WorkspaceView, UnlockView};
+use super::{
+    unlock::UnlockEvent,
+    workspace::{WorkspaceEvent, WorkspaceView},
+    UnlockView,
+};
 
 gpui_kit::gpui::actions!(termicrab, [ToggleInspector]);
 
@@ -128,15 +132,8 @@ impl RootView {
             Startup::Locked => {}
         }
 
-        let unlock = cx.new(|cx| UnlockView::new(window, cx));
-        cx.subscribe_in(&unlock, window, |this, _, event, window, cx| {
-            let UnlockEvent::Unlocked(vault) = event;
-            this.state = Self::workspace_state(vault, window, cx);
-            cx.notify();
-        })
-        .detach();
         Self {
-            state: AppState::Locked(unlock),
+            state: Self::locked_state(window, cx),
         }
     }
 
@@ -147,7 +144,25 @@ impl RootView {
     }
 
     fn workspace_state(vault: &Vault, window: &mut Window, cx: &mut Context<Self>) -> AppState {
-        AppState::Unlocked(cx.new(|cx| WorkspaceView::new(vault.clone(), window, cx)))
+        let workspace = cx.new(|cx| WorkspaceView::new(vault.clone(), window, cx));
+        cx.subscribe_in(&workspace, window, |this, _, event, window, cx| {
+            let WorkspaceEvent::LockRequested = event;
+            this.state = Self::locked_state(window, cx);
+            cx.notify();
+        })
+        .detach();
+        AppState::Unlocked(workspace)
+    }
+
+    fn locked_state(window: &mut Window, cx: &mut Context<Self>) -> AppState {
+        let unlock = cx.new(|cx| UnlockView::new(window, cx));
+        cx.subscribe_in(&unlock, window, |this, _, event, window, cx| {
+            let UnlockEvent::Unlocked(vault) = event;
+            this.state = Self::workspace_state(vault, window, cx);
+            cx.notify();
+        })
+        .detach();
+        AppState::Locked(unlock)
     }
 }
 

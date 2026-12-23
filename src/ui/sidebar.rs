@@ -31,6 +31,8 @@ pub enum SidebarEvent {
     OpenRecent { host_id: Uuid, path: String },
     /// Clear the history list.
     ClearRecent,
+    /// Lock the vault and return to the unlock screen.
+    Logout,
 }
 
 impl EventEmitter<SidebarEvent> for SidebarView {}
@@ -780,10 +782,26 @@ impl Render for SidebarView {
             })
             .child(self.render_history(cx))
             .child(
-                div()
-                    .text_xs()
-                    .text_color(muted)
-                    .child(concat!("Termicrab v", env!("CARGO_PKG_VERSION"))),
+                h_flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(muted)
+                            .child(concat!("Termicrab v", env!("CARGO_PKG_VERSION"))),
+                    )
+                    .child(
+                        Button::new("logout")
+                            .icon(AssetIconName::LogOut)
+                            .tooltip("Log out")
+                            .ghost()
+                            .cursor_pointer()
+                            .compact()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.emit_host(SidebarEvent::Logout, cx)
+                            })),
+                    ),
             )
     }
 }
