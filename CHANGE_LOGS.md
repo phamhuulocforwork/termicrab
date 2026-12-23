@@ -10,6 +10,8 @@
 
 * Sidebar history: the 10 most recently opened files at the bottom of the left sidebar, with host, shortened path and relative time; the section collapses to its header, clicking an entry reopens the file as a tab directly, and the header's Clear button empties the list
 * Recent files are stored in the encrypted vault, so the history survives restarts
+* Command palette: now opens anywhere in the app, not only from a terminal tab - the 3 most recent files show by default and typing filters the whole history, `>` lists commands, and `>terminal` / `>sftp` pick a host and open its tab
+* Log out from the sidebar footer or the command palette returns to the lock screen; logging out also forgets the saved password, so auto-unlock only returns after "Remember password" is ticked again
 
 ## Improvements
 
@@ -17,7 +19,7 @@
 
 ## Bug Fixes
 
-* None
+* Keyboard shortcuts (including the command palette) work immediately after unlocking instead of only after clicking somewhere in the workspace
 
 ## Database Changes
 
