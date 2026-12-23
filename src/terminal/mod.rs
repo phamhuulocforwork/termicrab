@@ -57,6 +57,27 @@ pub struct TerminalEngine {
     pub events: EventProxy,
 }
 
+/// What a fresh selection snaps to on mouse-down.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SelectionKind {
+    /// Exactly the cells the pointer sweeps.
+    Simple,
+    /// The word under the pointer (double click).
+    Word,
+    /// Whole lines (triple click).
+    Line,
+}
+
+impl SelectionKind {
+    fn selection_type(self) -> SelectionType {
+        match self {
+            SelectionKind::Simple => SelectionType::Simple,
+            SelectionKind::Word => SelectionType::Semantic,
+            SelectionKind::Line => SelectionType::Lines,
+        }
+    }
+}
+
 impl TerminalEngine {
     pub fn new(cols: usize, rows: usize) -> Self {
         let dims = Dims { cols, rows };
@@ -95,13 +116,14 @@ impl TerminalEngine {
         *self.term.lock().mode()
     }
 
-    /// Start a cell-granular selection at a viewport cell. `side` decides which
-    /// edge of the cell the anchor sits on, so a drag that ends mid-cell copies
-    /// exactly the cells the pointer swept.
-    pub fn start_selection(&self, col: usize, row: usize, side: Side) {
+    /// Start a selection at a viewport cell. `side` decides which edge of the
+    /// cell the anchor sits on, so a drag that ends mid-cell copies exactly the
+    /// cells the pointer swept; `kind` snaps the anchor to a word or line for
+    /// multi-click selections.
+    pub fn start_selection(&self, col: usize, row: usize, side: Side, kind: SelectionKind) {
         let mut term = self.term.lock();
         let point = viewport_point(&term, col, row);
-        term.selection = Some(Selection::new(SelectionType::Simple, point, side));
+        term.selection = Some(Selection::new(kind.selection_type(), point, side));
     }
 
     /// Move the free end of the active selection to a viewport cell.
@@ -222,7 +244,7 @@ mod tests {
         let mut engine = TerminalEngine::new(20, 4);
         pump_chunk(&mut engine, b"hello world");
 
-        engine.start_selection(0, 0, Side::Left);
+        engine.start_selection(0, 0, Side::Left, SelectionKind::Simple);
         engine.update_selection(4, 0, Side::Right);
 
         assert_eq!(engine.selected_text().as_deref(), Some("hello"));
@@ -233,8 +255,18 @@ mod tests {
         let mut engine = TerminalEngine::new(20, 4);
         pump_chunk(&mut engine, b"hello world");
 
-        engine.start_selection(10, 0, Side::Right);
+        engine.start_selection(10, 0, Side::Right, SelectionKind::Simple);
         engine.update_selection(6, 0, Side::Left);
+
+        assert_eq!(engine.selected_text().as_deref(), Some("world"));
+    }
+
+    #[test]
+    fn word_selection_snaps_to_the_word_under_the_pointer() {
+        let mut engine = TerminalEngine::new(20, 4);
+        pump_chunk(&mut engine, b"hello world");
+
+        engine.start_selection(8, 0, Side::Left, SelectionKind::Word);
 
         assert_eq!(engine.selected_text().as_deref(), Some("world"));
     }
@@ -243,7 +275,7 @@ mod tests {
     fn clearing_the_selection_leaves_nothing_to_copy() {
         let mut engine = TerminalEngine::new(20, 4);
         pump_chunk(&mut engine, b"hello");
-        engine.start_selection(0, 0, Side::Left);
+        engine.start_selection(0, 0, Side::Left, SelectionKind::Simple);
         engine.update_selection(4, 0, Side::Right);
         assert!(engine.selected_text().is_some());
 

@@ -17,7 +17,7 @@ use gpui_kit::gpui::{
 use crate::{
     ssh::Pty,
     terminal::{
-        TerminalEngine,
+        SelectionKind, TerminalEngine,
         element::{TerminalElement, cell_size},
         keys,
     },
@@ -436,7 +436,13 @@ impl Render for TerminalView {
                         }
                     } else {
                         // Anchor a selection here; the drag below extends it.
-                        this.engine.start_selection(col, row, side);
+                        // Multi-clicks snap the anchor to a word or line.
+                        let kind = match event.click_count {
+                            2 => SelectionKind::Word,
+                            3 => SelectionKind::Line,
+                            _ => SelectionKind::Simple,
+                        };
+                        this.engine.start_selection(col, row, side, kind);
                     }
                     cx.notify();
                 }),
