@@ -703,14 +703,18 @@ impl WorkspaceView {
 
     fn build_palette_actions(&self, window: &Window, cx: &App) -> Vec<PaletteAction> {
         let settings = Settings::load();
-        vec![
-            PaletteAction {
+        let mut actions = Vec::new();
+        // Only offer the macro action when it can actually run; a greyed-out
+        // row is noise.
+        if self.run_macro_enabled(window, cx) && settings.palette_action_enabled("run-macro") {
+            actions.push(PaletteAction {
                 id: "run-macro",
                 label: "Run macro",
                 icon: Some(AssetIconName::Play),
-                enabled: self.run_macro_enabled(window, cx)
-                    && settings.palette_action_enabled("run-macro"),
-            },
+                enabled: true,
+            });
+        }
+        actions.extend([
             PaletteAction {
                 id: "open-terminal",
                 label: "Open terminal",
@@ -729,7 +733,8 @@ impl WorkspaceView {
                 icon: Some(AssetIconName::LogOut),
                 enabled: true,
             },
-        ]
+        ]);
+        actions
     }
 
     /// Macros that apply to the host owning the active terminal.
@@ -3107,6 +3112,39 @@ mod tests {
                 );
             }
         });
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn macro_action_is_hidden_without_a_terminal_tab() {
+        let _guard = tokio::runtime::Handle::current().enter();
+        let mut cx = TestAppContext::single();
+        cx.update(gpui_kit::component::init);
+        let dir = std::env::temp_dir().join(format!("termicrab-macro-hide-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let vault = Vault::create_at(dir.join("vault.bin"), "pw").unwrap();
+        let (view, cx) = open_workspace(&mut cx, vault);
+
+        view.update_in(cx, |this, window, cx| this.open_command_palette(window, cx));
+        cx.run_until_parked();
+        cx.simulate_input(">");
+        cx.run_until_parked();
+        let labels = view.update_in(cx, |this, _window, cx| {
+            this.command_palette
+                .as_ref()
+                .expect("the palette is open")
+                .read(cx)
+                .visible_labels(cx)
+        });
+
+        assert!(
+            !labels.iter().any(|label| label == "Run macro"),
+            "Run macro must be hidden when it cannot run"
+        );
+        assert!(
+            labels.iter().any(|label| label == "Open terminal"),
+            "the other actions stay listed"
+        );
         std::fs::remove_dir_all(dir).ok();
     }
 

@@ -1898,6 +1898,12 @@ fn section_title(label: &'static str, muted: gpui_kit::gpui::Hsla) -> impl IntoE
         .child(label)
 }
 
+/// Macros run inside terminal tabs, so the macro editor follows the selected
+/// host's terminal action switch.
+fn macros_section_visible(host_terminal_enabled: bool) -> bool {
+    host_terminal_enabled
+}
+
 impl Render for SettingsView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let two_columns = window.viewport_size().width >= px(1180.) && !self.compact;
@@ -2924,7 +2930,8 @@ impl Render for SettingsView {
                             .into_any_element(),
                     )),
             )
-            .child(
+            .when(macros_section_visible(self.host_terminal_enabled), |column| {
+                column.child(
                 card()
                     .child(
                         div()
@@ -2989,7 +2996,8 @@ impl Render for SettingsView {
                                 .child("No macros match your search or filter."),
                         )
                     }),
-            );
+                )
+            });
 
         let mut root = v_flex()
             .id("settings-view")
@@ -3207,6 +3215,12 @@ mod tests {
             key_char: None,
             modifiers,
         }
+    }
+
+    #[test]
+    fn macros_section_follows_the_host_terminal_action() {
+        assert!(macros_section_visible(true));
+        assert!(!macros_section_visible(false));
     }
 
     #[test]
