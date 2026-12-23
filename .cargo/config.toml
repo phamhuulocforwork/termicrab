@@ -1,0 +1,4 @@
+[build]
+# The dependency tree (gpui/wgpu) makes incremental artifacts huge; disable to
+# keep target/ from growing by tens of GB. Re-enable temporarily if needed.
+incremental = false

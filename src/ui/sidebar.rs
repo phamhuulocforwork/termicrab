@@ -7,7 +7,7 @@ use gpui_kit::assets::IconName as AssetIconName;
 use gpui_kit::gpui::prelude::*;
 use gpui_kit::gpui::{
     Animation, AnimationExt, AnyElement, Context, Entity, EventEmitter, FocusHandle, Hsla, Render,
-    StatefulInteractiveElement, Window, div, linear_color_stop, linear_gradient, px,
+    ScrollHandle, StatefulInteractiveElement, Window, div, linear_color_stop, linear_gradient, px,
 };
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Input, InputState};
@@ -79,6 +79,10 @@ pub struct SidebarView {
     recent: Vec<RecentEntry>,
     /// History section collapsed to its header line.
     history_collapsed: bool,
+    /// Host list scroll offset, read in render to show the edge fades.
+    hosts_scroll: ScrollHandle,
+    /// History list scroll offset, read in render to show the edge fades.
+    history_scroll: ScrollHandle,
     _focus: FocusHandle,
 }
 
@@ -92,6 +96,8 @@ impl SidebarView {
             reveal_address: HashSet::new(),
             recent: Vec::new(),
             history_collapsed: false,
+            hosts_scroll: ScrollHandle::default(),
+            history_scroll: ScrollHandle::default(),
             _focus: cx.focus_handle(),
         }
     }
@@ -258,21 +264,27 @@ impl SidebarView {
             .border_color(border)
             .child(header);
         if !collapsed && !self.recent.is_empty() {
-            section = section.flex_1().min_h_0().child(
-                div()
-                    .relative()
-                    .flex_1()
-                    .min_h_0()
-                    .child(
-                        div()
-                            .id("history-scroll")
-                            .size_full()
-                            .overflow_y_scroll()
-                            .child(v_flex().gap(px(6.)).children(rows)),
-                    )
-                    .child(scroll_fade_top(theme.sidebar))
-                    .child(scroll_fade(theme.sidebar)),
-            );
+            let offset = self.history_scroll.offset().y;
+            let max = self.history_scroll.max_offset().y;
+            let mut area = div()
+                .relative()
+                .flex_1()
+                .min_h_0()
+                .child(
+                    div()
+                        .id("history-scroll")
+                        .size_full()
+                        .overflow_y_scroll()
+                        .track_scroll(&self.history_scroll)
+                        .child(v_flex().gap(px(6.)).children(rows)),
+                );
+            if offset > px(0.) {
+                area = area.child(scroll_fade_top(theme.sidebar));
+            }
+            if offset < max {
+                area = area.child(scroll_fade(theme.sidebar));
+            }
+            section = section.flex_1().min_h_0().child(area);
         }
         section.into_any_element()
     }
@@ -742,8 +754,11 @@ impl Render for SidebarView {
                     ),
             )
             .child(Input::new(&self.query).prefix(Icon::new(IconName::Search)))
-            .child(
-                div()
+            .child({
+                let sidebar = cx.theme().sidebar;
+                let offset = self.hosts_scroll.offset().y;
+                let max = self.hosts_scroll.max_offset().y;
+                let mut area = div()
                     .relative()
                     .flex_1()
                     .min_h_0()
@@ -752,11 +767,17 @@ impl Render for SidebarView {
                             .id("sidebar-scroll")
                             .size_full()
                             .overflow_y_scroll()
+                            .track_scroll(&self.hosts_scroll)
                             .child(list),
-                    )
-                    .child(scroll_fade_top(cx.theme().sidebar))
-                    .child(scroll_fade(cx.theme().sidebar)),
-            )
+                    );
+                if offset > px(0.) {
+                    area = area.child(scroll_fade_top(sidebar));
+                }
+                if offset < max {
+                    area = area.child(scroll_fade(sidebar));
+                }
+                area
+            })
             .child(self.render_history(cx))
             .child(
                 div()
