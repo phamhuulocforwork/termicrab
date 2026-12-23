@@ -251,6 +251,13 @@ impl WorkspaceView {
         this.watch_host_ping(cx);
         this.sync_sidebar_statuses(cx);
 
+        // Own the focus as soon as the workspace exists. Without a focused node
+        // gpui dispatches keys only to the window root, so the shell bindings
+        // (registered on the workspace root element) never see them until the
+        // user clicks somewhere.
+        let shell_focus = this.shell_focus.clone();
+        cx.defer_in(window, move |_, window, cx| shell_focus.focus(window, cx));
+
         let update = update_status::entity(cx);
         cx.subscribe_in(
             &update,
@@ -3120,6 +3127,26 @@ mod tests {
         assert!(
             cx.debug_bounds("#command-palette").is_none(),
             "Escape must close the command palette"
+        );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn palette_shortcut_works_right_after_the_workspace_opens() {
+        let _guard = tokio::runtime::Handle::current().enter();
+        let mut cx = TestAppContext::single();
+        cx.update(gpui_kit::component::init);
+        let dir = std::env::temp_dir().join(format!("termicrab-palette-focus-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let vault = Vault::create_at(dir.join("vault.bin"), "pw").unwrap();
+        let (_view, cx) = open_workspace(&mut cx, vault);
+
+        assert!(cx.debug_bounds("#command-palette").is_none());
+        cx.simulate_keystrokes(&Settings::load().normalized_palette_shortcut());
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds("#command-palette").is_some(),
+            "the palette shortcut must work as soon as the workspace opens"
         );
         std::fs::remove_dir_all(dir).ok();
     }
