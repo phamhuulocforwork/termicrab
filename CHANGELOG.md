@@ -1,5 +1,39 @@
 # Release Notes / Change Log
 
+## Version: v0.1.8
+
+**Release Date:** 2026-12-24
+
+---
+
+## New Features
+
+* File viewer and JSON viewer: editor keyboard shortcuts - `Ctrl+C` / `Cmd+C` copies the current line when nothing is selected, `Ctrl+D` / `Cmd+D` adds the next occurrence, `Ctrl+Shift+L` / `Cmd+Shift+L` selects all occurrences, `Alt+Click` adds a cursor, and `Ctrl+Alt+Up/Down` / `Cmd+Alt+Up/Down` adds a cursor above or below
+* Multi-cursor selections in the file and JSON viewers: navigation keys move every cursor, every selection and caret is rendered, and multiple copied selections are joined by newlines
+
+## Improvements
+
+* File viewer and JSON viewer: wrapped rows are measured exactly so scrolling, scrollbar sizing and reveal actions stay stable as row heights change
+* File viewer: tail appends in soft-wrap mode splice and remeasure only the affected trailing rows
+
+## Bug Fixes
+
+* File viewer and JSON viewer: soft-wrap scrolling no longer flickers or stops short of the end of the file
+* File viewer and JSON viewer: `Ctrl+End` / `Cmd+End` reveals the last line immediately, including after a window width change
+
+## Database Changes
+
+* None
+
+## Known Issues
+
+* Dragging files out of the SFTP view is not supported on Windows yet (the GPUI Windows backend has no external drag source)
+* Windows self-update only covers the NSIS setup install; the portable exe and MSI are updated by downloading the release
+* macOS and Windows builds are not fully verified
+* File viewer is read-only; authentication is password and private key only (no keyboard-interactive/2FA, jump hosts, agent or port forwarding)
+
+---
+
 ## Version: v0.1.7
 
 **Release Date:** 2026-12-23
@@ -156,7 +190,7 @@
 * Startup update dialog: when a newer release is found, Termicrab offers "Update now" (Linux and Windows) or "Download", with "Later" to dismiss it
 * Windows self-update: "Update now" downloads the NSIS setup, verifies it against the release SHA256SUMS, installs it silently and restarts Termicrab
 * Settings shows the app version in a rounded badge, and the sidebar footer shows "Termicrab v<version>"
-* CHANGE_LOGS.md keeps the release notes for every version in one place
+* CHANGELOG.md keeps the release notes for every version in one place
 
 ## Improvements
 
