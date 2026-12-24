@@ -8,9 +8,9 @@ use std::sync::Arc;
 use gpui_kit::base::{Scrollbar, ScrollbarMode};
 use gpui_kit::gpui::prelude::*;
 use gpui_kit::gpui::{
-    AnyElement, ClipboardItem, Context, HighlightStyle, Hsla, KeyBinding, KeyDownEvent,
-    ListAlignment, ListState, Pixels, Render, ScrollDelta, ScrollEvent, ScrollStrategy,
-    SharedString, TextRun, UniformListScrollHandle, Window, div, list, px, uniform_list,
+    AnyElement, ClipboardItem, Context, HighlightStyle, Hsla, KeyDownEvent, ListAlignment,
+    ListState, Pixels, Render, ScrollDelta, ScrollEvent, ScrollStrategy, SharedString, TextRun,
+    UniformListScrollHandle, Window, div, list, px, uniform_list,
 };
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::switch::Switch;
@@ -18,12 +18,15 @@ use gpui_kit::component::{ActiveTheme, Icon, IconName, h_flex, v_flex};
 use serde_json::Value;
 
 use super::editor_actions::{
-    EditorCopySelection, EditorPageDown, EditorPageUp, EditorSelectAll, EditorZoomIn,
-    EditorZoomOut, ToggleSoftWrap,
+    EditorAddCursorAbove, EditorAddCursorBelow, EditorAddNextOccurrence, EditorCopySelection,
+    EditorPageDown, EditorPageUp, EditorSelectAll, EditorSelectAllOccurrences, EditorZoomIn,
+    EditorZoomOut, ToggleSoftWrap, editor_key_bindings,
 };
 use super::editor_caret::{
-    CaretSelection, TextPoint, caret_head_for_keystroke, caret_offset_on_line, clamp_offset,
-    copy_between, move_document_end, move_document_start, selection_range_on_line, word_range_at,
+    CaretSelection, Cursors, TextPoint, add_cursor_vertical as push_cursor_vertical,
+    caret_offsets_on_line, clamp_offset, copy_text, find_all_occurrences, find_next_occurrence,
+    move_document_end, move_document_start, occurrence_seed, ordered_span,
+    selection_ranges_on_line, word_range_at,
 };
 use super::editor_line::{EditorLineText, EditorPointerState};
 use crate::editor::{Document, FoldRange, HighlightColors, JsonToken, format_json};
@@ -96,8 +99,10 @@ pub struct JsonView {
     scroll: UniformListScrollHandle,
     list_state: ListState,
     scroll_top_line: usize,
-    caret: Option<CaretSelection>,
-    preferred_column: usize,
+    cursors: Cursors,
+    /// Bumped on cursor changes so background occurrence scans can drop stale
+    /// results.
+    cursor_epoch: u64,
     pointer: EditorPointerState,
     /// Transient Ctrl +/- zoom steps on top of the configured font size.
     zoom_steps: i32,
@@ -153,25 +158,14 @@ impl JsonView {
             soft_wrap,
             pane_focus: cx.focus_handle(),
             scroll: UniformListScrollHandle::new(),
-            list_state: ListState::new(0, ListAlignment::Top, px(600.)),
+            list_state: ListState::new(0, ListAlignment::Top, px(600.)).measure_all(),
             scroll_top_line: 0,
-            caret: None,
-            preferred_column: 0,
+            cursors: Cursors::default(),
+            cursor_epoch: 0,
             pointer: EditorPointerState::default(),
             zoom_steps: 0,
         };
-        cx.bind_keys([
-            KeyBinding::new("pageup", EditorPageUp, Some("Editor")),
-            KeyBinding::new("pagedown", EditorPageDown, Some("Editor")),
-            KeyBinding::new("ctrl-c", EditorCopySelection, Some("Editor")),
-            KeyBinding::new("cmd-c", EditorCopySelection, Some("Editor")),
-            KeyBinding::new("ctrl-a", EditorSelectAll, Some("Editor")),
-            KeyBinding::new("cmd-a", EditorSelectAll, Some("Editor")),
-            KeyBinding::new("alt-z", ToggleSoftWrap, Some("Editor")),
-            KeyBinding::new("ctrl-=", EditorZoomIn, Some("Editor")),
-            KeyBinding::new("ctrl-+", EditorZoomIn, Some("Editor")),
-            KeyBinding::new("ctrl--", EditorZoomOut, Some("Editor")),
-        ]);
+        cx.bind_keys(editor_key_bindings(false));
         view
     }
 
@@ -188,6 +182,9 @@ impl JsonView {
             != super::editor_view::zoomed_font_size(base, self.zoom_steps)
         {
             self.zoom_steps = next;
+            if self.soft_wrap {
+                self.list_state.remeasure();
+            }
             cx.notify();
         }
     }
@@ -245,7 +242,8 @@ impl JsonView {
 
     fn toggle_soft_wrap(&mut self, cx: &mut Context<Self>) {
         self.soft_wrap = !self.soft_wrap;
-        // The wrapped list measures items itself; reset so heights are fresh.
+        // Exact row heights are required for wrapped rows; a reset schedules
+        // the measure-all pass on the next layout.
         self.list_state.reset(self.visible.len());
         cx.notify();
     }
@@ -327,6 +325,7 @@ impl JsonView {
     }
 
     fn rebuild_visible(&mut self) {
+        self.cursor_epoch = self.cursor_epoch.wrapping_add(1);
         let line_count = self
             .document
             .as_ref()
@@ -427,6 +426,7 @@ impl JsonView {
         offset: usize,
         click_count: usize,
         shift: bool,
+        alt: bool,
         _secondary: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -436,6 +436,14 @@ impl JsonView {
         };
         self.pane_focus.focus(window, cx);
         let head = clamp_offset(document, TextPoint { line, offset });
+        if alt {
+            self.cursors.add_collapsed(head);
+            self.mark_cursors_changed();
+            self.unfold_line(head.line);
+            self.scroll_to_doc_line(head.line, ScrollStrategy::Center);
+            cx.notify();
+            return;
+        }
         if click_count >= 2 {
             // Double click: select the word under the cursor.
             let text = document.line_str(line).unwrap_or_default();
@@ -448,19 +456,25 @@ impl JsonView {
                 line,
                 offset: word.end,
             };
-            self.caret = Some(CaretSelection { anchor, head });
-            self.preferred_column = anchor.offset;
+            self.cursors
+                .set_single_selection(CaretSelection { anchor, head });
+            self.mark_cursors_changed();
             self.unfold_line(line);
             cx.notify();
             return;
         }
-        self.caret = Some(if shift {
-            let anchor = self.caret.map(|s| s.anchor).unwrap_or(head);
-            CaretSelection { anchor, head }
+        if shift {
+            let anchor = self
+                .cursors
+                .active()
+                .map(|cursor| cursor.selection.anchor)
+                .unwrap_or(head);
+            self.cursors
+                .replace_active(CaretSelection { anchor, head });
         } else {
-            CaretSelection::collapsed_at(head)
-        });
-        self.preferred_column = head.offset;
+            self.cursors.set_single(head);
+        }
+        self.mark_cursors_changed();
         self.unfold_line(head.line);
         self.scroll_to_doc_line(head.line, ScrollStrategy::Center);
         cx.notify();
@@ -470,16 +484,20 @@ impl JsonView {
         let Some(document) = self.document.as_ref() else {
             return;
         };
-        let Some(selection) = self.caret else {
+        let Some(active) = self.cursors.active().copied() else {
             return;
         };
         let head = clamp_offset(document, TextPoint { line, offset });
-        self.caret = Some(CaretSelection {
-            anchor: selection.anchor,
+        self.cursors.replace_active(CaretSelection {
+            anchor: active.selection.anchor,
             head,
         });
-        self.preferred_column = head.offset;
+        self.mark_cursors_changed();
         cx.notify();
+    }
+
+    fn mark_cursors_changed(&mut self) {
+        self.cursor_epoch = self.cursor_epoch.wrapping_add(1);
     }
 
     fn handle_caret_key(&mut self, stroke: &gpui_kit::gpui::Keystroke, cx: &mut Context<Self>) -> bool {
@@ -487,30 +505,32 @@ impl JsonView {
             return false;
         };
         let extend = stroke.modifiers.shift;
-        let head = self.caret.map(|s| s.head).unwrap_or(TextPoint {
-            line: 0,
-            offset: 0,
-        });
+        let had_cursors = !self.cursors.is_empty();
+        if !had_cursors {
+            self.cursors = Cursors::single(TextPoint { line: 0, offset: 0 });
+        }
         let is_mac = cx.platform_info().is_mac();
-        let Some(new_head) = caret_head_for_keystroke(
-            &document,
-            stroke,
-            head,
-            self.preferred_column,
-            is_mac,
-        ) else {
+        let moved = self
+            .cursors
+            .move_all(&document, stroke, is_mac, extend);
+        if !moved {
+            if !had_cursors {
+                self.cursors = Cursors::default();
+            }
             return false;
-        };
-        let new_head = clamp_offset(&document, new_head);
-        self.preferred_column = new_head.offset;
-        self.caret = Some(if extend {
-            let anchor = self.caret.map(|s| s.anchor).unwrap_or(new_head);
-            CaretSelection { anchor, head: new_head }
-        } else {
-            CaretSelection::collapsed_at(new_head)
-        });
-        self.unfold_line(new_head.line);
-        self.scroll_to_doc_line(new_head.line, ScrollStrategy::Center);
+        }
+        let lines: Vec<usize> = self
+            .cursors
+            .iter()
+            .map(|cursor| cursor.selection.head.line)
+            .collect();
+        for line in lines {
+            self.unfold_line(line);
+        }
+        self.mark_cursors_changed();
+        if let Some(active) = self.cursors.active() {
+            self.scroll_to_doc_line(active.selection.head.line, ScrollStrategy::Center);
+        }
         cx.notify();
         true
     }
@@ -519,10 +539,7 @@ impl JsonView {
         let Some(document) = self.document.as_ref() else {
             return false;
         };
-        let Some(selection) = self.caret else {
-            return false;
-        };
-        let Some(text) = copy_between(document, selection) else {
+        let Some(text) = copy_text(document, &self.cursors) else {
             return false;
         };
         cx.write_to_clipboard(ClipboardItem::new_string(text));
@@ -535,9 +552,124 @@ impl JsonView {
         };
         let anchor = move_document_start();
         let head = move_document_end(document);
-        self.caret = Some(CaretSelection { anchor, head });
-        self.preferred_column = head.offset;
+        self.cursors
+            .set_single_selection(CaretSelection { anchor, head });
+        self.mark_cursors_changed();
         self.scroll_to_doc_line(head.line, ScrollStrategy::Center);
+        cx.notify();
+    }
+
+    fn add_next_occurrence(&mut self, cx: &mut Context<Self>) {
+        let Some(document) = self.document.clone() else {
+            return;
+        };
+        let Some(seed) = occurrence_seed(&document, &self.cursors) else {
+            return;
+        };
+        if !seed.selected {
+            self.cursors.replace_active(seed.selection);
+            self.mark_cursors_changed();
+            self.reveal_active_cursor(cx);
+            return;
+        }
+        let Some(active) = self.cursors.active().copied() else {
+            return;
+        };
+        let from = ordered_span(active.selection).1;
+        let existing = self.cursors.clone();
+        let visible_lines = self.visible.clone();
+        let epoch = self.cursor_epoch;
+        cx.spawn(async move |this, cx| {
+            let found = tokio::task::spawn_blocking(move || {
+                let visible = move |line: usize| {
+                    visible_lines
+                        .binary_search_by_key(&line, |line| line.doc_line)
+                        .is_ok()
+                };
+                find_next_occurrence(&document, &seed.text, from, &existing, visible)
+            })
+            .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.cursor_epoch != epoch {
+                    return;
+                }
+                if let Ok(Some(selection)) = found {
+                    this.cursors.add_selection(selection);
+                    this.mark_cursors_changed();
+                    this.reveal_active_cursor(cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn select_all_occurrences(&mut self, cx: &mut Context<Self>) {
+        let Some(document) = self.document.clone() else {
+            return;
+        };
+        let Some(seed) = occurrence_seed(&document, &self.cursors) else {
+            return;
+        };
+        let seed_start = ordered_span(seed.selection).0;
+        let visible_lines = self.visible.clone();
+        let epoch = self.cursor_epoch;
+        cx.spawn(async move |this, cx| {
+            let found = tokio::task::spawn_blocking(move || {
+                let visible = move |line: usize| {
+                    visible_lines
+                        .binary_search_by_key(&line, |line| line.doc_line)
+                        .is_ok()
+                };
+                find_all_occurrences(&document, &seed.text, visible)
+            })
+            .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.cursor_epoch != epoch {
+                    return;
+                }
+                if let Ok(selections) = found {
+                    if selections.is_empty() {
+                        return;
+                    }
+                    let active = selections
+                        .iter()
+                        .position(|selection| ordered_span(*selection).0 == seed_start)
+                        .unwrap_or(0);
+                    this.cursors.replace_with(selections, active);
+                    this.mark_cursors_changed();
+                    this.reveal_active_cursor(cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn add_cursor_above(&mut self, cx: &mut Context<Self>) {
+        let Some(document) = self.document.as_ref() else {
+            return;
+        };
+        if push_cursor_vertical(document, &mut self.cursors, -1) {
+            self.mark_cursors_changed();
+            self.reveal_active_cursor(cx);
+        }
+    }
+
+    fn add_cursor_below(&mut self, cx: &mut Context<Self>) {
+        let Some(document) = self.document.as_ref() else {
+            return;
+        };
+        if push_cursor_vertical(document, &mut self.cursors, 1) {
+            self.mark_cursors_changed();
+            self.reveal_active_cursor(cx);
+        }
+    }
+
+    fn reveal_active_cursor(&mut self, cx: &mut Context<Self>) {
+        if let Some(active) = self.cursors.active() {
+            let line = active.selection.head.line;
+            self.unfold_line(line);
+            self.scroll_to_doc_line(line, ScrollStrategy::Center);
+        }
         cx.notify();
     }
 
@@ -615,7 +747,7 @@ impl JsonView {
             visible: self.visible.clone(),
             fold_at: Arc::new(fold_at),
             folded: Arc::new(self.folded.clone()),
-            caret: self.caret,
+            cursors: self.cursors.clone(),
             colors,
             muted,
             selection_color,
@@ -660,7 +792,7 @@ struct LineRender {
     visible: Arc<Vec<VisibleLine>>,
     fold_at: Arc<HashMap<usize, FoldRange>>,
     folded: Arc<HashSet<String>>,
-    caret: Option<CaretSelection>,
+    cursors: Cursors,
     colors: HighlightColors,
     muted: Hsla,
     selection_color: Hsla,
@@ -685,10 +817,9 @@ impl LineRender {
             .into_iter()
             .map(|(range, token)| (range, JsonView::token_style(token, self.colors, self.muted)))
             .collect();
-        let mut line_selection = self
-            .caret
-            .and_then(|s| selection_range_on_line(&self.document, s, doc_line));
-        let mut caret_at = self.caret.and_then(|s| caret_offset_on_line(s, doc_line));
+        let mut line_selections =
+            selection_ranges_on_line(&self.document, &self.cursors, doc_line);
+        let mut carets = caret_offsets_on_line(&self.cursors, doc_line);
 
         // Soft wrap: strip the leading indentation and render it as a left
         // margin, so continuation rows align under the line's indent instead
@@ -713,8 +844,11 @@ impl LineRender {
                 .into_iter()
                 .filter_map(|(range, style)| shift(range).map(|range| (range, style)))
                 .collect();
-            line_selection = line_selection.and_then(shift);
-            caret_at = caret_at.map(|offset| offset.saturating_sub(stripped));
+            line_selections = line_selections.into_iter().filter_map(shift).collect();
+            carets = carets
+                .into_iter()
+                .map(|offset| offset.saturating_sub(stripped))
+                .collect();
         }
         let text = SharedString::from(full_text[stripped..].to_string());
 
@@ -725,13 +859,14 @@ impl LineRender {
             doc_line,
             text,
             self.pointer.clone(),
-            move |line, offset, click_count, shift, secondary, window, cx| {
+            move |line, offset, click_count, shift, alt, secondary, window, cx| {
                 press_entity.update(cx, |view, cx| {
                     view.on_line_press(
                         line,
                         offset + stripped,
                         click_count,
                         shift,
+                        alt,
                         secondary,
                         window,
                         cx,
@@ -746,8 +881,8 @@ impl LineRender {
             },
         )
         .highlights(spans)
-        .selection_range(line_selection)
-        .caret_at(caret_at)
+        .selection_ranges(line_selections)
+        .caret_offsets(carets)
         .selection_color(self.selection_color)
         .caret_color(self.caret_color);
         let line_el = if stripped > 0 {
@@ -1022,6 +1157,18 @@ impl Render for JsonView {
                 }
             }))
             .on_action(cx.listener(|this, _: &EditorSelectAll, _, cx| this.select_all(cx)))
+            .on_action(cx.listener(|this, _: &EditorAddNextOccurrence, _, cx| {
+                this.add_next_occurrence(cx);
+            }))
+            .on_action(cx.listener(|this, _: &EditorSelectAllOccurrences, _, cx| {
+                this.select_all_occurrences(cx);
+            }))
+            .on_action(cx.listener(|this, _: &EditorAddCursorAbove, _, cx| {
+                this.add_cursor_above(cx);
+            }))
+            .on_action(cx.listener(|this, _: &EditorAddCursorBelow, _, cx| {
+                this.add_cursor_below(cx);
+            }))
             .on_action(cx.listener(|this, _: &ToggleSoftWrap, _, cx| {
                 this.toggle_soft_wrap(cx);
             }))
@@ -1136,7 +1283,10 @@ impl JsonView {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui_kit::gpui::{TestAppContext, VisualTestContext};
+    use gpui_kit::gpui::{
+        Bounds, Entity, Modifiers, ScrollDelta, TestAppContext, VisualTestContext, WindowBounds,
+        WindowOptions, point, size,
+    };
 
     fn fold(start_line: usize, end_line: usize, pointer: &str) -> FoldRange {
         FoldRange {
@@ -1168,6 +1318,357 @@ mod tests {
         let visible = compute_visible(9, &folds, &folded);
         assert_eq!(visible.len(), 1);
         assert!(visible[0].folded);
+    }
+
+    async fn open_json_view_cx(
+        cx: &TestAppContext,
+        source: Arc<str>,
+        window_size: (f32, f32),
+    ) -> (Entity<JsonView>, &'static mut VisualTestContext) {
+        let (window, view) = cx.update(|cx| {
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                    point(px(0.), px(0.)),
+                    size(px(window_size.0), px(window_size.1)),
+                ))),
+                ..Default::default()
+            };
+            gpui_kit::open_window(options, cx, |window, cx| {
+                cx.new(|cx| JsonView::new(source.clone(), window, cx))
+            })
+            .expect("open test window")
+        });
+        let cx = VisualTestContext::from_window(window, cx).into_mut();
+        for _ in 0..200 {
+            cx.run_until_parked();
+            if view.read_with(cx, |view, _| !view.visible.is_empty()) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert!(
+            view.read_with(cx, |view, _| !view.visible.is_empty()),
+            "JSON preview must finish formatting in the test window"
+        );
+        (view, cx)
+    }
+
+    #[tokio::test]
+    async fn wrapped_sustained_wheel_scrolls_reach_the_end() {
+        let _guard = tokio::runtime::Handle::current().enter();
+        let cx = TestAppContext::single();
+        cx.update(gpui_kit::component::init);
+        let entries = (0..160)
+            .map(|ix| format!("\"{ix}\": \"{}\"", "wrapped value ".repeat(8)))
+            .collect::<Vec<_>>()
+            .join(",\n");
+        let source: Arc<str> = Arc::from(format!("{{{entries}}}"));
+        let (view, cx) = open_json_view_cx(&cx, source, (800., 280.)).await;
+        view.update(cx, |view, cx| {
+            view.soft_wrap = true;
+            view.list_state.reset(view.visible.len());
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let draw = |cx: &mut VisualTestContext| {
+            cx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+        };
+        draw(cx);
+        let bounds = cx
+            .debug_bounds("#json-preview-list")
+            .expect("preview list must be rendered");
+        let center = point(
+            bounds.left() + bounds.size.width * 0.5,
+            bounds.top() + bounds.size.height * 0.5,
+        );
+        let mut last_top = 0;
+        for _ in 0..180 {
+            cx.simulate_event(ScrollEvent {
+                position: center,
+                delta: ScrollDelta::Pixels(point(px(0.), px(-80.))),
+                ..Default::default()
+            });
+            draw(cx);
+            let top = view.read_with(cx, |view, _| view.list_state.logical_scroll_top().item_ix);
+            assert!(
+                top >= last_top,
+                "scrolling down must not jump backwards (was {last_top}, now {top})"
+            );
+            last_top = top;
+        }
+        let (total, end) = view.read_with(cx, |view, _| {
+            (view.list_state.item_count(), view.list_state.is_scrolled_to_end())
+        });
+        assert!(
+            last_top > total / 2,
+            "sustained wheel scrolling must progress to the end, stopped at row {last_top} of {total}"
+        );
+        assert_eq!(end, Some(true), "wheel must reach the exact bottom");
+    }
+
+    #[tokio::test]
+    async fn ctrl_end_reveals_the_last_line_in_one_action() {
+        let _guard = tokio::runtime::Handle::current().enter();
+        let cx = TestAppContext::single();
+        cx.update(gpui_kit::component::init);
+        let entries = (0..120)
+            .map(|ix| format!("\"{ix}\": \"{}\"", "wrapped value ".repeat(8)))
+            .collect::<Vec<_>>()
+            .join(",\n");
+        let source: Arc<str> = Arc::from(format!("{{{entries}}}"));
+        let (view, cx) = open_json_view_cx(&cx, source, (800., 280.)).await;
+        view.update(cx, |view, cx| {
+            view.soft_wrap = true;
+            view.list_state.reset(view.visible.len());
+            cx.notify();
+        });
+        cx.run_until_parked();
+        // A width change drops measured heights and starts a deferred
+        // remeasure pass; Ctrl+End must still reveal the last row at once.
+        cx.update(|window, _| window.resize(size(px(520.), px(280.))));
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        cx.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                view.pane_focus.focus(window, cx);
+            });
+        });
+        cx.run_until_parked();
+        cx.simulate_keystrokes("ctrl-end");
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        let (last_visible, total, top) = view.read_with(cx, |view, _| {
+            let count = view.list_state.item_count();
+            let viewport = view.list_state.viewport_bounds();
+            let bounds = view.list_state.bounds_for_item(count.saturating_sub(1));
+            let visible = bounds.is_some_and(|bounds| {
+                bounds.bottom() <= viewport.bottom() + px(1.)
+                    && bounds.bottom() >= viewport.top() - px(1.)
+            });
+            (
+                visible,
+                count,
+                view.list_state.logical_scroll_top().item_ix,
+            )
+        });
+        assert!(
+            last_visible,
+            "Ctrl+End must show the last row immediately (top row {top} of {total})"
+        );
+    }
+
+    #[tokio::test]
+    async fn wrapped_wheel_scrolls_past_the_first_screen() {
+        let _guard = tokio::runtime::Handle::current().enter();
+        let cx = TestAppContext::single();
+        cx.update(gpui_kit::component::init);
+        let source = (0..300)
+            .map(|ix| format!("\"{ix}\": \"{}\"", "wrapped value ".repeat(8)))
+            .collect::<Vec<_>>()
+            .join(",\n");
+        let source: Arc<str> = Arc::from(format!("{{{source}}}"));
+        let (window, view) = cx.update(|cx| {
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                    point(px(0.), px(0.)),
+                    size(px(420.), px(240.)),
+                ))),
+                ..Default::default()
+            };
+            gpui_kit::open_window(options, cx, |window, cx| {
+                cx.new(|cx| JsonView::new(source.clone(), window, cx))
+            })
+            .expect("open test window")
+        });
+        let cx = VisualTestContext::from_window(window, &cx).into_mut();
+        for _ in 0..200 {
+            cx.run_until_parked();
+            if view.read_with(cx, |view, _| !view.visible.is_empty()) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert!(
+            view.read_with(cx, |view, _| !view.visible.is_empty()),
+            "JSON preview must finish formatting in the test window"
+        );
+        view.update(cx, |view, cx| {
+            view.soft_wrap = true;
+            view.list_state.reset(view.visible.len());
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let draw = |cx: &mut VisualTestContext| {
+            cx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+        };
+        draw(cx);
+        let bounds = cx
+            .debug_bounds("#json-preview-list")
+            .expect("preview list must be rendered");
+        let center = point(
+            bounds.left() + bounds.size.width * 0.5,
+            bounds.top() + bounds.size.height * 0.5,
+        );
+        cx.simulate_event(ScrollEvent {
+            position: center,
+            delta: ScrollDelta::Pixels(point(px(0.), px(-1_000_000.))),
+            ..Default::default()
+        });
+        draw(cx);
+        let (top, total) = view.read_with(cx, |view, _| {
+            (
+                view.list_state.logical_scroll_top().item_ix,
+                view.list_state.item_count(),
+            )
+        });
+        assert!(
+            top > total / 2,
+            "wheel must scroll to the last screen of wrapped rows, stopped at row {top} of {total}"
+        );
+    }
+
+    #[tokio::test]
+    async fn json_view_editor_shortcuts_select_occurrences_and_copy_lines() {
+        let _guard = tokio::runtime::Handle::current().enter();
+        let cx = TestAppContext::single();
+        cx.update(gpui_kit::component::init);
+        let source: Arc<str> = Arc::from(r#"{"a":"alpha","b":"alpha"}"#);
+        let (window, view) = cx.update(|cx| {
+            gpui_kit::open_window(
+                gpui_kit::gpui::WindowOptions::default(),
+                cx,
+                |window, cx| cx.new(|cx| JsonView::new(source.clone(), window, cx)),
+            )
+            .expect("open test window")
+        });
+        let cx = VisualTestContext::from_window(window, &cx).into_mut();
+        for _ in 0..200 {
+            cx.run_until_parked();
+            if view.read_with(cx, |view, _| !view.visible.is_empty()) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        let list_bounds = cx
+            .debug_bounds("#json-preview-list")
+            .expect("preview list must be rendered");
+        let settings = Settings::load();
+        let line_height =
+            settings.editor_font_size_px() * settings.editor_line_height.factor();
+        let click_x = list_bounds.left() + px(120.);
+        cx.simulate_click(
+            point(click_x, list_bounds.top() + px(line_height * 1.5)),
+            Modifiers::default(),
+        );
+        cx.simulate_click(
+            point(click_x, list_bounds.top() + px(line_height * 2.5)),
+            Modifiers {
+                alt: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            view.read_with(cx, |view, _| view.cursors.len()),
+            2,
+            "Alt+click must add a cursor without clearing the clicked cursor"
+        );
+
+        let line_text = view
+            .read_with(cx, |view, _| {
+                view.document
+                    .as_ref()
+                    .and_then(|document| document.line_str(1))
+            })
+            .expect("formatted JSON line");
+        let word_start = line_text.find("alpha").expect("alpha on line 1");
+        let word_end = word_start + "alpha".len();
+        cx.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                view.cursors =
+                    Cursors::single(TextPoint { line: 1, offset: word_start + 1 });
+                view.mark_cursors_changed();
+                view.pane_focus.focus(window, cx);
+                cx.notify();
+            });
+        });
+        cx.run_until_parked();
+
+        cx.simulate_keystrokes("ctrl-d");
+        assert_eq!(
+            ordered_span(
+                view.read_with(cx, |view, _| view.cursors.active().unwrap().selection)
+            ),
+            (
+                TextPoint {
+                    line: 1,
+                    offset: word_start,
+                },
+                TextPoint {
+                    line: 1,
+                    offset: word_end,
+                },
+            )
+        );
+        cx.simulate_keystrokes("ctrl-d");
+        for _ in 0..200 {
+            cx.run_until_parked();
+            if view.read_with(cx, |view, _| view.cursors.len() == 2) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert_eq!(view.read_with(cx, |view, _| view.cursors.len()), 2);
+
+        cx.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                view.cursors =
+                    Cursors::single(TextPoint { line: 1, offset: word_start + 1 });
+                view.mark_cursors_changed();
+                view.pane_focus.focus(window, cx);
+                cx.notify();
+            });
+        });
+        cx.simulate_keystrokes("ctrl-shift-l");
+        for _ in 0..200 {
+            cx.run_until_parked();
+            if view.read_with(cx, |view, _| view.cursors.len() == 2) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert_eq!(view.read_with(cx, |view, _| view.cursors.len()), 2);
+
+        cx.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                view.cursors =
+                    Cursors::single(TextPoint { line: 1, offset: word_start + 1 });
+                view.mark_cursors_changed();
+                view.pane_focus.focus(window, cx);
+                cx.notify();
+            });
+        });
+        cx.simulate_keystrokes("ctrl-c");
+        let copied = cx.update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text()));
+        assert_eq!(copied.as_deref(), Some(line_text.as_str()));
+
+        cx.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                view.cursors =
+                    Cursors::single(TextPoint { line: 1, offset: word_start + 1 });
+                view.mark_cursors_changed();
+                view.pane_focus.focus(window, cx);
+                cx.notify();
+            });
+        });
+        cx.simulate_keystrokes("ctrl-alt-down");
+        assert_eq!(view.read_with(cx, |view, _| view.cursors.len()), 2);
     }
 
     #[tokio::test]

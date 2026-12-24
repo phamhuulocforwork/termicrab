@@ -53,6 +53,7 @@ Linux first. macOS and Windows are untested.
 - Regex search (next/previous), `tail -f` with truncate/rotate detection,
   horizontal scrolling.
 - Parallel range reads; files larger than 256 MB show only the last 64 MB.
+- Editor shortcuts (file and JSON viewers): `Ctrl+C` / `Cmd+C` copies the current line when nothing is selected; `Ctrl+D` / `Cmd+D` adds the next occurrence; `Ctrl+Shift+L` / `Cmd+Shift+L` selects all occurrences; `Alt+Click` adds a cursor; `Ctrl+Alt+Up/Down` / `Cmd+Alt+Up/Down` adds a cursor above/below. Multiple selections copy joined by newlines.
 
 ### Workspace
 - Every tab (terminal, SFTP, file, JSON, settings) is a dock panel: drag a tab

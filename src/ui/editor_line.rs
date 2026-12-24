@@ -35,7 +35,7 @@ pub struct IndentGuides {
     pub space_width: Pixels,
 }
 
-type EditorLinePressFn = Rc<dyn Fn(usize, usize, usize, bool, bool, &mut Window, &mut App)>;
+type EditorLinePressFn = Rc<dyn Fn(usize, usize, usize, bool, bool, bool, &mut Window, &mut App)>;
 type EditorLineDragFn = Rc<dyn Fn(usize, usize, &mut Window, &mut App)>;
 type EditorLineHoverFn = Rc<dyn Fn(usize, usize, &mut Window, &mut App)>;
 
@@ -44,8 +44,8 @@ pub struct EditorLineText {
     line_ix: usize,
     text: SharedString,
     highlights: Vec<(Range<usize>, HighlightStyle)>,
-    selection: Option<Range<usize>>,
-    caret_at: Option<usize>,
+    selections: Vec<Range<usize>>,
+    carets: Vec<usize>,
     selection_color: Hsla,
     caret_color: Hsla,
     link_range: Option<Range<usize>>,
@@ -64,7 +64,7 @@ impl EditorLineText {
         line_ix: usize,
         text: impl Into<SharedString>,
         pointer: EditorPointerState,
-        on_press: impl Fn(usize, usize, usize, bool, bool, &mut Window, &mut App) + 'static,
+        on_press: impl Fn(usize, usize, usize, bool, bool, bool, &mut Window, &mut App) + 'static,
         on_drag: impl Fn(usize, usize, &mut Window, &mut App) + 'static,
         on_release: impl Fn(&mut App) + 'static,
     ) -> Self {
@@ -73,8 +73,8 @@ impl EditorLineText {
             line_ix,
             text: text.into(),
             highlights: Vec::new(),
-            selection: None,
-            caret_at: None,
+            selections: Vec::new(),
+            carets: Vec::new(),
             selection_color: transparent_black(),
             caret_color: transparent_black(),
             link_range: None,
@@ -93,13 +93,13 @@ impl EditorLineText {
         self
     }
 
-    pub fn selection_range(mut self, range: Option<Range<usize>>) -> Self {
-        self.selection = range;
+    pub fn selection_ranges(mut self, ranges: Vec<Range<usize>>) -> Self {
+        self.selections = ranges;
         self
     }
 
-    pub fn caret_at(mut self, offset: Option<usize>) -> Self {
-        self.caret_at = offset;
+    pub fn caret_offsets(mut self, offsets: Vec<usize>) -> Self {
+        self.carets = offsets;
         self
     }
 
@@ -342,11 +342,11 @@ impl Element for EditorLineText {
             cx,
         );
         let layout = styled.layout().clone();
-        if let Some(range) = self.selection.clone() {
-            paint_selection(&layout, range, self.selection_color, window);
+        for range in &self.selections {
+            paint_selection(&layout, range.clone(), self.selection_color, window);
         }
-        if let Some(offset) = self.caret_at {
-            paint_caret(&layout, offset, self.caret_color, window);
+        for offset in &self.carets {
+            paint_caret(&layout, *offset, self.caret_color, window);
         }
         if let Some(range) = self.link_range.clone() {
             paint_selection(&layout, range, self.link_color, window);
@@ -380,12 +380,14 @@ impl Element for EditorLineText {
                 }
                 dragging_down.store(true, Ordering::Release);
                 let offset = offset_at(&layout_press, event.position);
+                let alt = event.modifiers.alt;
                 let secondary = event.modifiers.secondary(cx);
                 on_press(
                     line_ix,
                     offset,
                     event.click_count,
                     event.modifiers.shift,
+                    alt,
                     secondary,
                     window,
                     cx,

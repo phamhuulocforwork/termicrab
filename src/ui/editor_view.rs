@@ -13,9 +13,10 @@ use gpui_kit::base::{Scrollbar, ScrollbarMode};
 use gpui_kit::Focusable;
 use gpui_kit::gpui::prelude::*;
 use gpui_kit::gpui::{
-    AnyElement, ClipboardItem, Context, Entity, EventEmitter, HighlightStyle, Hsla, KeyBinding,
-    KeyDownEvent, Keystroke, ListAlignment, ListState, ModifiersChangedEvent, Render, ScrollDelta,
-    ScrollStrategy, ScrollEvent, UniformListScrollHandle, Window, div, list, px, transparent_black,
+    AnyElement, ClipboardItem, Context, Entity, EventEmitter, HighlightStyle, Hsla,
+    KeyDownEvent, Keystroke, ListAlignment, ListState, ModifiersChangedEvent, Render,
+    ScrollDelta, ScrollStrategy, ScrollEvent, UniformListScrollHandle, Window, div, list, px,
+    transparent_black,
 };
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -26,12 +27,16 @@ use gpui_kit::component::{ActiveTheme, Icon, IconName, h_flex, v_flex};
 use tokio_util::sync::CancellationToken;
 
 use super::editor_actions::{
-    EditorClearSearch, EditorCopySelection, EditorFocusSearch, EditorPageDown, EditorPageUp,
-    EditorSelectAll, EditorZoomIn, EditorZoomOut, OpenJsonPreview, ToggleSoftWrap,
+    EditorAddCursorAbove, EditorAddCursorBelow, EditorAddNextOccurrence, EditorClearSearch,
+    EditorCopySelection, EditorFocusSearch, EditorPageDown, EditorPageUp, EditorSelectAll,
+    EditorSelectAllOccurrences, EditorZoomIn, EditorZoomOut, OpenJsonPreview, ToggleSoftWrap,
+    editor_key_bindings,
 };
 use super::editor_caret::{
-    CaretSelection, TextPoint, caret_head_for_keystroke, caret_offset_on_line, clamp_offset,
-    copy_between, move_document_end, move_document_start, selection_range_on_line, word_range_at,
+    CaretSelection, Cursors, TextPoint, add_cursor_vertical as push_cursor_vertical,
+    caret_offsets_on_line, clamp_offset, copy_text, find_all_occurrences, find_next_occurrence,
+    move_document_end, move_document_start, occurrence_seed, ordered_span,
+    selection_ranges_on_line, word_range_at,
 };
 use super::editor_line::{EditorLineText, EditorPointerState};
 use super::file_icons::is_log_file;
@@ -186,7 +191,7 @@ fn line_row(
     highlighter: &dyn LineHighlighter,
     highlight_colors: HighlightColors,
     match_styles: &HashMap<usize, Vec<(Range<usize>, HighlightStyle)>>,
-    caret: Option<CaretSelection>,
+    cursors: &Cursors,
     pointer: EditorPointerState,
     editor: Entity<EditorView>,
     selection_color: Hsla,
@@ -215,9 +220,8 @@ fn line_row(
     let syntax = highlighter.highlight(&text, &mut row_ctx);
     let search = match_styles.get(&doc_line).map(Vec::as_slice).unwrap_or(&[]);
     let spans = merge_line_highlights(syntax, search);
-    let line_selection =
-        caret.and_then(|selection| selection_range_on_line(document, selection, doc_line));
-    let caret_at = caret.and_then(|selection| caret_offset_on_line(selection, doc_line));
+    let line_selections = selection_ranges_on_line(document, cursors, doc_line);
+    let carets = caret_offsets_on_line(cursors, doc_line);
     let line = EditorLineText::new(
         ("editor-line", doc_line),
         doc_line,
@@ -225,9 +229,18 @@ fn line_row(
         pointer,
         {
             let editor = editor.clone();
-            move |line, offset, click_count, shift, secondary, window, cx| {
+            move |line, offset, click_count, shift, alt, secondary, window, cx| {
                 editor.update(cx, |view, cx| {
-                    view.on_line_press(line, offset, click_count, shift, secondary, window, cx)
+                    view.on_line_press(
+                        line,
+                        offset,
+                        click_count,
+                        shift,
+                        alt,
+                        secondary,
+                        window,
+                        cx,
+                    )
                 });
             }
         },
@@ -252,8 +265,8 @@ fn line_row(
     })
     .highlights(spans)
     .link_range(json_hover_span, link_color)
-    .selection_range(line_selection)
-    .caret_at(caret_at)
+    .selection_ranges(line_selections)
+    .caret_offsets(carets)
     .selection_color(selection_color)
     .caret_color(caret_color);
     let (row_bg, accent) = row_tint(level, danger, warning, info, muted, is_dark);
@@ -413,8 +426,10 @@ pub struct EditorView {
     pane_focus: gpui_kit::gpui::FocusHandle,
     scroll_top_line: usize,
     viewport_lines: usize,
-    caret: Option<CaretSelection>,
-    preferred_column: usize,
+    cursors: Cursors,
+    /// Bumped on every cursor change so background occurrence scans can drop
+    /// results that no longer match the current cursor set.
+    cursor_epoch: u64,
     pointer: EditorPointerState,
     read_only: bool,
     /// Whether the file is a log: only then the level filter chips are shown.
@@ -457,20 +472,7 @@ impl EditorView {
             }
         })
         .detach();
-        cx.bind_keys([
-            KeyBinding::new("ctrl-f", EditorFocusSearch, Some("Editor")),
-            KeyBinding::new("escape", EditorClearSearch, Some("Editor")),
-            KeyBinding::new("pageup", EditorPageUp, Some("Editor")),
-            KeyBinding::new("pagedown", EditorPageDown, Some("Editor")),
-            KeyBinding::new("ctrl-c", EditorCopySelection, Some("Editor")),
-            KeyBinding::new("cmd-c", EditorCopySelection, Some("Editor")),
-            KeyBinding::new("ctrl-a", EditorSelectAll, Some("Editor")),
-            KeyBinding::new("cmd-a", EditorSelectAll, Some("Editor")),
-            KeyBinding::new("alt-z", ToggleSoftWrap, Some("Editor")),
-            KeyBinding::new("ctrl-=", EditorZoomIn, Some("Editor")),
-            KeyBinding::new("ctrl-+", EditorZoomIn, Some("Editor")),
-            KeyBinding::new("ctrl--", EditorZoomOut, Some("Editor")),
-        ]);
+        cx.bind_keys(editor_key_bindings(true));
         let pane_focus = cx.focus_handle();
         let is_log = is_log_file(path.rsplit('/').next().unwrap_or(""));
         let mut this = Self {
@@ -491,14 +493,14 @@ impl EditorView {
             load_generation: 0,
             loaded: false,
             scroll: UniformListScrollHandle::new(),
-            list_state: ListState::new(0, ListAlignment::Top, px(600.)),
+            list_state: ListState::new(0, ListAlignment::Top, px(600.)).measure_all(),
             soft_wrap: false,
             follow: false,
             pane_focus,
             scroll_top_line: 0,
             viewport_lines: DEFAULT_PAGE_LINES,
-            caret: None,
-            preferred_column: 0,
+            cursors: Cursors::default(),
+            cursor_epoch: 0,
             pointer: EditorPointerState::default(),
             read_only,
             is_log,
@@ -575,7 +577,8 @@ impl EditorView {
 
     fn toggle_soft_wrap(&mut self, cx: &mut Context<Self>) {
         self.soft_wrap = !self.soft_wrap;
-        // The wrapped list measures items itself; reset so heights are fresh.
+        // Exact row heights are required for wrapped rows; a reset schedules
+        // the measure-all pass on the next layout.
         self.list_state.reset(self.visible_count());
         cx.notify();
     }
@@ -588,14 +591,20 @@ impl EditorView {
         // have to be undone before the size moves again.
         if zoomed_font_size(base, next) != zoomed_font_size(base, self.zoom_steps) {
             self.zoom_steps = next;
+            if self.soft_wrap {
+                self.list_state.remeasure();
+            }
             cx.notify();
         }
     }
 
     /// Re-sync the wrapped list and the scroll cursor with the row count.
     fn sync_list_state(&mut self) {
+        self.cursor_epoch = self.cursor_epoch.wrapping_add(1);
         let count = self.visible_count();
-        self.list_state.reset(count);
+        if self.soft_wrap {
+            self.list_state.reset(count);
+        }
         self.scroll_top_line = self.scroll_top_line.min(count.saturating_sub(1));
         if self.follow {
             self.scroll_to_last();
@@ -912,6 +921,7 @@ impl EditorView {
                         Ok(Ok(TailPoll::Appended { writes, total })) => {
                             let last_line = this.document.line_count().saturating_sub(1);
                             this.invalidate_json_line(last_line);
+                            let old_row_count = this.visible_count();
                             let document = Arc::make_mut(&mut this.document);
                             for (offset, bytes) in writes {
                                 document.append_chunk(offset, &bytes);
@@ -921,7 +931,26 @@ impl EditorView {
                                 this.rows_write().append(&this.document);
                             }
                             if this.soft_wrap {
-                                this.sync_list_state();
+                                if !this.rows_pending {
+                                    let new_count = this.visible_count();
+                                    if new_count >= old_row_count {
+                                        if new_count > old_row_count {
+                                            this.list_state.splice(
+                                                old_row_count..old_row_count,
+                                                new_count - old_row_count,
+                                            );
+                                        }
+                                        if new_count > 0 {
+                                            let start = old_row_count
+                                                .saturating_sub(1)
+                                                .min(new_count - 1);
+                                            this.list_state.remeasure_items(start..new_count);
+                                        }
+                                        this.scroll_to_last();
+                                    } else {
+                                        this.sync_list_state();
+                                    }
+                                }
                             } else {
                                 this.scroll_to_last();
                             }
@@ -1058,6 +1087,7 @@ impl EditorView {
         offset: usize,
         click_count: usize,
         shift: bool,
+        alt: bool,
         secondary: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -1074,6 +1104,13 @@ impl EditorView {
                 offset,
             },
         );
+        if alt {
+            self.cursors.add_collapsed(head);
+            self.mark_cursors_changed();
+            self.scroll_to_cursor();
+            cx.notify();
+            return;
+        }
         if click_count >= 2 {
             // Double click: select the word under the cursor.
             let text = self.document.line_str(line).unwrap_or_default();
@@ -1086,28 +1123,37 @@ impl EditorView {
                 line,
                 offset: word.end,
             };
-            self.caret = Some(CaretSelection { anchor, head });
-            self.preferred_column = anchor.offset;
-            self.scroll_to_caret();
+            self.cursors
+                .set_single_selection(CaretSelection { anchor, head });
+            self.mark_cursors_changed();
+            self.scroll_to_cursor();
             cx.notify();
             return;
         }
-        self.caret = Some(if shift {
+        if shift {
             let anchor = self
-                .caret
-                .map(|selection| selection.anchor)
+                .cursors
+                .active()
+                .map(|cursor| cursor.selection.anchor)
                 .unwrap_or(head);
-            CaretSelection { anchor, head }
+            self.cursors
+                .replace_active(CaretSelection { anchor, head });
         } else {
-            CaretSelection::collapsed_at(head)
-        });
-        self.preferred_column = head.offset;
-        self.scroll_to_caret();
+            self.cursors.set_single(head);
+        }
+        self.mark_cursors_changed();
+        self.scroll_to_cursor();
         cx.notify();
     }
 
-    fn on_line_drag(&mut self, line: usize, offset: usize, _window: &mut Window, cx: &mut Context<Self>) {
-        let Some(selection) = self.caret else {
+    fn on_line_drag(
+        &mut self,
+        line: usize,
+        offset: usize,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(active) = self.cursors.active().copied() else {
             return;
         };
         let head = clamp_offset(
@@ -1117,12 +1163,12 @@ impl EditorView {
                 offset,
             },
         );
-        self.caret = Some(CaretSelection {
-            anchor: selection.anchor,
+        self.cursors.replace_active(CaretSelection {
+            anchor: active.selection.anchor,
             head,
         });
-        self.preferred_column = head.offset;
-        self.scroll_to_caret();
+        self.mark_cursors_changed();
+        self.scroll_to_cursor();
         cx.notify();
     }
 
@@ -1147,63 +1193,43 @@ impl EditorView {
         }
     }
 
-    fn scroll_to_caret(&self) {
-        let Some(selection) = self.caret else {
-            return;
-        };
-        self.scroll_to_line(selection.head.line, ScrollStrategy::Center);
+    fn mark_cursors_changed(&mut self) {
+        self.cursor_epoch = self.cursor_epoch.wrapping_add(1);
     }
 
-    fn move_caret(
-        &mut self,
-        extend: bool,
-        head: TextPoint,
-        cx: &mut Context<Self>,
-    ) {
-        let head = clamp_offset(&self.document, head);
-        self.preferred_column = head.offset;
-        self.caret = Some(if extend {
-            let anchor = self
-                .caret
-                .map(|selection| selection.anchor)
-                .unwrap_or(head);
-            CaretSelection { anchor, head }
-        } else {
-            CaretSelection::collapsed_at(head)
-        });
-        self.scroll_to_caret();
-        cx.notify();
+    fn scroll_to_cursor(&self) {
+        let Some(active) = self.cursors.active() else {
+            return;
+        };
+        self.scroll_to_line(active.selection.head.line, ScrollStrategy::Center);
     }
 
     fn handle_caret_key(&mut self, stroke: &Keystroke, cx: &mut Context<Self>) -> bool {
         // Navigation is always allowed: read-only only forbids changing the
         // document content, and this view has no editing path.
         let extend = stroke.modifiers.shift;
-
-        let head = self
-            .caret
-            .map(|selection| selection.head)
-            .unwrap_or(TextPoint {
-                line: 0,
-                offset: 0,
-            });
-        let column = self.preferred_column;
+        let had_cursors = !self.cursors.is_empty();
+        if !had_cursors {
+            self.cursors = Cursors::single(TextPoint { line: 0, offset: 0 });
+        }
         let is_mac = cx.platform_info().is_mac();
-        let Some(new_head) =
-            caret_head_for_keystroke(&self.document, stroke, head, column, is_mac)
-        else {
+        let moved = self
+            .cursors
+            .move_all(&self.document, stroke, is_mac, extend);
+        if !moved {
+            if !had_cursors {
+                self.cursors = Cursors::default();
+            }
             return false;
-        };
-
-        self.move_caret(extend, new_head, cx);
+        }
+        self.mark_cursors_changed();
+        self.scroll_to_cursor();
+        cx.notify();
         true
     }
 
     fn copy_caret_selection(&mut self, cx: &mut Context<Self>) -> bool {
-        let Some(selection) = self.caret else {
-            return false;
-        };
-        let Some(text) = copy_between(&self.document, selection) else {
+        let Some(text) = copy_text(&self.document, &self.cursors) else {
             return false;
         };
         cx.write_to_clipboard(ClipboardItem::new_string(text));
@@ -1213,10 +1239,111 @@ impl EditorView {
     fn select_all(&mut self, cx: &mut Context<Self>) {
         let anchor = move_document_start();
         let head = move_document_end(&self.document);
-        self.caret = Some(CaretSelection { anchor, head });
-        self.preferred_column = head.offset;
-        self.scroll_to_caret();
+        self.cursors
+            .set_single_selection(CaretSelection { anchor, head });
+        self.mark_cursors_changed();
+        self.scroll_to_cursor();
         cx.notify();
+    }
+
+    fn add_next_occurrence(&mut self, cx: &mut Context<Self>) {
+        let Some(seed) = occurrence_seed(&self.document, &self.cursors) else {
+            return;
+        };
+        if !seed.selected {
+            self.cursors.replace_active(seed.selection);
+            self.mark_cursors_changed();
+            self.scroll_to_cursor();
+            cx.notify();
+            return;
+        }
+        let Some(active) = self.cursors.active() else {
+            return;
+        };
+        let from = ordered_span(active.selection).1;
+        let document = self.document.clone();
+        let existing = self.cursors.clone();
+        let rows = self.rows.clone();
+        let epoch = self.cursor_epoch;
+        cx.spawn(async move |this, cx| {
+            let found = tokio::task::spawn_blocking(move || {
+                let visible = move |line| {
+                    rows.read()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .is_visible(line)
+                };
+                find_next_occurrence(&document, &seed.text, from, &existing, visible)
+            })
+            .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.cursor_epoch != epoch {
+                    return;
+                }
+                if let Ok(Some(selection)) = found {
+                    this.cursors.add_selection(selection);
+                    this.mark_cursors_changed();
+                    this.scroll_to_cursor();
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn select_all_occurrences(&mut self, cx: &mut Context<Self>) {
+        let Some(seed) = occurrence_seed(&self.document, &self.cursors) else {
+            return;
+        };
+        let seed_start = ordered_span(seed.selection).0;
+        let document = self.document.clone();
+        let rows = self.rows.clone();
+        let epoch = self.cursor_epoch;
+        cx.spawn(async move |this, cx| {
+            let found = tokio::task::spawn_blocking(move || {
+                let visible = move |line| {
+                    rows.read()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .is_visible(line)
+                };
+                find_all_occurrences(&document, &seed.text, visible)
+            })
+            .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.cursor_epoch != epoch {
+                    return;
+                }
+                if let Ok(selections) = found {
+                    if selections.is_empty() {
+                        return;
+                    }
+                    let active = selections
+                        .iter()
+                        .position(|selection| ordered_span(*selection).0 == seed_start)
+                        .unwrap_or(0);
+                    this.cursors.replace_with(selections, active);
+                    this.mark_cursors_changed();
+                    this.scroll_to_cursor();
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn add_cursor_above(&mut self, cx: &mut Context<Self>) {
+        if push_cursor_vertical(&self.document, &mut self.cursors, -1) {
+            self.mark_cursors_changed();
+            self.scroll_to_cursor();
+            cx.notify();
+        }
+    }
+
+    fn add_cursor_below(&mut self, cx: &mut Context<Self>) {
+        if push_cursor_vertical(&self.document, &mut self.cursors, 1) {
+            self.mark_cursors_changed();
+            self.scroll_to_cursor();
+            cx.notify();
+        }
     }
 
     fn download(&mut self, cx: &mut Context<Self>) {
@@ -1312,7 +1439,7 @@ impl Render for EditorView {
         let highlight_colors = HighlightColors::default();
         let scroll = self.scroll.clone();
         let editor = cx.entity();
-        let caret = self.caret;
+        let cursors = self.cursors.clone();
         let pointer = self.pointer.clone();
         let selection_color = theme.tokens.selection.color;
         let caret_color = theme.foreground;
@@ -1535,7 +1662,7 @@ impl Render for EditorView {
                 highlighter.as_ref(),
                 highlight_colors,
                 &match_styles,
-                caret,
+                &cursors,
                 pointer.clone(),
                 editor.clone(),
                 selection_color,
@@ -1630,6 +1757,18 @@ impl Render for EditorView {
                 }
             }))
             .on_action(cx.listener(|this, _: &EditorSelectAll, _, cx| this.select_all(cx)))
+            .on_action(cx.listener(|this, _: &EditorAddNextOccurrence, _, cx| {
+                this.add_next_occurrence(cx);
+            }))
+            .on_action(cx.listener(|this, _: &EditorSelectAllOccurrences, _, cx| {
+                this.select_all_occurrences(cx);
+            }))
+            .on_action(cx.listener(|this, _: &EditorAddCursorAbove, _, cx| {
+                this.add_cursor_above(cx);
+            }))
+            .on_action(cx.listener(|this, _: &EditorAddCursorBelow, _, cx| {
+                this.add_cursor_below(cx);
+            }))
             .on_action(cx.listener(|this, _: &ToggleSoftWrap, _, cx| this.toggle_soft_wrap(cx)))
             .on_action(cx.listener(|this, _: &EditorZoomIn, _, cx| this.zoom(1, cx)))
             .on_action(cx.listener(|this, _: &EditorZoomOut, _, cx| this.zoom(-1, cx)))
